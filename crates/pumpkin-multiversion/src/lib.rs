@@ -53,6 +53,14 @@ pub struct Outgoing {
     pub extras: Vec<ClientPacket>,
 }
 
+/// Whether packets for `version` go through the translator. Unclaimed versions pass through untouched.
+#[must_use]
+pub fn translates(version: JavaMinecraftVersion) -> bool {
+    version >= OLDEST_SUPPORTED
+        && version != CURRENT_MC_VERSION
+        && legacy::KNOWN_VERSIONS.contains(&version)
+}
+
 /// Every client version this build translates, oldest first, excluding the current version.
 #[must_use]
 pub fn supported_versions() -> Vec<JavaMinecraftVersion> {

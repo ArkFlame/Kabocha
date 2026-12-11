@@ -262,7 +262,9 @@ impl PendingConnection {
         let Some(server) = self.translating_server() else {
             return (Some(packet_data), Vec::new());
         };
-        if server.advanced_config.multiversion.enabled {
+        if server.advanced_config.multiversion.enabled
+            && pumpkin_multiversion::translates(self.version.load())
+        {
             let mut reader = &packet_data[..];
             let Ok(packet_id) = reader.get_var_int() else {
                 return (Some(packet_data), Vec::new());
@@ -324,7 +326,9 @@ impl PendingConnection {
         let Some(server) = self.translating_server() else {
             return Some(unchanged());
         };
-        if server.advanced_config.multiversion.enabled {
+        if server.advanced_config.multiversion.enabled
+            && pumpkin_multiversion::translates(self.version.load())
+        {
             let state = native_state(self.connection_state.load());
             return pumpkin_multiversion::incoming_connection(
                 state,
