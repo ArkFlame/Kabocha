@@ -303,8 +303,7 @@ pub enum AdvancementCondition {
     SummonedEntity(EntityCondition),
     CrafterRecipeCrafted(&'static str),
     EffectsChanged {
-        player: Option<EntityCondition>,
-        effects: Option<&'static [MobEffectCondition]>,
+        effects: &'static [MobEffectCondition],
         source: Option<EntityCondition>,
     },
     SpearMobs {
@@ -372,20 +371,15 @@ pub struct LocationCondition {
     pub feet_item: Option<&'static str>,
 }
 
-/// One required data-component value of a vanilla entity predicate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EntityComponentCondition {
-    pub component: &'static str,
-    pub value: &'static str,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct EntityCondition {
     pub entity_type: Option<&'static str>,
     pub tag: Option<&'static str>,
     pub is_baby: Option<bool>,
     pub distance_horizontal_min: Option<f64>,
+    pub distance_horizontal_max: Option<f64>,
     pub distance_absolute_min: Option<f64>,
+    pub distance_absolute_max: Option<f64>,
     pub vehicle_type: Option<&'static str>,
     pub vehicle_tag: Option<&'static str>,
     pub passenger_type: Option<&'static str>,
@@ -393,18 +387,15 @@ pub struct EntityCondition {
     pub looking_at: Option<&'static str>,
     pub feet_item: Option<&'static str>,
     pub safe_armor_disallowed: Option<bool>,
-    /// Required data component values, e.g. a wolf or cat variant.
-    pub components: Option<&'static [EntityComponentCondition]>,
 }
 
-/// One entry of vanilla's `MobEffectsPredicate` map with its `MobEffectInstancePredicate`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct MobEffectCondition {
     pub effect: &'static str,
-    pub amplifier_min: Option<i64>,
-    pub amplifier_max: Option<i64>,
-    pub duration_min: Option<i64>,
-    pub duration_max: Option<i64>,
+    pub amplifier_min: Option<i32>,
+    pub amplifier_max: Option<i32>,
+    pub duration_min: Option<i32>,
+    pub duration_max: Option<i32>,
     pub ambient: Option<bool>,
     pub visible: Option<bool>,
 }

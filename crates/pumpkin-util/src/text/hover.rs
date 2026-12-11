@@ -72,10 +72,13 @@ pub(super) fn json_to_nbt(value: &serde_json::Value) -> pumpkin_nbt::tag::NbtTag
 
 /// Represents the hover event action in a chat component.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(tag = "action", rename_all = "snake_case", try_from = "RawHoverEvent")]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum HoverEvent {
     /// Displays a tooltip with the given text.
-    ShowText { value: Vec<TextComponentBase> },
+    ShowText {
+        #[serde(deserialize_with = "super::short_form::one_component")]
+        value: Vec<TextComponentBase>,
+    },
     /// Shows an item.
     ShowItem {
         /// Resource identifier of the item.
@@ -96,7 +99,11 @@ pub enum HoverEvent {
         /// The UUID cannot use `uuid::Uuid` because its serialization parses it into bytes, so its double bytes serialized.
         uuid: Cow<'static, str>,
         /// Optional custom name for the entity.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "super::short_form::optional_component"
+        )]
         name: Option<Vec<TextComponentBase>>,
     },
 }
@@ -141,122 +148,6 @@ impl HoverEvent {
     }
 }
 
-// Mirrors vanilla's `TextComponentHoverAndClickEventFix`: before 1.21.5 the
-// event fields were nested under `contents`, and `show_entity` used `type`
-// for the entity type and `id` for the UUID.
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "variant names are the vanilla action names"
-)]
-enum RawHoverEvent {
-    ShowText {
-        #[serde(alias = "contents")]
-        value: RawComponents,
-    },
-    ShowItem {
-        #[serde(default)]
-        id: Option<Cow<'static, str>>,
-        #[serde(default)]
-        count: Option<i32>,
-        #[serde(default)]
-        components: Option<ItemComponents>,
-        #[serde(default)]
-        contents: Option<LegacyItem>,
-    },
-    ShowEntity {
-        #[serde(default)]
-        id: Option<Cow<'static, str>>,
-        #[serde(default)]
-        uuid: Option<Cow<'static, str>>,
-        #[serde(default)]
-        name: Option<RawComponents>,
-        #[serde(default)]
-        contents: Option<LegacyEntity>,
-    },
-}
-
-#[derive(Deserialize)]
-struct LegacyItem {
-    id: Cow<'static, str>,
-    #[serde(default)]
-    count: Option<i32>,
-    #[serde(default)]
-    components: Option<ItemComponents>,
-}
-
-#[derive(Deserialize)]
-struct LegacyEntity {
-    #[serde(rename = "type")]
-    kind: Cow<'static, str>,
-    id: Cow<'static, str>,
-    #[serde(default)]
-    name: Option<RawComponents>,
-}
-
-// Keeps an array as separate entries, so a save and reload doesn't nest it under a new parent.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawComponents {
-    Many(Vec<TextComponent>),
-    One(TextComponent),
-}
-
-impl From<RawComponents> for Vec<TextComponentBase> {
-    fn from(raw: RawComponents) -> Self {
-        match raw {
-            RawComponents::Many(components) => components.into_iter().map(|c| c.0).collect(),
-            RawComponents::One(component) => vec![component.0],
-        }
-    }
-}
-
-impl TryFrom<RawHoverEvent> for HoverEvent {
-    type Error = &'static str;
-
-    fn try_from(raw: RawHoverEvent) -> Result<Self, Self::Error> {
-        Ok(match raw {
-            RawHoverEvent::ShowText { value } => Self::ShowText {
-                value: value.into(),
-            },
-            RawHoverEvent::ShowItem {
-                id,
-                count,
-                components,
-                contents,
-            } => match contents {
-                Some(item) => Self::ShowItem {
-                    id: item.id,
-                    count: item.count,
-                    components: item.components,
-                },
-                None => Self::ShowItem {
-                    id: id.ok_or("show_item hover event is missing `id`")?,
-                    count,
-                    components,
-                },
-            },
-            RawHoverEvent::ShowEntity {
-                id,
-                uuid,
-                name,
-                contents,
-            } => match contents {
-                Some(entity) => Self::ShowEntity {
-                    id: entity.kind,
-                    uuid: entity.id,
-                    name: entity.name.map(Into::into),
-                },
-                None => Self::ShowEntity {
-                    id: id.ok_or("show_entity hover event is missing `id`")?,
-                    uuid: uuid.ok_or("show_entity hover event is missing `uuid`")?,
-                    name: name.map(Into::into),
-                },
-            },
-        })
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

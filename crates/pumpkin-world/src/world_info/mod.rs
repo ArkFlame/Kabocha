@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::CURRENT_MC_VERSION;
-use pumpkin_data::game_rules::GameRuleRegistry;
-use pumpkin_util::{Difficulty, GameMode, serde_enum_as_integer, world_seed::Seed};
+use pumpkin_data::game_rules::{GameRule, GameRuleRegistry};
+use pumpkin_util::{Difficulty, serde_enum_as_integer, world_seed::Seed};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
@@ -52,11 +52,14 @@ pub struct LevelData {
     pub border_warning_time: f64,
     #[serde(default = "default_data_packs")]
     pub data_packs: DataPacks,
+    #[serde(rename = "enabled_features", default = "default_enabled_features")]
+    pub enabled_features: Vec<String>,
+    /// Set when `level.dat` had no `enabled_features` e.g. older  Pumpkin versions
+    #[serde(skip)]
+    pub enabled_features_missing: bool,
     pub data_version: i32,
     #[serde(with = "serde_enum_as_integer", default = "default_difficulty")]
     pub difficulty: Difficulty,
-    #[serde(default = "default_game_type")]
-    pub game_type: GameMode,
     #[serde(default)]
     pub difficulty_locked: bool,
     #[serde(default)]
@@ -95,43 +98,11 @@ pub struct LevelData {
     #[serde(skip_serializing, default)]
     pub day_time: i64,
 
-    /// Total ticks the world has run (vanilla `Time` in `level.dat`).
-    /// Scheduled functions are keyed to it, so it must survive restarts.
-    #[serde(skip_serializing, default)]
-    pub game_time: i64,
-
-    /// Overworld clock partial tick, rate and paused flag (vanilla `ClockInstance`).
-    /// Persisted to `data/minecraft/world_clocks.dat` with `day_time`.
-    #[serde(skip_serializing, default)]
-    pub clock_partial_tick: f32,
-    #[serde(skip_serializing, default)]
-    pub clock_rate: f32,
-    #[serde(skip_serializing, default)]
-    pub clock_paused: bool,
-
     /// Remaining ticks of forced-clear weather.
     /// Persisted to `data/minecraft/weather.dat`.
     #[serde(rename = "clearWeatherTime", skip_serializing, default)]
     pub clear_weather_time: i32,
 
-    /// Whether it rains, and the ticks until that flips.
-    /// Persisted to `data/minecraft/weather.dat`.
-    #[serde(skip_serializing, default)]
-    pub raining: bool,
-    #[serde(skip_serializing, default)]
-    pub rain_time: i32,
-
-    /// Whether it thunders, and the ticks until that flips.
-    /// Persisted to `data/minecraft/weather.dat`.
-    #[serde(skip_serializing, default)]
-    pub thundering: bool,
-    #[serde(skip_serializing, default)]
-    pub thunder_time: i32,
-
-    /// The state of the custom weather phases of the server's weather profile.
-    /// Persisted to `data/minecraft/weather.dat`.
-    #[serde(skip_serializing, default)]
-    pub weather_phases: Vec<data_files::SavedWeatherPhase>,
     /// Persisted to `data/minecraft/wandering_trader.dat`.
     #[serde(
         rename = "WanderingTraderSpawnDelay",
@@ -155,7 +126,8 @@ const DEFAULT_BORDER_WARNING_TIME: f64 = 15.0;
 const DEFAULT_DIFFICULTY: Difficulty = Difficulty::Normal;
 const DEFAULT_LEVEL_NAME: &str = "world";
 const DEFAULT_SPAWN_Y: i32 = 200;
-const DEFAULT_ENABLED_DATA_PACK: &str = "vanilla";
+/// Vanilla `BuiltInPackSource.VANILLA_ID`.
+pub const DEFAULT_ENABLED_DATA_PACK: &str = "vanilla";
 const DEFAULT_WORLD_VERSION_SERIES: &str = "main";
 
 const fn default_border_damage_per_block() -> f64 {
@@ -176,6 +148,25 @@ const fn default_border_warning_time() -> f64 {
 fn default_enabled_data_packs() -> Vec<String> {
     vec![DEFAULT_ENABLED_DATA_PACK.to_string()]
 }
+/// Vanilla `FeatureFlags`.
+pub mod feature_flags {
+    pub const VANILLA: &str = "minecraft:vanilla";
+    pub const TRADE_REBALANCE: &str = "minecraft:trade_rebalance";
+    pub const REDSTONE_EXPERIMENTS: &str = "minecraft:redstone_experiments";
+    pub const MINECART_IMPROVEMENTS: &str = "minecraft:minecart_improvements";
+    /// `REGISTRY.allFlags()`.
+    pub const ALL: [&str; 4] = [
+        VANILLA,
+        TRADE_REBALANCE,
+        REDSTONE_EXPERIMENTS,
+        MINECART_IMPROVEMENTS,
+    ];
+}
+
+/// Vanilla `FeatureFlags.DEFAULT_FLAGS`.
+fn default_enabled_features() -> Vec<String> {
+    vec![feature_flags::VANILLA.to_string()]
+}
 fn default_data_packs() -> DataPacks {
     DataPacks {
         disabled: vec![],
@@ -184,9 +175,6 @@ fn default_data_packs() -> DataPacks {
 }
 const fn default_difficulty() -> Difficulty {
     DEFAULT_DIFFICULTY
-}
-const fn default_game_type() -> GameMode {
-    GameMode::Survival
 }
 fn default_level_name() -> String {
     DEFAULT_LEVEL_NAME.to_string()
@@ -211,15 +199,8 @@ fn default_world_version_series() -> String {
 pub struct WorldGenSettings {
     // the numerical seed of the world
     pub seed: i64,
-    /// Vanilla `generate-structures`; `false` turns every structure off.
-    #[serde(default = "default_true")]
-    pub generate_structures: bool,
     #[serde(default)]
     pub dimensions: Dimensions,
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 impl Default for WorldGenSettings {
@@ -365,8 +346,6 @@ const fn default_layer_height() -> i32 {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FlatPresetSettings {
-    /// Optional in vanilla, which falls back to plains.
-    #[serde(default = "default_flat_biome")]
     pub biome: String,
     #[serde(default, deserialize_with = "deserialize_bool_from_byte")]
     pub features: bool,
@@ -376,10 +355,6 @@ pub struct FlatPresetSettings {
     pub layers: Vec<FlatPresetLayer>,
     #[serde(default)]
     pub structure_overrides: Option<StructureOverrides>,
-}
-
-fn default_flat_biome() -> String {
-    "minecraft:plains".to_string()
 }
 
 /// Vanilla has no boolean type in NBT, so it writes booleans as bytes (0 or 1),
@@ -541,18 +516,8 @@ impl WorldGenSettings {
             Self {
                 dimensions,
                 seed: seed.0 as i64,
-                generate_structures: true,
             }
         })
-    }
-
-    /// Vanilla `PrimaryLevelData.isFlatWorld`: whether the overworld is a flat world. Clients
-    /// put the horizon at the bottom of such a world instead of at sea level.
-    #[must_use]
-    pub fn is_flat_world(&self) -> bool {
-        self.dimensions
-            .get("minecraft:overworld")
-            .is_some_and(|overworld| overworld.generator.generator_type == "minecraft:flat")
     }
 
     #[must_use]
@@ -560,7 +525,6 @@ impl WorldGenSettings {
         Self {
             dimensions: preset.dimensions.clone(),
             seed: seed.0 as i64,
-            generate_structures: true,
         }
     }
 
@@ -613,10 +577,11 @@ impl LevelData {
             border_warning_blocks: DEFAULT_BORDER_WARNING_BLOCKS,
             border_warning_time: DEFAULT_BORDER_WARNING_TIME,
             data_packs: default_data_packs(),
+            enabled_features: default_enabled_features(),
+            enabled_features_missing: false,
             data_version: MAXIMUM_SUPPORTED_WORLD_DATA_VERSION,
             difficulty: DEFAULT_DIFFICULTY,
             difficulty_locked: false,
-            game_type: GameMode::Survival,
             last_played: -1,
             level_name: DEFAULT_LEVEL_NAME.to_string(),
             spawn_x: 0,
@@ -631,84 +596,30 @@ impl LevelData {
             game_rules: GameRuleRegistry::default(),
             world_gen_settings: WorldGenSettings::new(seed),
             day_time: 0,
-            game_time: 0,
-            clock_partial_tick: 0.0,
-            clock_rate: 1.0,
-            clock_paused: false,
             clear_weather_time: -1,
-            raining: false,
-            rain_time: 0,
-            thundering: false,
-            thunder_time: 0,
-            weather_phases: Vec::new(),
             wandering_trader_spawn_delay: data_files::DEFAULT_WANDERING_TRADER_SPAWN_DELAY,
             wandering_trader_spawn_chance: data_files::DEFAULT_WANDERING_TRADER_SPAWN_CHANCE,
         }
     }
 
-    /// A new world as vanilla's `level-type`, `generator-settings` and `generate-structures`
-    /// server properties describe it (`DedicatedServerProperties.WorldDimensionData`).
     #[must_use]
-    pub fn for_new_world(
-        seed: Seed,
-        level_type: &str,
-        generator_settings: &str,
-        generate_structures: bool,
-    ) -> Self {
-        let level_type = level_type.to_lowercase();
-        let preset_name = match level_type.as_str() {
-            "default" => "minecraft:normal",
-            "largebiomes" => "minecraft:large_biomes",
-            name => name,
-        };
-        let mut settings = match WorldGenSettings::from_preset_name(preset_name, seed) {
-            Some(settings) if !is_debug_preset(preset_name) => settings,
-            Some(_) => {
-                warn!("Level type {level_type} is not supported, defaulting to minecraft:normal");
-                WorldGenSettings::new(seed)
-            }
-            None => {
-                warn!("Failed to parse level-type {level_type}, defaulting to minecraft:normal");
-                WorldGenSettings::new(seed)
-            }
-        };
-        if let Some(overworld) = settings.dimensions.get_mut("minecraft:overworld")
-            && overworld.generator.generator_type == "minecraft:flat"
-            && let Some(flat) = parse_flat_settings(generator_settings)
-        {
-            overworld.generator.settings = Some(GeneratorSettings::Compound(flat));
-        }
-        settings.generate_structures = generate_structures;
-
+    pub fn default_with_preset(seed: Seed, preset_name: &str) -> Self {
         let mut data = Self::default(seed);
-        data.world_gen_settings = settings;
-        let generator = crate::generation::world_generator_for(
-            Some(&data.world_gen_settings),
-            pumpkin_data::dimension::Dimension::OVERWORLD,
-            seed,
-        );
-        match &*generator {
-            // Vanilla `MinecraftServer.setInitialSpawn`: a flat world spawns in the middle of
-            // chunk (0, 0), at `FlatLevelSource.getSpawnHeight`.
-            crate::generation::generator::WorldGenerator::Flat(flat) => {
-                let dimension = &flat.dimension;
-                let layers: i32 = flat.layers.iter().map(|layer| layer.height.max(0)).sum();
-                data.spawn_x = 8;
-                data.spawn_y = dimension.min_y + layers.min(dimension.height);
-                data.spawn_z = 8;
-            }
-            generator => {
-                let spawn_pos = generator.find_spawn_position();
-                data.spawn_x = spawn_pos.0.x;
-                // Vanilla `MinecraftServer.setInitialSpawn` resolves the spawn Y from the terrain
-                // instead of keeping the default: the spawn position sits on the surface, and
-                // console command sources relative to the world spawn use it too.
-                if let Some(height) = generator.get_base_height(spawn_pos.0.x, spawn_pos.0.z) {
-                    data.spawn_y = height + 1;
-                }
-                data.spawn_z = spawn_pos.0.z;
-            }
+        if let Some(wgs) = WorldGenSettings::from_preset_name(preset_name, seed) {
+            data.world_gen_settings = wgs;
         }
+        data
+    }
+
+    #[must_use]
+    pub fn from_world_generator(
+        seed: Seed,
+        generator: &crate::generation::generator::VanillaGenerator,
+    ) -> Self {
+        let mut data = Self::default(seed);
+        let spawn_pos = generator.find_spawn_position();
+        data.spawn_x = spawn_pos.0.x;
+        data.spawn_z = spawn_pos.0.z;
         data
     }
 
@@ -716,28 +627,24 @@ impl LevelData {
         self.spawn_x = x;
         self.spawn_z = z;
     }
-}
 
-fn is_debug_preset(preset_name: &str) -> bool {
-    preset_name
-        .strip_prefix("minecraft:")
-        .unwrap_or(preset_name)
-        == "debug_all_block_states"
-}
-
-/// Vanilla parses `generator-settings` as flat settings and keeps the preset's when that fails.
-fn parse_flat_settings(generator_settings: &str) -> Option<serde_json::Value> {
-    // Vanilla's default for the property.
-    if generator_settings.trim().is_empty() || generator_settings.trim() == "{}" {
-        return None;
+    /// Vanilla `FeatureFlagSet.contains` on `WorldDataConfiguration.enabledFeatures`.
+    #[must_use]
+    pub fn is_feature_enabled(&self, feature: &str) -> bool {
+        self.enabled_features
+            .iter()
+            .any(|enabled| enabled == feature)
     }
-    let parsed = serde_json::from_str::<serde_json::Value>(generator_settings)
-        .and_then(|json| serde_json::from_value::<FlatPresetSettings>(json.clone()).map(|_| json));
-    match parsed {
-        Ok(json) => Some(json),
-        Err(error) => {
-            warn!("Failed to parse generator-settings, keeping the preset's: {error}");
-            None
+
+    /// Vanilla `GameRule.isEnabled`: rules whose features are off don't exist in this world.
+    #[must_use]
+    pub fn is_game_rule_enabled(&self, rule: &GameRule) -> bool {
+        // TODO: extract `GameRule.requiredFeatures` instead of naming the one rule that has any.
+        match rule {
+            GameRule::MaxMinecartSpeed => {
+                self.is_feature_enabled(feature_flags::MINECART_IMPROVEMENTS)
+            }
+            _ => true,
         }
     }
 }
@@ -765,92 +672,6 @@ pub enum WorldInfoError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn overworld_generator(data: &LevelData) -> &Generator {
-        &data.world_gen_settings.dimensions["minecraft:overworld"].generator
-    }
-
-    #[test]
-    fn new_worlds_resolve_level_types_like_vanilla() {
-        for (level_type, noise_settings) in [
-            ("minecraft:normal", "minecraft:overworld"),
-            ("Default", "minecraft:overworld"),
-            ("largebiomes", "minecraft:large_biomes"),
-            ("amplified", "minecraft:amplified"),
-            ("minecraft:debug_all_block_states", "minecraft:overworld"),
-            ("nonsense", "minecraft:overworld"),
-        ] {
-            let data = LevelData::for_new_world(Seed(1), level_type, "{}", true);
-            let generator = overworld_generator(&data);
-
-            assert_eq!(generator.generator_type, "minecraft:noise", "{level_type}");
-            assert_eq!(
-                generator.settings,
-                Some(GeneratorSettings::Reference(noise_settings.to_string())),
-                "{level_type}"
-            );
-        }
-        let flat = LevelData::for_new_world(Seed(1), "flat", "{}", true);
-        assert_eq!(overworld_generator(&flat).generator_type, "minecraft:flat");
-    }
-
-    #[test]
-    fn a_new_flat_world_uses_generator_settings_and_spawns_in_chunk_zero() {
-        let the_void = r#"{"layers": [{"block": "minecraft:air", "height": 1}], "biome": "minecraft:the_void", "features": true}"#;
-        let data = LevelData::for_new_world(Seed(1), "minecraft:flat", the_void, true);
-
-        let settings = overworld_generator(&data)
-            .settings
-            .as_ref()
-            .and_then(GeneratorSettings::as_flat_settings)
-            .unwrap();
-        assert_eq!(settings.biome, "minecraft:the_void");
-        assert!(settings.features);
-        let min_y = pumpkin_data::dimension::Dimension::OVERWORLD.min_y;
-        assert_eq!(
-            (data.spawn_x, data.spawn_y, data.spawn_z),
-            (8, min_y + 1, 8)
-        );
-    }
-
-    #[test]
-    fn generator_settings_without_a_biome_use_plains() {
-        let layers = r#"{"layers": [{"block": "minecraft:bedrock", "height": 1}]}"#;
-        let data = LevelData::for_new_world(Seed(1), "flat", layers, true);
-        let settings = overworld_generator(&data)
-            .settings
-            .as_ref()
-            .and_then(GeneratorSettings::as_flat_settings)
-            .unwrap();
-
-        assert_eq!(settings.biome, "minecraft:plains");
-        assert_eq!(settings.layers.len(), 1);
-        assert_eq!(settings.layers[0].block, "minecraft:bedrock");
-    }
-
-    #[test]
-    fn invalid_generator_settings_keep_the_flat_preset() {
-        let data = LevelData::for_new_world(Seed(1), "flat", "not json", true);
-        let settings = overworld_generator(&data)
-            .settings
-            .as_ref()
-            .and_then(GeneratorSettings::as_flat_settings)
-            .unwrap();
-
-        assert_eq!(settings.biome, "minecraft:plains");
-    }
-
-    #[test]
-    fn generate_structures_is_saved_with_the_world() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let data = LevelData::for_new_world(Seed(1), "minecraft:normal", "{}", false);
-
-        data_files::write_world_gen_settings(temp_dir.path(), &data.world_gen_settings, 4903)
-            .unwrap();
-
-        let read = data_files::read_world_gen_settings(temp_dir.path()).unwrap();
-        assert!(!read.generate_structures);
-    }
 
     #[test]
     fn world_presets_parse() {

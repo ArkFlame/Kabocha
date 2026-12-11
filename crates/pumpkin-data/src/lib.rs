@@ -26,9 +26,6 @@ pub use loot_table as chest_loot_table;
 pub mod item;
 
 #[cfg(feature = "item")]
-pub mod item_registry;
-
-#[cfg(feature = "item")]
 pub mod item_stack;
 
 #[cfg(feature = "packet")]
@@ -247,24 +244,12 @@ pub mod scoreboard;
 pub mod damage;
 
 #[cfg(feature = "fluid")]
-#[rustfmt::skip]
-#[path = "generated/fluid.rs"]
 pub mod fluid;
 
 #[cfg(feature = "block")]
 #[rustfmt::skip]
 #[path = "generated/block.rs"]
 pub mod block_properties;
-
-#[cfg(feature = "block_set_type")]
-#[rustfmt::skip]
-#[path = "generated/block_set_type.rs"]
-pub mod block_set_type;
-
-#[cfg(feature = "wood_type")]
-#[rustfmt::skip]
-#[path = "generated/wood_type.rs"]
-pub mod wood_type;
 
 #[cfg(feature = "bedrock_creative")]
 #[rustfmt::skip]
@@ -295,9 +280,6 @@ pub mod bedrock_voxel_shape;
 #[rustfmt::skip]
 #[path = "generated/tag.rs"]
 pub mod tag;
-
-#[cfg(feature = "tag")]
-pub mod dynamic_tag;
 
 #[cfg(feature = "noise_router")]
 #[rustfmt::skip]
@@ -354,6 +336,16 @@ pub mod structure_template;
 #[rustfmt::skip]
 #[path = "generated/test_instance.rs"]
 pub mod test_instance;
+
+#[cfg(feature = "test_environment")]
+#[rustfmt::skip]
+#[path = "generated/test_environment.rs"]
+pub mod test_environment;
+
+#[cfg(feature = "test_function")]
+#[rustfmt::skip]
+#[path = "generated/test_function.rs"]
+pub mod test_function;
 
 #[cfg(feature = "painting_variant")]
 #[rustfmt::skip]
@@ -484,8 +476,6 @@ pub mod potion_brewing;
 #[cfg(feature = "block")]
 mod block_direction;
 #[cfg(feature = "block")]
-pub mod block_registry;
-#[cfg(feature = "block")]
 pub mod block_rotation;
 #[cfg(feature = "block")]
 pub mod block_state;
@@ -565,16 +555,15 @@ mod block_transformer_tests {
     #[test]
     fn hoe_tills_dirt_with_air_above() {
         let get_block = |_: i8, dy: i8, _: i8| if dy == 1 { &Block::AIR } else { &Block::DIRT };
-        let result = HOE.transform(
-            &Block::DIRT,
-            Block::DIRT.default_state.id,
-            BlockDirection::Up,
-            &get_block,
-        );
-        assert_eq!(
-            result.map(|result| result.target_block.id),
-            Some(Block::FARMLAND.id)
-        );
+        let result = HOE
+            .transform(
+                &Block::DIRT,
+                Block::DIRT.default_state.id,
+                BlockDirection::Up,
+                &get_block,
+            )
+            .unwrap();
+        assert_eq!(result.target_block.id, Block::FARMLAND.id);
     }
 }
 

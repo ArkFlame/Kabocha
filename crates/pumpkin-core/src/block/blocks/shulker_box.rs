@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use crate::block::{
     GetComparatorOutputArgs, GetScreenHandlerFactoryArgs, OnPlaceArgs, OnSyncedBlockEventArgs,
@@ -9,12 +10,12 @@ use crate::block::{
     registry::BlockActionResult,
     {BlockBehaviour, NormalUseArgs},
 };
-use crate::entity::mob::piglin_ai::PiglinAi;
 
 use crate::block::entities::shulker_box::ShulkerBoxBlockEntity;
-use pumpkin_data::BlockStateId;
-use pumpkin_data::block_properties::Facing;
+use crate::world::World;
+use pumpkin_data::block_properties::ShulkerBoxProperties;
 use pumpkin_data::translation;
+use pumpkin_data::{BlockDirection, BlockStateId, FacingExt};
 use pumpkin_inventory::Inventory;
 use pumpkin_inventory::generic_container_screen_handler::create_generic_9x3;
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
@@ -24,7 +25,6 @@ use pumpkin_inventory::screen_handler::{
 use pumpkin_macros::pumpkin_block_from_tag;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
 
 struct ShulkerBoxScreenFactory(Arc<dyn Inventory>);
@@ -55,49 +55,6 @@ pub struct ShulkerBoxBlock;
 
 type EndRodLikeProperties = pumpkin_data::block_properties::EndRodLikeProperties;
 
-/// Vanilla `Shulker.getProgressDeltaAabb(1.0, facing, 0.0, 0.5, bottom_center)`,
-/// deflated by `1e-6`: the space the opening lid sweeps through.
-///
-/// The lid sits on the block face in `facing` while closed and moves half a
-/// block outward as it opens, so the swept volume is the half block just
-/// outside that face.
-fn lid_open_box(position: &BlockPos, facing: Facing) -> BoundingBox {
-    let dir: Vector3<f64> = match facing {
-        Facing::North => Vector3::new(0.0, 0.0, -1.0),
-        Facing::East => Vector3::new(1.0, 0.0, 0.0),
-        Facing::South => Vector3::new(0.0, 0.0, 1.0),
-        Facing::West => Vector3::new(-1.0, 0.0, 0.0),
-        Facing::Up => Vector3::new(0.0, 1.0, 0.0),
-        Facing::Down => Vector3::new(0.0, -1.0, 0.0),
-    };
-    // The block spans x/z -0.5..0.5 around the bottom centre and y 0..1.
-    let (x_min, x_max) = lid_axis(dir.x, -0.5, 0.5);
-    let (y_min, y_max) = lid_axis(dir.y, 0.0, 1.0);
-    let (z_min, z_max) = lid_axis(dir.z, -0.5, 0.5);
-    let center = Vector3::new(
-        f64::from(position.0.x) + 0.5,
-        f64::from(position.0.y),
-        f64::from(position.0.z) + 0.5,
-    );
-    BoundingBox::new(
-        Vector3::new(x_min + center.x, y_min + center.y, z_min + center.z),
-        Vector3::new(x_max + center.x, y_max + center.y, z_max + center.z),
-    )
-    .expand_all(-1.0e-6)
-}
-
-/// On the opening axis, the half block outside the face in `dir`; on the other
-/// axes the full block cross-section.
-fn lid_axis(dir: f64, lo: f64, hi: f64) -> (f64, f64) {
-    if dir > 0.0 {
-        (hi, hi + 0.5)
-    } else if dir < 0.0 {
-        (lo - 0.5, lo)
-    } else {
-        (lo, hi)
-    }
-}
-
 impl BlockBehaviour for ShulkerBoxBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = EndRodLikeProperties::default(args.block);
@@ -106,20 +63,9 @@ impl BlockBehaviour for ShulkerBoxBlock {
     }
 
     fn on_synced_block_event(&self, args: OnSyncedBlockEventArgs<'_>) -> bool {
-        // Vanilla `ShulkerBoxBlockEntity.triggerEvent` updates the server-side status
-        // and always returns true so the event reaches the client for the lid animation.
-        if args.r#type != Self::OPEN_ANIMATION_EVENT_TYPE {
-            return false;
-        }
-        if let Some(block_entity) = args.world.get_block_entity(args.position)
-            && let Some(shulker) = block_entity
-                .as_any()
-                .downcast_ref::<ShulkerBoxBlockEntity>()
-            && let Ok(mut animation) = shulker.animation.lock()
-        {
-            animation.on_open_count(args.data);
-        }
-        true
+        // On the server, we don't need the Animation steps for now, because the client is responsible for that.
+        // TODO: Do not open the shulker box when it is currently closing
+        args.r#type == Self::OPEN_ANIMATION_EVENT_TYPE
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
@@ -130,30 +76,10 @@ impl BlockBehaviour for ShulkerBoxBlock {
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
-        // Vanilla `ShulkerBoxBlock.canOpen`: any non-CLOSED lid status opens directly;
-        // only a CLOSED box checks the lid sweep space for collisions.
-        let not_closed = args
-            .world
-            .get_block_entity(args.position)
-            .is_some_and(|block_entity| {
-                block_entity
-                    .as_any()
-                    .downcast_ref::<ShulkerBoxBlockEntity>()
-                    .and_then(|shulker| shulker.animation.lock().ok())
-                    .is_some_and(|animation| !animation.is_closed())
-            });
-        let facing =
-            EndRodLikeProperties::from_state_id(args.world.get_block_state_id(args.position))
-                .facing;
-        if !not_closed
-            && !args
-                .world
-                .is_space_empty(lid_open_box(args.position, facing))
-        {
+        if !Self::can_open(args.world, args.position) {
             return BlockActionResult::Success;
         }
 
-        // Vanilla `useWithoutItem` returns SUCCESS whether or not the menu opens.
         if let Some(factory) = self.get_screen_handler_factory(GetScreenHandlerFactoryArgs {
             server: args.server,
             world: args.world,
@@ -168,7 +94,6 @@ impl BlockBehaviour for ShulkerBoxBlock {
             );
             args.player
                 .open_handled_screen(factory.as_ref(), Some(*args.position));
-            PiglinAi::on_guarded_block_interacted(args.world, args.player);
         }
 
         BlockActionResult::Success
@@ -190,6 +115,46 @@ impl BlockBehaviour for ShulkerBoxBlock {
 
 impl ShulkerBoxBlock {
     pub const OPEN_ANIMATION_EVENT_TYPE: u8 = 1;
+
+    const LID_OPEN_PROGRESS: f64 = 0.5;
+    const LID_OPEN_INSET: f64 = 1.0E-6;
+
+    /// Vanilla `ShulkerBoxBlock.canOpen`. Pumpkin has no server-side animation status;
+    /// a box with viewers is treated as open, and a closing box as closed.
+    fn can_open(world: &World, position: &BlockPos) -> bool {
+        if let Some(block_entity) = world.get_block_entity(position)
+            && let Some(shulker_box) = block_entity
+                .as_any()
+                .downcast_ref::<ShulkerBoxBlockEntity>()
+            && shulker_box.viewers.current.load(Ordering::Relaxed) > 0
+        {
+            return true;
+        }
+
+        let state = world.get_block_state(position);
+        let facing = ShulkerBoxProperties::from_state_id(state.id)
+            .facing
+            .to_block_direction();
+        let lid_open_bounding_box = Self::lid_open_bounding_box(position, facing);
+
+        world.no_block_collision(lid_open_bounding_box)
+            && world.no_entity_collision(None, lid_open_bounding_box)
+    }
+
+    /// Vanilla `Shulker.getProgressDeltaAabb(1.0, facing, 0.0, 0.5, bottom center)`:
+    /// the half of the neighbouring block the lid opens into.
+    fn lid_open_bounding_box(position: &BlockPos, facing: BlockDirection) -> BoundingBox {
+        let mut bounds = BoundingBox::from_block(&position.offset(facing.to_offset()));
+        match facing {
+            BlockDirection::Down => bounds.min.y += Self::LID_OPEN_PROGRESS,
+            BlockDirection::Up => bounds.max.y -= Self::LID_OPEN_PROGRESS,
+            BlockDirection::North => bounds.min.z += Self::LID_OPEN_PROGRESS,
+            BlockDirection::South => bounds.max.z -= Self::LID_OPEN_PROGRESS,
+            BlockDirection::West => bounds.min.x += Self::LID_OPEN_PROGRESS,
+            BlockDirection::East => bounds.max.x -= Self::LID_OPEN_PROGRESS,
+        }
+        bounds.contract_all(Self::LID_OPEN_INSET)
+    }
 }
 
 #[cfg(test)]
@@ -197,26 +162,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lid_open_box_sweeps_the_space_above() {
-        let pos = BlockPos::new(3, 64, -2);
-        let space = lid_open_box(&pos, Facing::Up);
-        assert!(space.min.x >= 3.0 && space.max.x <= 4.0);
-        assert!(space.min.z >= -2.0 && space.max.z <= -1.0);
-        assert!(space.min.y >= 65.0 && space.max.y <= 65.5);
-    }
+    fn lid_open_bounding_box_matches_vanilla() {
+        let position = BlockPos::new(0, 64, 0);
+        let cases = [
+            (BlockDirection::Up, [0.0, 65.0, 0.0], [1.0, 65.5, 1.0]),
+            (BlockDirection::Down, [0.0, 63.5, 0.0], [1.0, 64.0, 1.0]),
+            (BlockDirection::North, [0.0, 64.0, -0.5], [1.0, 65.0, 0.0]),
+            (BlockDirection::South, [0.0, 64.0, 1.0], [1.0, 65.0, 1.5]),
+            (BlockDirection::West, [-0.5, 64.0, 0.0], [0.0, 65.0, 1.0]),
+            (BlockDirection::East, [1.0, 64.0, 0.0], [1.5, 65.0, 1.0]),
+        ];
 
-    #[test]
-    fn lid_open_box_sweeps_the_space_below_when_facing_down() {
-        let pos = BlockPos::new(0, 64, 0);
-        let space = lid_open_box(&pos, Facing::Down);
-        assert!(space.min.y >= 63.5 && space.max.y <= 64.0);
-    }
-
-    #[test]
-    fn lid_open_box_sweeps_the_neighbour_when_facing_east() {
-        let pos = BlockPos::new(0, 64, 0);
-        let space = lid_open_box(&pos, Facing::East);
-        assert!(space.min.x >= 1.0 && space.max.x <= 1.5);
-        assert!(space.min.y >= 64.0 && space.max.y <= 65.0);
+        for (facing, min, max) in cases {
+            let bounds = ShulkerBoxBlock::lid_open_bounding_box(&position, facing);
+            let inset = ShulkerBoxBlock::LID_OPEN_INSET;
+            let close = |a: f64, b: f64| (a - b).abs() < 1.0e-9;
+            assert!(close(bounds.min.x, min[0] + inset));
+            assert!(close(bounds.min.y, min[1] + inset));
+            assert!(close(bounds.min.z, min[2] + inset));
+            assert!(close(bounds.max.x, max[0] - inset));
+            assert!(close(bounds.max.y, max[1] - inset));
+            assert!(close(bounds.max.z, max[2] - inset));
+        }
     }
 }

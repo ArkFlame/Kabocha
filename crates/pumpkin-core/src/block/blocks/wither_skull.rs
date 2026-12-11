@@ -20,10 +20,7 @@ use crate::{
 
 pub struct WitherPattern {
     blocks: [BlockPos; 7],
-    /// Middle skull block, where the wither spawns.
     center: BlockPos,
-    /// Vanilla `yaw`: 0 when the pattern's forward axis is X, otherwise 90.
-    yaw: f32,
 }
 
 #[must_use]
@@ -70,12 +67,7 @@ pub fn find_wither_pattern(world: &Arc<World>, skull_pos: &BlockPos) -> Option<W
             {
                 return Some(WitherPattern {
                     blocks: [center, skull1_pos, skull2_pos, top_middle, arm1, arm2, base],
-                    center,
-                    yaw: if dir == BlockDirection::West {
-                        0.0
-                    } else {
-                        90.0
-                    },
+                    center: base,
                 });
             }
         }
@@ -102,9 +94,6 @@ fn spawn_wither(world: &Arc<World>, pattern: &WitherPattern) {
     let mut spawn_pos = pattern.center.to_centered_f64();
     spawn_pos.y = f64::from(pattern.center.0.y) + 0.55;
     let entity = Entity::new(world.clone(), spawn_pos, &EntityType::WITHER);
-    entity.yaw.store(pattern.yaw);
-    entity.head_yaw.store(pattern.yaw);
-    entity.body_yaw.store(pattern.yaw);
     let wither = WitherEntity::new(entity);
     wither.make_invulnerable();
     world.spawn_entity(wither);
@@ -142,21 +131,9 @@ impl BlockBehaviour for WitherSkeletonSkullBlock {
 
     fn player_placed(&self, args: PlayerPlacedArgs<'_>) {
         if find_wither_pattern(args.world, args.position).is_some() {
-            // Approximates the wither's spawn point with the placed skull's block centre.
-            let skull_center = pumpkin_util::math::vector3::Vector3::new(
-                f64::from(args.position.0.x) + 0.5,
-                f64::from(args.position.0.y) + 0.5,
-                f64::from(args.position.0.z) + 0.5,
-            );
             args.player.trigger_advancement(
                 crate::entity::player::advancement::trigger::AdvancementTrigger::SummonedEntity {
                     entity_type: "minecraft:wither".to_string(),
-                    distance: Some(
-                        crate::entity::player::advancement::predicate::EntityDistance::between(
-                            args.player.position(),
-                            skull_center,
-                        ),
-                    ),
                 },
             );
         }

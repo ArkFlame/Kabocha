@@ -1,13 +1,9 @@
-use pumpkin_protocol::codec::recipe::DynamicRecipe;
-use pumpkin_protocol::java::client::play::{
-    CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect, CUpdateRecipes,
-    stonecutter_update_recipes_data,
-};
+use pumpkin_protocol::java::client::play::{CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect};
 use pumpkin_world::level::SyncChunk;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use std::{future::Future, io::Write, sync::Arc};
+use std::{io::Write, sync::Arc};
 
 use bytes::Bytes;
 use crossbeam::atomic::AtomicCell;
@@ -63,25 +59,16 @@ pub type JavaWriteHalf = Box<dyn AsyncWrite + Send + Sync + Unpin>;
 
 pub mod chunk_data;
 pub mod handshake;
-pub(crate) mod latency;
 pub mod login;
 mod outgoing;
 pub mod pending;
 pub mod play;
 pub mod recipe_helper;
 pub mod status;
-mod tick_runs;
 pub mod versions;
 
-#[cfg(test)]
-mod lifetime_tests;
-
 pub use chunk_data::{CChunkData, ChunkLightExt};
-use outgoing::{
-    BatchItem, DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, Transform, Transformed,
-    run_outgoing_packet_writer,
-};
-pub use tick_runs::{PacketRuns, PacketSink};
+use outgoing::{DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, run_outgoing_packet_writer};
 pub use versions::JavaVersions;
 
 use arc_swap::ArcSwap;
@@ -91,7 +78,7 @@ use crate::entity::player::Player;
 use crate::net::chunk_sender::{ChunkSendOutcome, DeliveryFailure};
 use crate::net::{
     ClientPlatform, GameProfile, MAX_PENDING_BYTES, PacketRateLimiter, PlayerConfig,
-    decrement_pending_bytes, lock_briefly,
+    decrement_pending_bytes,
 };
 use crate::plugin::api::events::world::chunk_send::ChunkSend;
 use crate::plugin::player::player_custom_payload::PlayerCustomPayloadEvent;
@@ -106,81 +93,9 @@ fn frame_packet(packet_id: i32, payload: &[u8]) -> Option<Bytes> {
     Some(framed.into())
 }
 
-/// Awaits `previous` (when one is queued) before polling `task`, so a client's
-/// chat, command and session packets are handled in arrival order.
-async fn chain_after<F>(previous: Option<JoinHandle<()>>, task: F)
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    if let Some(previous) = previous {
-        let _ = previous.await;
-    }
-    task.await;
-}
-
-/// Vanilla/Paper `settings.timeout-time`: how long a sent keep-alive may stay
-/// unanswered before the connection is dropped. Independent of the send interval.
-const KEEP_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Packets for one client written back to back, to queue them in one go.
-#[derive(Default)]
-pub struct PacketRun {
-    bytes: Vec<u8>,
-    /// Where each packet ends in `bytes`.
-    ends: Vec<usize>,
-}
-
-impl PacketRun {
-    /// Adds a serialized packet: its id followed by its payload.
-    pub fn push(&mut self, packet: &[u8]) {
-        self.bytes.extend_from_slice(packet);
-        self.ends.push(self.bytes.len());
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.ends.is_empty()
-    }
-
-    /// The packets of `runs` in one run, in order.
-    fn merged<'a>(runs: impl Iterator<Item = &'a Self> + Clone) -> Self {
-        let mut merged = Self {
-            bytes: Vec::with_capacity(runs.clone().map(|run| run.bytes.len()).sum()),
-            ends: Vec::with_capacity(runs.clone().map(|run| run.ends.len()).sum()),
-        };
-        for run in runs {
-            let start = merged.bytes.len();
-            merged.bytes.extend_from_slice(&run.bytes);
-            merged.ends.extend(run.ends.iter().map(|end| start + end));
-        }
-        merged
-    }
-
-    /// Empties the run and keeps its room for the next packets, up to `keep` bytes.
-    fn reset(&mut self, keep: usize) {
-        if self.bytes.capacity() > keep {
-            *self = Self::default();
-        } else {
-            self.bytes.clear();
-            self.ends.clear();
-        }
-    }
-
-    fn into_packets(self) -> impl Iterator<Item = Bytes> {
-        let bytes = Bytes::from(self.bytes);
-        let mut start = 0;
-        self.ends.into_iter().map(move |end| {
-            let packet = bytes.slice(start..end);
-            start = end;
-            packet
-        })
-    }
-}
-
 #[repr(C)]
 pub struct JavaClient {
     pub id: u64,
-    pub(crate) latency: std::sync::Mutex<Option<latency::TcpLatency>>,
     /// The protocol the client speaks. Play packets are always encoded/decoded as
     /// `CURRENT_MC_VERSION`. Older clients are not admitted; the packet events are the hook
     /// for a plugin that converts them.
@@ -193,14 +108,12 @@ pub struct JavaClient {
     pub server_address: String,
     /// The current connection state of the client (e.g., Handshaking, Status, Play).
     pub connection_state: AtomicCell<ConnectionState>,
-    /// Whether the play login packet has been queued to this client.
-    pub login_sent: AtomicBool,
     /// The client's IP address. Direct field (lock-free).
     pub address: SocketAddr,
     /// The client's brand or modpack information. Lock-free `ArcSwap`.
     pub brand: ArcSwap<Option<String>>,
-    /// Non-owning player reference: the player owns this client.
-    pub player: ArcSwap<std::sync::Weak<Player>>,
+    /// Associated player reference. Lock-free `ArcSwap`.
+    pub player: ArcSwap<Option<Arc<Player>>>,
     /// A collection of tasks associated with this client. The tasks await completion when removing the client.
     tasks: TaskTracker,
     rt_handle: tokio::runtime::Handle,
@@ -224,9 +137,6 @@ pub struct JavaClient {
     /// On `SClientTickEnd` (≥1.21.4), if still `false`, the player's known
     /// movement is zeroed (they stood still). Matches vanilla's `receivedMovementThisTick`.
     pub received_movement_this_tick: AtomicBool,
-    /// Vanilla `ServerGamePacketListenerImpl.vehiclePositionLastResetAt`: the tick of the last
-    /// vehicle-position resync sent to a passenger that is not controlling the vehicle.
-    pub vehicle_position_last_reset_at: AtomicI32,
     /// The keep alive packet payload we send. The client should respond with the same id.
     pub keep_alive_id: AtomicCell<i64>,
     /// The last time we sent a keep alive packet.
@@ -235,24 +145,25 @@ pub struct JavaClient {
     pub last_packet_time: AtomicCell<Instant>,
     /// Recent in-flight keep alive IDs with their sent timestamps.
     pub pending_keep_alives: std::sync::Mutex<Vec<(i64, Instant)>>,
-    /// Creative drop spam throttle (vanilla `dropSpamThrottler`), per connection.
-    pub creative_drop_throttle: std::sync::Mutex<play::set_creative_slot::CreativeDropThrottle>,
 
     pub packet_sequence: AtomicI32,
+    /// Block entities whose data must be re-sent right after the next block-change ACK.
+    /// Sending it earlier is dropped by the client while the position is still predicted.
+    pub pending_block_entity_resync: std::sync::Mutex<Vec<pumpkin_util::math::position::BlockPos>>,
     /// Packet rate limiter for incoming client packets.
     pub packet_limiter: PacketRateLimiter,
-    /// Vanilla `suspendFlushingOnServerThread`. Lifted only while `tick_batch` is locked.
+    /// ID of the last vehicle ridden by this player.
+    pub last_vehicle_id: AtomicCell<Option<i32>>,
+    /// Whether the player was floating on their last move packet.
+    pub client_is_floating: AtomicBool,
+    /// Consecutive ticks the player has been floating on foot.
+    pub above_ground_tick_count: AtomicI32,
+    /// Whether the player's controlled vehicle was floating on its last move packet.
+    pub client_vehicle_is_floating: AtomicBool,
+    /// Consecutive ticks the player has been floating a non-flying vehicle.
+    pub above_ground_vehicle_tick_count: AtomicI32,
+    /// Vanilla `suspendFlushingOnServerThread`.
     suspend_flushing: Arc<AtomicBool>,
-    /// Ordinary packets of the running tick. They reach the writer in one go when the tick
-    /// ends or when a packet that cannot wait follows them.
-    tick_batch: std::sync::Mutex<Vec<BatchItem>>,
-    /// The number of the last `PacketSink` that holds this client, above the client's
-    /// place in it.
-    sink_place: AtomicU64,
-    /// Tail of the per-player ordered dispatch chain for chat/command/session
-    /// packets. Every job awaits the previous one so a single client's packets
-    /// are handled in arrival order, like vanilla's inline server-thread handlers.
-    deferred_packet_tail: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl JavaClient {
@@ -266,13 +177,11 @@ impl JavaClient {
 
         Self {
             id: pending.id,
-            latency: std::sync::Mutex::new(pending.latency),
             gameprofile,
             config: ArcSwap::from_pointee(config),
             server_address: pending.server_address,
             address: pending.address,
             connection_state: pending.connection_state,
-            login_sent: AtomicBool::new(false),
             close_token: pending.close_token,
             tasks: TaskTracker::new(),
             rt_handle: tokio::runtime::Handle::current(),
@@ -283,35 +192,23 @@ impl JavaClient {
             network_writer: std::sync::Mutex::new(Some(pending.network_writer)),
             network_reader: std::sync::Mutex::new(Some(pending.network_reader)),
             brand: ArcSwap::from_pointee(pending.brand),
-            player: ArcSwap::from_pointee(std::sync::Weak::new()),
+            player: ArcSwap::from_pointee(None),
             wait_for_keep_alive: AtomicBool::new(false),
             received_movement_this_tick: AtomicBool::new(false),
-            vehicle_position_last_reset_at: AtomicI32::new(0),
             keep_alive_id: AtomicCell::new(0),
             last_keep_alive_time: AtomicCell::new(Instant::now()),
             last_packet_time: AtomicCell::new(Instant::now()),
             pending_keep_alives: std::sync::Mutex::new(Vec::new()),
-            creative_drop_throttle: std::sync::Mutex::new(
-                play::set_creative_slot::CreativeDropThrottle::default(),
-            ),
             packet_sequence: AtomicI32::new(-1),
+            pending_block_entity_resync: std::sync::Mutex::new(Vec::new()),
             packet_limiter: pending.packet_limiter,
+            last_vehicle_id: AtomicCell::new(None),
+            client_is_floating: AtomicBool::new(false),
+            above_ground_tick_count: AtomicI32::new(0),
+            client_vehicle_is_floating: AtomicBool::new(false),
+            above_ground_vehicle_tick_count: AtomicI32::new(0),
             suspend_flushing: Arc::new(AtomicBool::new(false)),
-            tick_batch: std::sync::Mutex::new(Vec::new()),
-            sink_place: AtomicU64::new(0),
-            deferred_packet_tail: std::sync::Mutex::new(None),
         }
-    }
-
-    fn set_place(&self, phase: u32, place: usize) {
-        self.sink_place
-            .store(u64::from(phase) << 32 | place as u64, Ordering::Relaxed);
-    }
-
-    /// The client's place in the sink numbered `phase`, when it is in that one.
-    fn place_in(&self, phase: u32) -> Option<usize> {
-        let sink_place = self.sink_place.load(Ordering::Relaxed);
-        ((sink_place >> 32) as u32 == phase).then_some(sink_place as u32 as usize)
     }
 
     /// Vanilla `ServerCommonPacketListenerImpl.suspendFlushing`.
@@ -319,28 +216,29 @@ impl JavaClient {
         self.suspend_flushing.store(true, Ordering::Release);
     }
 
+    pub fn reset_flying_ticks(&self) {
+        self.client_is_floating.store(false, Ordering::Relaxed);
+        self.above_ground_tick_count.store(0, Ordering::Relaxed);
+        self.client_vehicle_is_floating
+            .store(false, Ordering::Relaxed);
+        self.above_ground_vehicle_tick_count
+            .store(0, Ordering::Relaxed);
+    }
+
     /// Vanilla `resumeFlushing`: queue `flushChannel` then lift the hold.
     pub fn resume_flushing(&self) {
-        self.flush(true);
+        self.flush_channel();
+        self.suspend_flushing.store(false, Ordering::Release);
     }
 
     /// Flushes Channel even while suspended.
     pub fn flush_channel(&self) {
-        self.flush(false);
-    }
-
-    fn flush(&self, resume: bool) {
-        self.queue_collected();
-        let queued = {
-            let mut batch = self.lock_tick_batch();
-            let queued = self.send_after_tick_batch(&mut batch, OutgoingPacket::Flush);
-            if resume {
-                // Under the lock, so no packet can still join the batch that was just sent.
-                self.suspend_flushing.store(false, Ordering::Release);
-            }
-            queued
-        };
-        if !queued && !self.close_token.is_cancelled() {
+        if self
+            .outgoing_packet_queue_send
+            .send(OutgoingPacket::Flush)
+            .is_err()
+            && !self.close_token.is_cancelled()
+        {
             warn!(
                 "Failed to queue flush for client {}: channel closed",
                 self.id
@@ -349,76 +247,13 @@ impl JavaClient {
         }
     }
 
-    fn lock_tick_batch(&self) -> std::sync::MutexGuard<'_, Vec<BatchItem>> {
-        // In a crowd every tick thread queues to the same clients.
-        lock_briefly(&self.tick_batch)
-    }
-
-    /// Queues what this thread collects for the client in a `PacketSink`, ahead of a packet
-    /// that is not collected.
-    fn queue_collected(&self) {
-        if let Some(run) = tick_runs::take(self) {
-            self.try_enqueue_run(run);
-        }
-    }
-
-    /// Queues the tick batch to the writer. `false` once the writer is gone.
-    fn send_tick_batch(&self, batch: &mut Vec<BatchItem>) -> bool {
-        if batch.is_empty() {
-            return true;
-        }
-        // The next tick usually holds about as many packets.
-        let packets = std::mem::replace(batch, Vec::with_capacity(batch.len()));
-        self.outgoing_packet_queue_send
-            .send(OutgoingPacket::Batch(packets))
-            .is_ok()
-    }
-
-    /// Queues `packet` to the writer behind the tick batch, which was queued first.
-    /// `false` once the writer is gone.
-    fn send_after_tick_batch(&self, batch: &mut Vec<BatchItem>, packet: OutgoingPacket) -> bool {
-        self.send_tick_batch(batch) && self.outgoing_packet_queue_send.send(packet).is_ok()
-    }
-
     /// Drops the player again when joining failed.
     pub fn clear_player(&self) {
-        self.player.store(Arc::new(std::sync::Weak::new()));
+        self.player.store(Arc::new(None));
     }
 
-    pub fn set_player(&self, player: &Arc<Player>) {
-        self.player.store(Arc::new(Arc::downgrade(player)));
-    }
-
-    pub(crate) async fn wait_for_login_admission<T>(
-        &self,
-        wait: impl Future<Output = T>,
-    ) -> Option<T> {
-        const MAX_PENDING_LOGIN_BYTES: usize = 64 * 1024;
-
-        let mut reader = self
-            .network_reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()?;
-        let verdict = tokio::select! {
-            biased;
-            () = self.await_close_interrupt() => None,
-            result = reader.prefetch_until_disconnect(MAX_PENDING_LOGIN_BYTES) => {
-                if let Err(error) = result {
-                    debug!(client_id = self.id, %error, "Connection failed while waiting for admission");
-                }
-                self.close();
-                None
-            }
-            verdict = wait => Some(verdict),
-        };
-        if verdict.is_some() {
-            *self
-                .network_reader
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reader);
-        }
-        verdict
+    pub fn set_player(&self, player: Arc<Player>) {
+        self.player.store(Arc::new(Some(player)));
     }
 
     pub async fn progress_player_packets(&self, player: &Arc<Player>, server: &Arc<Server>) {
@@ -434,6 +269,8 @@ impl JavaClient {
         let keep_alive_time = server.advanced_config.networking.java.keep_alive_time;
         let mut keep_alive_interval =
             tokio::time::interval(std::time::Duration::from_secs(keep_alive_time.max(1)));
+        let timeout_duration =
+            std::time::Duration::from_secs(keep_alive_time.saturating_mul(2).max(1));
 
         // Skip the immediate first tick so we don't send a keep-alive the exact millisecond they join
         keep_alive_interval.tick().await;
@@ -442,27 +279,19 @@ impl JavaClient {
             tokio::select! {
                 // KEEP-ALIVE TIMER
                 _ = keep_alive_interval.tick() => {
-                    // Check whether a sent keep-alive has gone unanswered for too long
+                    // Check if the client has timed out on keep-alive responses or no packet activity
                     let has_timed_out = {
                         let pending = self
                             .pending_keep_alives
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        pending
-                            .iter()
-                            .any(|(_, send_time)| send_time.elapsed() > KEEP_ALIVE_TIMEOUT)
-                    };
+                        pending.iter().any(|(_, send_time)| send_time.elapsed() > timeout_duration)
+                    } || (self.wait_for_keep_alive.load(Ordering::Relaxed) && self.last_keep_alive_time.load().elapsed() > timeout_duration)
+                      || (self.last_packet_time.load().elapsed() > timeout_duration);
 
                     if has_timed_out {
                         self.kick(pumpkin_macros::translate_cross!(translation::java::DISCONNECT_TIMEOUT, translation::bedrock::DISCONNECT_TIMEOUT)).await;
                         break;
-                    }
-
-                    // Vanilla sends the next keep-alive only once the previous one was
-                    // answered (`keepAlivePending`); the timeout above kicks a peer that
-                    // never answers instead of piling more challenges on top.
-                    if self.wait_for_keep_alive.load(Ordering::Relaxed) {
-                        continue;
                     }
 
                     let keep_alive_id = i64::from(
@@ -548,27 +377,11 @@ impl JavaClient {
         }
     }
 
-    /// Enqueue an async packet handler to run after every previously enqueued
-    /// handler for this client. Vanilla handles chat, command, chat-ack and session
-    /// packets inline on the server thread in arrival order; chaining the jobs here
-    /// keeps that order without blocking a Tokio worker.
-    fn enqueue_ordered_packet<F>(&self, server: &Arc<Server>, task: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let mut tail = self
-            .deferred_packet_tail
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = tail.take();
-        // The spawn happens under the lock so two packets cannot both observe an empty tail.
-        *tail = Some(server.spawn_task(chain_after(previous, task)));
-    }
-
     /// Queues the chunks and reports which were sent and why the others were not.
     pub async fn send_chunks(&self, chunks: &[SyncChunk]) -> ChunkSendOutcome {
         let mut outcome = ChunkSendOutcome::default();
-        let Some(player) = self.player.load().upgrade() else {
+        let player = self.player.load_full();
+        let Some(player) = player.as_ref() else {
             return outcome;
         };
         let Some(server) = player.world().server.upgrade() else {
@@ -658,18 +471,23 @@ impl JavaClient {
     }
 
     /// Outbound choke point of all enqueue/send paths. `None` when the packet must be dropped.
-    /// The `Transform`, if any, is run by the writer (see [`Self::outgoing_transform`]).
+    /// The returned extra packets must be queued right after the packet itself.
     fn reserve_pending_bytes(
         &self,
         packet_data: Bytes,
         observe: bool,
-    ) -> Option<(Bytes, usize, Option<Transform>)> {
+    ) -> Option<(Bytes, usize, Vec<Bytes>)> {
         if self.close_token.is_cancelled() {
             return None;
         }
-        let transform = self.outgoing_transform(&packet_data, observe);
+        let (packet_data, extras) = self.translate_outgoing(packet_data, observe);
+        let Some(packet_data) = packet_data else {
+            // Extra packets still go out when the packet itself was cancelled.
+            self.queue_extra_packets(extras);
+            return None;
+        };
         let packet_len = self.reserve_bytes(packet_data.len())?;
-        Some((packet_data, packet_len, transform))
+        Some((packet_data, packet_len, extras))
     }
 
     /// Adds `packet_len` to the pending bytes. `None` (and the connection closed) on overflow.
@@ -692,181 +510,96 @@ impl JavaClient {
         Some(packet_len)
     }
 
+    /// Queues packets a `PacketSentEvent` handler added, already in the client's format.
+    fn queue_extra_packets(&self, extras: Vec<Bytes>) {
+        for extra in extras {
+            let Some(packet_len) = self.reserve_bytes(extra.len()) else {
+                return;
+            };
+            if !self.queue_outgoing(OutgoingPacket::normal(extra), packet_len) {
+                return;
+            }
+        }
+    }
+
     /// `PacketSentEvent` for clients the multiversion plugin admitted below
     /// `CURRENT_MC_VERSION`: it gets the 26.3 id + payload and rewrites both.
-    /// A cancelled packet is dropped; the extra packets a handler added are sent either way.
+    /// The packet is `None` when cancelled; the extra packets are sent either way.
     ///
     /// For clients on `CURRENT_MC_VERSION` the event is fired as a read-only observation
     /// (cancellable) for packets in the play state when `observe` is set, so packet-level
     /// plugins (anti-cheats, protocol libraries) see every outbound packet. `observe` is
     /// `false` for packets a plugin injected itself, to avoid echoing them back.
-    ///
-    /// The event is fired by the outgoing writer task, not here: packets are queued from
-    /// the tick, often while it holds world and entity-tracker locks, and blocking there on
-    /// a plugin call deadlocks once every Tokio worker waits on one of those locks.
-    /// `None` when the packet goes out as is.
-    fn outgoing_transform(&self, packet_data: &Bytes, observe: bool) -> Option<Transform> {
+    fn translate_outgoing(&self, packet_data: Bytes, observe: bool) -> (Option<Bytes>, Vec<Bytes>) {
         let current_version = self.version.load() == CURRENT_MC_VERSION;
         if current_version
             && (!observe || !matches!(self.connection_state.load(), ConnectionState::Play))
         {
-            return None;
+            return (Some(packet_data), Vec::new());
         }
-        let player = self.player.load().upgrade()?;
-        let server = player.world().server.upgrade()?;
-        let version = self.version.load();
-        let native = !current_version && server.advanced_config.multiversion.enabled;
-        let has_handlers = server.plugin_manager.has_handlers::<PacketSentEvent>();
-        if !native && !has_handlers {
-            return None;
+        let player = self.player.load_full();
+        let Some(player) = player.as_ref() else {
+            return (Some(packet_data), Vec::new());
+        };
+        let Some(server) = player.world().server.upgrade() else {
+            return (Some(packet_data), Vec::new());
+        };
+        if !server.plugin_manager.has_handlers::<PacketSentEvent>() {
+            return (Some(packet_data), Vec::new());
         }
 
-        let packet_data = packet_data.clone();
-        Some(Box::pin(async move {
-            let mut reader = &packet_data[..];
-            let Ok(packet_id) = reader.get_var_int() else {
-                return Transformed {
-                    packet: Some(packet_data),
-                    extras: Vec::new(),
-                };
-            };
-            let payload = packet_data.slice(packet_data.len() - reader.len()..);
-            let mut id = packet_id.0;
-            let mut payload = payload;
-            let mut extras = Vec::new();
-            if has_handlers {
-                let mut event = PacketSentEvent::new_raw(player.clone(), id, payload);
-                server.plugin_manager.fire(&server, &mut event).await;
-                extras.extend(
-                    event
-                        .extra_packets
-                        .iter()
-                        .filter_map(|(id, payload)| frame_packet(*id, payload)),
-                );
-                if event.cancelled {
-                    return Transformed {
-                        packet: None,
-                        extras,
-                    };
-                }
-                if current_version {
-                    return Transformed {
-                        packet: Some(packet_data),
-                        extras,
-                    };
-                }
-                id = event.packet_id;
-                payload = event.payload;
-            }
-            if !native {
-                return Transformed {
-                    packet: frame_packet(id, &payload),
-                    extras,
-                };
-            }
-            let viewer = player.gameprofile.id.as_u128();
-            let out = pumpkin_multiversion::outgoing_play(viewer, version, id, &payload);
-            extras.extend(
-                out.extras
-                    .iter()
-                    .filter_map(|(id, payload)| frame_packet(*id, payload)),
-            );
-            let packet = out
-                .packet
-                .and_then(|(id, payload)| frame_packet(id, &payload));
-            Transformed { packet, extras }
-        }))
+        let mut reader = &packet_data[..];
+        let Ok(packet_id) = reader.get_var_int() else {
+            return (Some(packet_data), Vec::new());
+        };
+        let payload = packet_data.slice(packet_data.len() - reader.len()..);
+        let mut event = PacketSentEvent::new_raw(player.clone(), packet_id.0, payload);
+        event = server.plugin_manager.fire_blocking(&server, event);
+
+        let extras = event
+            .extra_packets
+            .iter()
+            .filter_map(|(id, payload)| frame_packet(*id, payload))
+            .collect();
+        if event.cancelled {
+            return (None, extras);
+        }
+        if current_version {
+            return (Some(packet_data), extras);
+        }
+        (frame_packet(event.packet_id, &event.payload), extras)
     }
 
     pub fn try_enqueue_packet(&self, packet_data: Bytes) {
         self.try_enqueue_packet_data(packet_data);
     }
 
-    /// Whether no `Transform` is needed: nothing translates or observes the packet.
-    fn goes_out_unchanged(&self, observe: bool) -> bool {
-        if self.version.load() != CURRENT_MC_VERSION {
-            return false;
-        }
-        if !observe || !matches!(self.connection_state.load(), ConnectionState::Play) {
-            return true;
-        }
-        !self
-            .player
-            .load()
-            .upgrade()
-            .and_then(|player| player.world().server.upgrade())
-            .is_some_and(|server| server.plugin_manager.has_handlers::<PacketSentEvent>())
-    }
-
-    /// `false` when the packet was dropped instead (cancelled, closed, buffer full). A short
-    /// packet collected in a `PacketSink` counts as queued: a connection that is closed
-    /// before the sink hands it over drops it there.
+    /// `false` when the packet was dropped instead (cancelled, closed, buffer full).
     pub fn try_enqueue_packet_data(&self, packet_data: Bytes) -> bool {
-        if self.goes_out_unchanged(true) && tick_runs::push(self, &packet_data) {
-            return true;
-        }
-        let Some((packet_data, packet_len, transform)) =
-            self.reserve_pending_bytes(packet_data, true)
+        let Some((packet_data, packet_len, extras)) = self.reserve_pending_bytes(packet_data, true)
         else {
             return false;
         };
-        self.queue_outgoing(
-            OutgoingPacket::normal(packet_data).with_transform(transform),
-            packet_len,
-        )
-    }
-
-    /// Queues the packets of `run` in order, like `Self::try_enqueue_packet` for each of
-    /// them, but with one queue operation for all.
-    pub fn try_enqueue_run(&self, run: PacketRun) {
-        if !self.goes_out_unchanged(true) {
-            // Each packet has its own `PacketSentEvent`.
-            for packet in run.into_packets() {
-                self.try_enqueue_packet(packet);
-            }
-            return;
+        let queued = self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len);
+        if queued {
+            self.queue_extra_packets(extras);
         }
-        if run.is_empty() || self.close_token.is_cancelled() {
-            return;
-        }
-        let Some(len) = self.reserve_bytes(run.bytes.len()) else {
-            return;
-        };
-        let queued = {
-            let mut batch = self.lock_tick_batch();
-            if self.suspend_flushing.load(Ordering::Acquire) {
-                batch.push(BatchItem::Run(run));
-                true
-            } else {
-                self.send_after_tick_batch(
-                    &mut batch,
-                    OutgoingPacket::Batch(vec![BatchItem::Run(run)]),
-                )
-            }
-        };
-        if !queued {
-            self.close_after_failed_queue(len);
-        }
-    }
-
-    /// `Self::try_enqueue_run` for several runs in order, copied into one for the writer
-    /// task. The runs keep their room, so a tick phase can fill them again.
-    pub fn try_enqueue_runs<'a>(&self, runs: impl Iterator<Item = &'a PacketRun> + Clone) {
-        self.try_enqueue_run(PacketRun::merged(runs));
+        queued
     }
 
     /// Like [`Self::try_enqueue_packet_data`] but does not fire `PacketSentEvent` for
     /// current-version clients. For packets that a plugin already observed itself.
     pub fn try_enqueue_packet_data_unobserved(&self, packet_data: Bytes) -> bool {
-        let Some((packet_data, packet_len, transform)) =
+        let Some((packet_data, packet_len, extras)) =
             self.reserve_pending_bytes(packet_data, false)
         else {
             return false;
         };
-        self.queue_outgoing(
-            OutgoingPacket::normal(packet_data).with_transform(transform),
-            packet_len,
-        )
+        let queued = self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len);
+        if queued {
+            self.queue_extra_packets(extras);
+        }
+        queued
     }
 
     /// Queues an already-formatted raw Java packet (`packet_id` + client-version `payload`)
@@ -886,32 +619,9 @@ impl JavaClient {
 
     /// `false` once the writer is gone. Then the connection is closed.
     fn queue_outgoing(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
-        self.queue_collected();
-        let queued = {
-            let mut batch = self.lock_tick_batch();
-            match packet {
-                // Mid-tick nothing is flushed anyway, so ordinary packets wait here: one
-                // queue operation and one writer wake-up per tick instead of one per packet.
-                OutgoingPacket::Data {
-                    data,
-                    completion: None,
-                    transform: None,
-                    ..
-                } if self.suspend_flushing.load(Ordering::Acquire) => {
-                    batch.push(BatchItem::Packet(data));
-                    true
-                }
-                packet => self.send_after_tick_batch(&mut batch, packet),
-            }
-        };
-        if !queued {
-            self.close_after_failed_queue(packet_len);
+        if self.outgoing_packet_queue_send.send(packet).is_ok() {
+            return true;
         }
-        queued
-    }
-
-    /// The writer is gone, so `packet_len` reserved bytes will never be written.
-    fn close_after_failed_queue(&self, packet_len: usize) {
         decrement_pending_bytes(&self.pending_bytes, packet_len);
         // It is expected that the packet will fail if closed
         if !self.close_token.is_cancelled() {
@@ -922,6 +632,7 @@ impl JavaClient {
             // Connection to the client closed since the stream is in an unknown state
             self.close();
         }
+        false
     }
 
     pub async fn await_close_interrupt(&self) {
@@ -964,7 +675,8 @@ impl JavaClient {
                 self.serialize_packet(&packet).ok()
             }
             ConnectionState::Config => {
-                let packet = CConfigDisconnect::new(reason);
+                let reason_text = reason.clone().get_text();
+                let packet = CConfigDisconnect::new(&reason_text);
                 self.serialize_packet(&packet).ok()
             }
             ConnectionState::Play => {
@@ -976,14 +688,16 @@ impl JavaClient {
     }
 
     pub fn try_kick(&self, reason: &TextComponent) {
-        if let Some(data) = self.serialize_disconnect(reason) {
-            let transform = self.outgoing_transform(&data, false);
+        if let Some(data) = self
+            .serialize_disconnect(reason)
+            .and_then(|data| self.translate_outgoing(data, false).0)
+        {
             let packet_len = data.len();
             let _ = self.pending_bytes.fetch_add(packet_len, Ordering::AcqRel);
             // The writer drains and flushes it after `close()`
             if self
                 .outgoing_packet_queue_send
-                .send(OutgoingPacket::normal(data).with_transform(transform))
+                .send(OutgoingPacket::normal(data))
                 .is_err()
             {
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
@@ -1036,17 +750,15 @@ impl JavaClient {
         packet: Bytes,
         make: fn(Bytes, oneshot::Sender<()>) -> OutgoingPacket,
     ) -> bool {
-        let Some((packet, packet_len, transform)) = self.reserve_pending_bytes(packet, true) else {
+        let Some((packet, packet_len, extras)) = self.reserve_pending_bytes(packet, true) else {
             return false;
         };
 
         let (completion_tx, completion_rx) = oneshot::channel();
-        if !self.queue_outgoing(
-            make(packet, completion_tx).with_transform(transform),
-            packet_len,
-        ) {
+        if !self.queue_outgoing(make(packet, completion_tx), packet_len) {
             return false;
         }
+        self.queue_extra_packets(extras);
 
         if completion_rx.await.is_err() && !self.close_token.is_cancelled() {
             // The outgoing packet task dropped before confirming the write.
@@ -1072,17 +784,6 @@ impl JavaClient {
 
     pub fn serialize_packet<P: ClientPacket>(&self, packet: &P) -> Result<Bytes, WritingError> {
         Self::serialize_packet_for_version(packet, CURRENT_MC_VERSION)
-    }
-
-    /// Vanilla's `UPDATE_RECIPES`, sent on join and after a datapack reload: the recipe property
-    /// sets followed by the stonecutter list.
-    pub fn stonecutter_recipes_packet(&self, dynamic_recipes: &[DynamicRecipe]) -> Option<Bytes> {
-        let version = self.version.load();
-        if version < JavaMinecraftVersion::V_1_21_2 {
-            return None;
-        }
-        let recipes = stonecutter_update_recipes_data(dynamic_recipes, version).ok()?;
-        self.serialize_packet(&CUpdateRecipes::new(&recipes)).ok()
     }
 
     /// `false` when the packet was dropped instead (cancelled, closed, buffer full).
@@ -1111,8 +812,15 @@ impl JavaClient {
         Self::write_packet_for_version(packet, CURRENT_MC_VERSION, write)
     }
 
-    /// Spawns the per-connection outgoing writer task, which serializes, transforms
-    /// (`PacketSentEvent`) and flushes queued packets on this client's FIFO.
+    /// Handles an incoming packet, routing it to the appropriate handler based on the current connection state.
+    ///
+    /// This function takes a `RawPacket` and routes it to the corresponding handler based on the current connection state.
+    /// It supports the following connection states:
+    ///
+    /// - **Handshake:** Handles handshake packets.
+    /// - **Status:** Handles status request and ping packets.
+    /// - **Login/Transfer:** Handles login and transfer packets.
+    /// - **Config:** Handles configuration packets.
     pub fn start_outgoing_packet_task(&mut self) {
         let Some(packet_receiver) = self.outgoing_packet_queue_recv.take() else {
             return;
@@ -1153,13 +861,7 @@ impl JavaClient {
     /// This function does not attempt to send any disconnect packets to the client.
     /// Packets already queued are still written and flushed, bounded by `DISCONNECT_FLUSH_TIMEOUT`.
     pub fn close(&self) {
-        self.queue_collected();
-        self.send_tick_batch(&mut self.lock_tick_batch());
         self.close_token.cancel();
-        self.latency
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1173,33 +875,8 @@ impl JavaClient {
         server: &Arc<Server>,
         packet: &RawPacket,
     ) -> Result<(), Box<dyn PumpkinError>> {
-        // Older clients' packets are converted to 26.3 below, so handlers see 26.3.
+        // The multiversion plugin has converted older clients' packets to 26.3 by now.
         let version = CURRENT_MC_VERSION;
-        let native_packet;
-        let packet = if server.advanced_config.multiversion.enabled
-            && self.version.load() != CURRENT_MC_VERSION
-        {
-            let Some((id, payload)) = pumpkin_multiversion::incoming_play(
-                self.version.load(),
-                packet.id,
-                &packet.payload,
-                || {
-                    (
-                        player.living_entity.entity.yaw.load(),
-                        player.living_entity.entity.pitch.load(),
-                    )
-                },
-            ) else {
-                return Ok(());
-            };
-            native_packet = RawPacket {
-                id,
-                payload: payload.into(),
-            };
-            &native_packet
-        } else {
-            packet
-        };
 
         let event_payload;
         let (packet_id, mut payload) = if server
@@ -1211,7 +888,7 @@ impl JavaClient {
                 packet.id,
                 packet.payload.clone(),
             );
-            server.plugin_manager.fire_blocking(server, &mut event);
+            event = server.plugin_manager.fire_blocking(server, event);
             if event.cancelled {
                 return Ok(());
             }
@@ -1236,13 +913,7 @@ impl JavaClient {
             }
             id if id == SChatAck::to_id(version) => {
                 let packet = SChatAck::read(&mut payload, &version)?;
-                let client_platform = player.client.clone();
-                let player_c = player.clone();
-                self.enqueue_ordered_packet(server, async move {
-                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
-                        client.handle_chat_ack(&player_c, &packet);
-                    }
-                });
+                self.handle_chat_ack(player, &packet);
             }
             id if id == SChatCommand::to_id(version) => {
                 let packet = SChatCommand::read(&mut payload, &version)?;
@@ -1250,7 +921,7 @@ impl JavaClient {
                 let client_platform = player.client.clone();
                 let player_c = player.clone();
                 let server_c = server.clone();
-                self.enqueue_ordered_packet(server, async move {
+                server.spawn_task(async move {
                     if let ClientPlatform::Java(client) = client_platform.as_ref() {
                         let packet = SChatCommand { command: &cmd };
                         client
@@ -1272,7 +943,7 @@ impl JavaClient {
                 let client_platform = player.client.clone();
                 let player_c = player.clone();
                 let server_c = server.clone();
-                self.enqueue_ordered_packet(server, async move {
+                server.spawn_task(async move {
                     if let ClientPlatform::Java(client) = client_platform.as_ref() {
                         let packet = SChatCommand { command: &cmd };
                         client
@@ -1293,7 +964,7 @@ impl JavaClient {
                 let client_platform = player.client.clone();
                 let player_c = player.clone();
                 let server_c = server.clone();
-                self.enqueue_ordered_packet(server, async move {
+                server.spawn_task(async move {
                     if let ClientPlatform::Java(client) = client_platform.as_ref() {
                         let packet = SChatMessage {
                             message: &msg,
@@ -1328,7 +999,11 @@ impl JavaClient {
                 );
             }
             id if id == SMoveVehicle::to_id(version) => {
-                self.handle_move_vehicle(player, &SMoveVehicle::read(&mut payload, &version)?);
+                self.handle_move_vehicle(
+                    player,
+                    &SMoveVehicle::read(&mut payload, &version)?,
+                    server,
+                );
             }
             id if id == SPaddleBoat::to_id(version) => {
                 self.handle_paddle_boat(player, &SPaddleBoat::read(&mut payload, &version)?);
@@ -1538,7 +1213,7 @@ impl JavaClient {
                 let client_platform = player.client.clone();
                 let player_c = player.clone();
                 let server_c = server.clone();
-                self.enqueue_ordered_packet(server, async move {
+                server.spawn_task(async move {
                     if let ClientPlatform::Java(client) = client_platform.as_ref() {
                         client
                             .handle_chat_session_update(&player_c, &server_c, session)
@@ -1549,12 +1224,12 @@ impl JavaClient {
             id if id == SCustomPayload::to_id(version) => {
                 let payload = SCustomPayload::read(&mut payload, &version)?;
                 let channel_str = payload.channel.to_string();
-                let mut event = PlayerCustomPayloadEvent::new(
+                let event = PlayerCustomPayloadEvent::new(
                     player.clone(),
                     channel_str.clone(),
                     Bytes::copy_from_slice(payload.data),
                 );
-                server.plugin_manager.fire_blocking(server, &mut event);
+                server.plugin_manager.fire_blocking(server, event);
 
                 if channel_str == "minecraft:register" {
                     if let Ok(channels_data) = std::str::from_utf8(payload.data) {
@@ -1564,13 +1239,13 @@ impl JavaClient {
                                     player.clone(),
                                     ch.to_string(),
                                 );
-                                server.plugin_manager.fire_blocking(server, &mut reg_event);
-                                let mut ch_event = crate::plugin::api::events::player::player_channel::PlayerChannelEvent {
+                                reg_event = server.plugin_manager.fire_blocking(server, reg_event);
+                                let ch_event = crate::plugin::api::events::player::player_channel::PlayerChannelEvent {
                                     player: player.clone(),
                                     channel: ch.to_string(),
                                     cancelled: false,
                                 };
-                                server.plugin_manager.fire_blocking(server, &mut ch_event);
+                                server.plugin_manager.fire_blocking(server, ch_event);
                             }
                         }
                     }
@@ -1583,9 +1258,7 @@ impl JavaClient {
                                 player.clone(),
                                 ch.to_string(),
                             );
-                            server
-                                .plugin_manager
-                                .fire_blocking(server, &mut unreg_event);
+                            unreg_event = server.plugin_manager.fire_blocking(server, unreg_event);
                         }
                     }
                 } else if channel_str == "minecraft:brand" {
@@ -1624,12 +1297,12 @@ impl JavaClient {
                     &mut payload,
                     &version,
                 )?;
-                let mut event = crate::plugin::api::events::dialog::dialog_click_action::DialogClickActionEvent::new(
+                let event = crate::plugin::api::events::dialog::dialog_click_action::DialogClickActionEvent::new(
                     player.clone(),
                     packet.action_id.to_string(),
                     packet.payload.map(Bytes::copy_from_slice),
                 );
-                server.plugin_manager.fire_blocking(server, &mut event);
+                server.plugin_manager.fire_blocking(server, event);
             }
             id if id == SSelectTrade::to_id(version) => {
                 self.handle_select_trade(player, &SSelectTrade::read(&mut payload, &version)?);
@@ -1710,45 +1383,9 @@ impl JavaClient {
                 self.handle_configuration_acknowledged(player);
             }
             _ => {
-                // Vanilla resolves play packets by id while decoding: an id with no
-                // packet is a protocol error and disconnects with `disconnect.packetError`.
-                self.try_kick(&TextComponent::translate(
-                    translation::java::DISCONNECT_PACKETERROR,
-                    Vec::new(),
-                ));
+                warn!("Failed to handle player packet id {}", packet_id);
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod ordered_packet_tests {
-    use super::chain_after;
-    use std::sync::{Arc, Mutex};
-
-    fn push(log: &Mutex<Vec<u8>>, value: u8) {
-        log.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(value);
-    }
-
-    #[tokio::test]
-    async fn a_queued_packet_runs_after_the_previous_one_finished() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let first_log = log.clone();
-        let first = tokio::spawn(async move {
-            push(&first_log, 1);
-        });
-        let second_log = log.clone();
-        let second = tokio::spawn(chain_after(Some(first), async move {
-            push(&second_log, 2);
-        }));
-        let _ = second.await;
-        assert!(
-            *log.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                == [1, 2]
-        );
     }
 }

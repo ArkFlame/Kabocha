@@ -356,10 +356,7 @@ crate::impl_abstract_horse!(
         }
 
         fn can_jump(&self) -> bool {
-            !self.refuse_to_move()
-                && self.is_saddled()
-                && self.dash_cooldown.load(Ordering::Relaxed) <= 0
-                && self.get_entity().on_ground.load(Ordering::Relaxed)
+            !self.refuse_to_move() && self.is_saddled()
         }
 
         fn handle_start_jump(&self, _jump_scale: i32) {
@@ -382,11 +379,8 @@ crate::impl_abstract_horse!(
             if could_heal {
                 living.heal(2.0);
             }
-            // Vanilla CamelHusk cannot breed: no love state, so no hearts or mating.
-            let could_set_in_love = !self.is_husk()
-                && self.is_tamed()
-                && self.get_age() == 0
-                && self.can_fall_in_love();
+            let could_set_in_love =
+                self.is_tamed() && self.get_age() == 0 && !self.mob_entity.is_in_love();
             if could_set_in_love {
                 self.set_in_love(player);
             }
@@ -425,10 +419,6 @@ impl Animal for CamelEntity {
         })
     }
 
-    fn can_fall_in_love(&self) -> bool {
-        !self.is_husk() && !self.mob_entity.is_in_love()
-    }
-
     fn can_mate(&self, partner: &dyn EntityBase) -> bool {
         !self.is_husk() && self.can_mate_with(partner, &[&EntityType::CAMEL])
     }
@@ -436,6 +426,10 @@ impl Animal for CamelEntity {
 
 impl Mob for CamelEntity {
     crate::abstract_horse_mob_hooks!(always_tamed);
+
+    fn mob_max_passengers(&self) -> usize {
+        MAX_PASSENGERS
+    }
 
     fn charge_speed_modifier(&self) -> f32 {
         if self.get_entity().entity_type == &EntityType::CAMEL_HUSK {
@@ -465,12 +459,6 @@ impl Mob for CamelEntity {
 
     fn can_be_leashed(&self) -> bool {
         !self.is_mob_controlled()
-    }
-
-    // Vanilla Animal.isPreventingPlayerRest returns false, so a camel (and a camel husk)
-    // never keeps a player from sleeping.
-    fn is_preventing_player_rest(&self, _player: &dyn EntityBase) -> bool {
-        false
     }
 
     fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
@@ -619,12 +607,6 @@ impl Mob for CamelEntity {
     }
 
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
-        // Vanilla CamelHusk.interact calls setPersistenceRequired before delegating to super.
-        if self.is_husk() {
-            self.mob_entity
-                .persistence_required
-                .store(true, Ordering::Relaxed);
-        }
         if let Some(result) = self.handle_important_interactions(player, item_stack) {
             return result;
         }

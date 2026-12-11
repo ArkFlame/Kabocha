@@ -7,6 +7,8 @@ use pumpkin_util::{
     version::JavaMinecraftVersion,
 };
 
+/// Vanilla `NewMinecartBehavior.MinecartStep`.
+#[derive(Clone, Copy)]
 pub struct MinecartStep {
     pub position: Vector3<f64>,
     pub movement: Vector3<f64>,
@@ -43,7 +45,7 @@ impl ClientPacket for CMoveMinecartAlongTrack<'_> {
             write.write_f64_be(step.movement.x)?;
             write.write_f64_be(step.movement.y)?;
             write.write_f64_be(step.movement.z)?;
-            // `ByteBufCodecs.ROTATION_BYTE`.
+            // `ByteBufCodecs.ROTATION_BYTE`
             write.write_u8(pack_degrees(step.yaw))?;
             write.write_u8(pack_degrees(step.pitch))?;
             write.write_f32_be(step.weight)?;
@@ -66,11 +68,11 @@ mod tests {
             weight: 1.0,
         };
         let mut buf = Vec::new();
-        let written = CMoveMinecartAlongTrack::new(VarInt(5), &[step])
-            .write_packet_data(&mut buf, &JavaMinecraftVersion::V_26_3);
-        assert!(written.is_ok());
+        CMoveMinecartAlongTrack::new(VarInt(5), &[step])
+            .write_packet_data(&mut buf, &JavaMinecraftVersion::V_26_3)
+            .unwrap();
         // id, step count, six doubles, `ROTATION_BYTE` yaw and pitch, float weight.
         assert_eq!(buf.len(), 1 + 1 + 6 * 8 + 2 + 4);
-        assert_eq!(buf[50..52], [64, 0xE0]);
+        assert_eq!(buf[50..], [64, 0xE0, 0x3F, 0x80, 0x00, 0x00]);
     }
 }

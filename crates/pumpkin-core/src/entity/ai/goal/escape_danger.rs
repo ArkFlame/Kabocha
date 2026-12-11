@@ -21,19 +21,17 @@ pub type PanicTag = fn(&dyn Mob) -> &'static Tag;
 /// Ends a panic route early, as vanilla `PandaPanicGoal.canContinueToUse` does for a sitting panda.
 pub type GiveUpCheck = fn(&dyn Mob) -> bool;
 
+/// Extra `shouldPanic` check on the mob itself, as in vanilla `FoxPanicGoal`.
+pub type PanicCondition = fn(&dyn Mob) -> bool;
+
 fn panic_causes(_mob: &dyn Mob) -> &'static Tag {
     &tag::DamageType::MINECRAFT_PANIC_CAUSES
-}
-
-/// Vanilla `TamableAnimalPanicGoal`: only environmental damage (fire, lava, lightning,
-/// freezing, cactus, ...) panics, so a hit from a player does not interrupt the fight.
-pub fn panic_environmental(_mob: &dyn Mob) -> &'static Tag {
-    &tag::DamageType::MINECRAFT_PANIC_ENVIRONMENTAL_CAUSES
 }
 
 pub struct EscapeDangerGoal {
     speed: f64,
     panic_tag: PanicTag,
+    panic_when: Option<PanicCondition>,
     give_up_when: Option<GiveUpCheck>,
     goal_control: Controls,
     target: Option<Vector3<f64>>,
@@ -49,6 +47,7 @@ impl EscapeDangerGoal {
         Box::new(Self {
             speed,
             panic_tag: panic_causes,
+            panic_when: None,
             give_up_when: None,
             goal_control: Controls::MOVE,
             target: None,
@@ -57,13 +56,6 @@ impl EscapeDangerGoal {
             teleport_to_owner: false,
             water_search_xz: None,
         })
-    }
-
-    /// Panics only on `#minecraft:panic_environmental_causes` damage (fire, lava, lightning…),
-    /// not on being hit by a player or mob — vanilla's `TamableAnimalPanicGoal` default.
-    #[must_use]
-    pub fn new_environmental(speed: f64) -> Box<Self> {
-        Self::new(speed).with_panic_tag(panic_environmental)
     }
 
     #[must_use]
@@ -96,6 +88,13 @@ impl EscapeDangerGoal {
         self
     }
 
+    /// Extra condition required for `should_panic` to hold.
+    #[must_use]
+    pub const fn when(mut self: Box<Self>, panic_when: PanicCondition) -> Box<Self> {
+        self.panic_when = Some(panic_when);
+        self
+    }
+
     /// The mob stops its route and the goal ends as soon as `give_up_when` holds.
     #[must_use]
     pub const fn giving_up_when(mut self: Box<Self>, give_up_when: GiveUpCheck) -> Box<Self> {
@@ -111,10 +110,12 @@ impl EscapeDangerGoal {
     /// Only damage of the mob's panic tag (`#minecraft:panic_causes` by default) makes it flee,
     /// and only while the source is still remembered.
     fn should_panic(&self, mob: &dyn Mob) -> bool {
-        mob.get_mob_entity()
-            .living_entity
-            .get_last_damage_type()
-            .is_some_and(|damage_type| damage_type.has_tag((self.panic_tag)(mob)))
+        self.panic_when.is_none_or(|check| check(mob))
+            && mob
+                .get_mob_entity()
+                .living_entity
+                .get_last_damage_type()
+                .is_some_and(|damage_type| damage_type.has_tag((self.panic_tag)(mob)))
     }
 
     /// Nearest water within `xz_dist` blocks horizontally, only when the mob is not stuck in a block.

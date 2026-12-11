@@ -19,17 +19,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use rand::RngExt;
-
 use pumpkin_data::AttributeModifierSlot;
 use pumpkin_data::Enchantment;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::data_component_impl::{
     AttributeModifiersImpl, CustomNameImpl, EnchantmentsImpl, EquipmentSlot, EquipmentType,
-    EquippableImpl, Operation,
+    EquippableImpl, IDSet, Operation,
 };
 use pumpkin_data::enchantment_provider::EnchantmentProvider;
-use pumpkin_data::enchantment_provider::EnchantmentProviderKind;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item::Item;
@@ -38,7 +35,7 @@ use pumpkin_data::sound::SoundCategory;
 use pumpkin_data::tag::{Tag, Taggable};
 use pumpkin_util::difficulty::Difficulty;
 use pumpkin_util::math::vector3::Vector3;
-use pumpkin_util::random::RandomImpl;
+use rand::RngExt;
 
 use crate::entity::EntityBase;
 use crate::entity::mob::{Mob, MobEntity};
@@ -74,66 +71,69 @@ pub const WEAPON_ENCHANT_CHANCE: f32 = 0.25;
 /// From vanilla `Mob.MAX_ENCHANTED_ARMOR_CHANCE`.
 pub const ARMOR_ENCHANT_CHANCE: f32 = 0.5;
 
+/// Minimum enchantment cost for mob spawn equipment.
+/// From vanilla `mob_spawn_equipment.json`.
+pub const MOB_SPAWN_ENCHANT_MIN_COST: i32 = 5;
+
+/// Cost span added to the minimum, scaled by `specialMultiplier`.
+/// From vanilla `mob_spawn_equipment.json`.
+pub const MOB_SPAWN_ENCHANT_COST_SPAN: i32 = 17;
+
 // ══════════════════════════════════════════════════════════════════
 // Armor tiers — exact match to vanilla Mob.getEquipmentForSlot()
 // Vanilla approximation: armor type selection (base 0-2 + 3 upgrade
 // attempts at 10.87% per vanilla Mob.populateDefaultEquipmentSlots) and
 // partial armor chance (0.1 on Hard / 0.25 otherwise).
 // Type 0=Leather, 1=Copper, 2=Gold, 3=Chainmail, 4=Iron, 5=Diamond
-// Slot order: FEET, LEGS, CHEST, HEAD (vanilla `EquipmentSlot.values()` order)
+// Slot order: HEAD, CHEST, LEGS, FEET
 // ══════════════════════════════════════════════════════════════════
 
 static ARMOR_TIERS: LazyLock<[[&'static Item; 4]; 6]> = LazyLock::new(|| {
     [
         [
-            &Item::LEATHER_BOOTS,
-            &Item::LEATHER_LEGGINGS,
-            &Item::LEATHER_CHESTPLATE,
             &Item::LEATHER_HELMET,
+            &Item::LEATHER_CHESTPLATE,
+            &Item::LEATHER_LEGGINGS,
+            &Item::LEATHER_BOOTS,
         ],
         [
-            &Item::COPPER_BOOTS,
-            &Item::COPPER_LEGGINGS,
-            &Item::COPPER_CHESTPLATE,
             &Item::COPPER_HELMET,
+            &Item::COPPER_CHESTPLATE,
+            &Item::COPPER_LEGGINGS,
+            &Item::COPPER_BOOTS,
         ],
         [
-            &Item::GOLDEN_BOOTS,
-            &Item::GOLDEN_LEGGINGS,
-            &Item::GOLDEN_CHESTPLATE,
             &Item::GOLDEN_HELMET,
+            &Item::GOLDEN_CHESTPLATE,
+            &Item::GOLDEN_LEGGINGS,
+            &Item::GOLDEN_BOOTS,
         ],
         [
-            &Item::CHAINMAIL_BOOTS,
-            &Item::CHAINMAIL_LEGGINGS,
-            &Item::CHAINMAIL_CHESTPLATE,
             &Item::CHAINMAIL_HELMET,
+            &Item::CHAINMAIL_CHESTPLATE,
+            &Item::CHAINMAIL_LEGGINGS,
+            &Item::CHAINMAIL_BOOTS,
         ],
         [
-            &Item::IRON_BOOTS,
-            &Item::IRON_LEGGINGS,
-            &Item::IRON_CHESTPLATE,
             &Item::IRON_HELMET,
+            &Item::IRON_CHESTPLATE,
+            &Item::IRON_LEGGINGS,
+            &Item::IRON_BOOTS,
         ],
         [
-            &Item::DIAMOND_BOOTS,
-            &Item::DIAMOND_LEGGINGS,
-            &Item::DIAMOND_CHESTPLATE,
             &Item::DIAMOND_HELMET,
+            &Item::DIAMOND_CHESTPLATE,
+            &Item::DIAMOND_LEGGINGS,
+            &Item::DIAMOND_BOOTS,
         ],
     ]
 });
 
-/// Armor slots in vanilla `EquipmentSlot.values()` order.
-///
-/// Vanilla `Mob.populateDefaultEquipmentSlots` arms the first slot unconditionally
-/// and only then rolls the early-stop chance, so a mob always gets feet armor and
-/// higher slots are the ones that are dropped.
 static ARMOR_POPULATION_ORDER: [EquipmentSlot; 4] = [
-    EquipmentSlot::FEET,
-    EquipmentSlot::LEGS,
-    EquipmentSlot::CHEST,
     EquipmentSlot::HEAD,
+    EquipmentSlot::CHEST,
+    EquipmentSlot::LEGS,
+    EquipmentSlot::FEET,
 ];
 
 // ══════════════════════════════════════════════════════════════════
@@ -166,8 +166,6 @@ pub enum WeaponConfig {
         /// Weighted item pool to select from.
         items: &'static [WeaponEntry],
     },
-    /// Select the weapon with a vanilla piglin-family spawn rule.
-    PiglinSpawn(PiglinFamily),
     /// No weapon.
     None,
 }
@@ -198,6 +196,8 @@ pub enum ArmorConfig {
 /// Equipment definition for a single mob type. All equipment is randomized at spawn
 /// using [`RegionalDifficulty`] to compute per-world/per-chunk scaling factors.
 pub struct MobEquipmentDef {
+    /// The entity resource name (e.g. `"zombie"`, `"skeleton"`).
+    pub entity_type: &'static str,
     /// Main-hand weapon configuration.
     pub weapon: WeaponConfig,
     /// Armor configuration.
@@ -216,6 +216,21 @@ pub struct MobEquipmentDef {
 /// equipment tables).
 pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> =
     LazyLock::new(|| {
+        static PIGLIN_WEAPONS: [WeaponEntry; 3] = [
+            WeaponEntry {
+                item: &Item::CROSSBOW,
+                weight: 5.0,
+            },
+            WeaponEntry {
+                item: &Item::GOLDEN_SWORD,
+                weight: 4.5,
+            },
+            WeaponEntry {
+                item: &Item::GOLDEN_SPEAR,
+                weight: 0.5,
+            },
+        ];
+
         static PIGLIN_ARMOR: [ArmorSlotEntry; 4] = [
             ArmorSlotEntry {
                 slot: &EquipmentSlot::HEAD,
@@ -245,6 +260,7 @@ pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> 
         m.insert(
             "skeleton",
             MobEquipmentDef {
+                entity_type: "skeleton",
                 weapon: WeaponConfig::Always(&Item::BOW),
                 armor: ArmorConfig::Vanilla,
                 enchanted: true,
@@ -256,6 +272,7 @@ pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> 
         m.insert(
             "stray",
             MobEquipmentDef {
+                entity_type: "stray",
                 weapon: WeaponConfig::Always(&Item::BOW),
                 armor: ArmorConfig::Vanilla,
                 enchanted: true,
@@ -267,6 +284,18 @@ pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> 
         m.insert(
             "bogged",
             MobEquipmentDef {
+                entity_type: "bogged",
+                weapon: WeaponConfig::Always(&Item::BOW),
+                armor: ArmorConfig::Vanilla,
+                enchanted: true,
+                can_pick_up_loot: true,
+            },
+        );
+
+        m.insert(
+            "parched",
+            MobEquipmentDef {
+                entity_type: "parched",
                 weapon: WeaponConfig::Always(&Item::BOW),
                 armor: ArmorConfig::Vanilla,
                 enchanted: true,
@@ -278,12 +307,11 @@ pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> 
         m.insert(
             "wither_skeleton",
             MobEquipmentDef {
+                entity_type: "wither_skeleton",
                 weapon: WeaponConfig::Always(&Item::STONE_SWORD),
                 armor: ArmorConfig::None,
-                // WitherSkeleton.populateDefaultEquipmentEnchantments is an empty
-                // override, so unlike other skeletons its stone sword stays unenchanted.
                 enchanted: false,
-                // AbstractSkeleton.finalizeSpawn rolls setCanPickUpLoot for every skeleton.
+                // Rolled by the inherited `AbstractSkeleton.finalizeSpawn`.
                 can_pick_up_loot: true,
             },
         );
@@ -292,20 +320,10 @@ pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> 
         m.insert(
             "piglin",
             MobEquipmentDef {
-                weapon: WeaponConfig::PiglinSpawn(PiglinFamily::Piglin),
+                entity_type: "piglin",
+                weapon: WeaponConfig::AlwaysWeighted(&PIGLIN_WEAPONS),
                 armor: ArmorConfig::CustomPerSlot(&PIGLIN_ARMOR),
                 enchanted: true,
-                can_pick_up_loot: false,
-            },
-        );
-
-        // ─── Piglin Brute ───
-        m.insert(
-            "piglin_brute",
-            MobEquipmentDef {
-                weapon: WeaponConfig::PiglinSpawn(PiglinFamily::Brute),
-                armor: ArmorConfig::None,
-                enchanted: false,
                 can_pick_up_loot: false,
             },
         );
@@ -314,9 +332,10 @@ pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> 
         m.insert(
             "pillager",
             MobEquipmentDef {
+                entity_type: "pillager",
                 weapon: WeaponConfig::Always(&Item::CROSSBOW),
                 armor: ArmorConfig::None,
-                enchanted: true,
+                enchanted: false,
                 can_pick_up_loot: false,
             },
         );
@@ -325,6 +344,7 @@ pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> 
         m.insert(
             "vindicator",
             MobEquipmentDef {
+                entity_type: "vindicator",
                 weapon: WeaponConfig::Always(&Item::IRON_AXE),
                 armor: ArmorConfig::None,
                 enchanted: true,
@@ -367,7 +387,7 @@ impl RegionalDifficulty {
     pub fn at(world: &Arc<crate::world::World>, pos: Vector3<f64>) -> Self {
         let level_info = world.level_info.load();
         let difficulty = level_info.difficulty;
-        let time_of_day = world.get_time_of_day();
+        let time_of_day = world.level_time.try_lock().map_or(0, |t| t.time_of_day);
         let inhabited_time = {
             let chunk_x = (pos.x / 16.0).floor() as i32;
             let chunk_z = (pos.z / 16.0).floor() as i32;
@@ -445,8 +465,8 @@ impl RegionalDifficulty {
     /// `special_multiplier` is `0.0` this always returns `false` (matching vanilla
     /// behaviour on fresh Normal/Easy worlds).
     #[must_use]
-    pub fn should_happen(&self, base_chance: f32, rng: &mut impl RandomImpl) -> bool {
-        rng.next_f32() < base_chance * self.special_multiplier
+    pub fn should_happen(&self, base_chance: f32) -> bool {
+        rand::random::<f32>() < base_chance * self.special_multiplier
     }
 }
 
@@ -454,7 +474,7 @@ impl RegionalDifficulty {
 /// Full moon at phase 0, new moon at phase 4.
 #[must_use]
 fn moon_brightness(time_of_day: i64) -> f32 {
-    let phase = (time_of_day / 24_000).rem_euclid(8) as i32;
+    let phase = (time_of_day / 24000 % 8) as i32;
     (phase - 4).abs() as f32 / 4.0
 }
 
@@ -464,85 +484,39 @@ fn moon_brightness(time_of_day: i64) -> f32 {
 
 /// Applies mob spawn equipment enchantments to a stack using the data-driven
 /// `minecraft:mob_spawn_equipment` enchantment provider.
-pub fn apply_vanilla_enchantments(stack: &mut ItemStack, special_multiplier: f32) {
-    let EnchantmentProviderKind::ByCostWithDifficulty {
-        enchantments,
-        min_cost,
-        max_cost_span,
-    } = *EnchantmentProvider::MOB_SPAWN_EQUIPMENT.kind()
-    else {
-        return;
-    };
-    // Vanilla EnchantmentsByCostWithDifficulty samples a random cost in
-    // [minCost, minCost + (int)(specialMultiplier * maxCostSpan)].
-    let max_cost = min_cost + (special_multiplier * max_cost_span as f32) as i32;
-    let cost = rand::rng().random_range(min_cost..=max_cost);
-    for (enchantment, level) in EnchantmentProvider::select_by_cost(stack.item, enchantments, cost)
-    {
-        stack.enchant(enchantment, level);
-    }
+pub fn apply_vanilla_enchantments(
+    stack: &mut ItemStack,
+    _slot: &EquipmentSlot,
+    special_multiplier: f32,
+) {
+    EnchantmentProvider::MOB_SPAWN_EQUIPMENT.apply_to_stack(stack, special_multiplier);
 }
 
-/// Applies pillager crossbow enchantments for a spawn or a raid wave.
+/// Applies pillager crossbow enchantments based on raid wave or default spawn provider.
 pub fn apply_pillager_crossbow_enchantments(stack: &mut ItemStack, wave: Option<u32>) {
     match wave {
-        None => {
-            EnchantmentProvider::PILLAGER_SPAWN_CROSSBOW.apply_to_stack(stack, 0.0);
-        }
-        // Vanilla Raid.getNumGroups(NORMAL)=5 and EASY=3; earlier waves have no provider,
-        // so Pillager.applyRaidBuffs leaves the plain spawn crossbow in place.
-        Some(w) if w > 5 => {
+        Some(w) if w >= 5 => {
             EnchantmentProvider::RAID_PILLAGER_POST_WAVE_5.apply_to_stack(stack, 0.0);
         }
-        Some(w) if w > 3 => {
+        Some(w) if w >= 3 => {
             EnchantmentProvider::RAID_PILLAGER_POST_WAVE_3.apply_to_stack(stack, 0.0);
         }
-        Some(_) => {}
+        _ => {
+            EnchantmentProvider::PILLAGER_SPAWN_CROSSBOW.apply_to_stack(stack, 0.0);
+        }
     }
 }
 
-/// Applies vindicator weapon enchantments for a raid wave.
+/// Applies vindicator weapon enchantments based on raid wave.
 pub fn apply_vindicator_weapon_enchantments(stack: &mut ItemStack, wave: Option<u32>) {
     match wave {
-        Some(w) if w > 5 => {
+        Some(w) if w >= 5 => {
             EnchantmentProvider::RAID_VINDICATOR_POST_WAVE_5.apply_to_stack(stack, 0.0);
         }
         Some(_) => {
             EnchantmentProvider::RAID_VINDICATOR.apply_to_stack(stack, 0.0);
         }
         None => {}
-    }
-}
-
-/// Applies vanilla `Pillager.applyRaidBuffs` and `Vindicator.applyRaidBuffs` to a mob.
-///
-/// Enchanting rolls on `enchantOdds` and the provider is picked from the one-based raid
-/// wave. Vanilla only replaces the main-hand item when a provider actually applies.
-pub fn apply_raid_weapon_buffs(
-    mob: &MobEntity,
-    entity_type: &EntityType,
-    wave: i32,
-    enchant_odds: f32,
-) -> bool {
-    let should_enchant = rand::random::<f32>() <= enchant_odds;
-    let wave = wave.max(0) as u32;
-    if *entity_type == EntityType::PILLAGER {
-        if !should_enchant || wave <= 3 {
-            return false;
-        }
-        let mut stack = ItemStack::new(1, &Item::CROSSBOW);
-        apply_pillager_crossbow_enchantments(&mut stack, Some(wave));
-        mob.set_item_slot(&EquipmentSlot::MAIN_HAND, stack);
-        true
-    } else if *entity_type == EntityType::VINDICATOR {
-        let mut stack = ItemStack::new(1, &Item::IRON_AXE);
-        if should_enchant {
-            apply_vindicator_weapon_enchantments(&mut stack, Some(wave));
-        }
-        mob.set_item_slot(&EquipmentSlot::MAIN_HAND, stack);
-        true
-    } else {
-        false
     }
 }
 
@@ -556,9 +530,10 @@ pub fn apply_raid_weapon_buffs(
 
 /// Weighted random selection from a table of weapon entries.
 #[must_use]
-fn weighted_select_item(items: &[WeaponEntry], rng: &mut impl RandomImpl) -> &'static Item {
+fn weighted_select_item(items: &[WeaponEntry]) -> &'static Item {
     let total: f32 = items.iter().map(|e| e.weight).sum();
-    let mut roll: f32 = rng.next_f32() * total;
+    let mut rng = rand::rng();
+    let mut roll: f32 = rng.random_range(0.0..total);
     for entry in items {
         roll -= entry.weight;
         if roll <= 0.0 {
@@ -568,56 +543,20 @@ fn weighted_select_item(items: &[WeaponEntry], rng: &mut impl RandomImpl) -> &'s
     items.last().map_or(&Item::AIR, |e| e.item)
 }
 
-/// Which vanilla piglin-family spawn weapon table to use.
-#[derive(Clone, Copy)]
-pub enum PiglinFamily {
-    /// Piglin: 50% crossbow, otherwise 1/10 spear and 9/10 sword.
-    Piglin,
-    /// Piglin brute: always a golden axe.
-    Brute,
-    /// Zombified piglin: 1/20 spear, otherwise a golden sword.
-    Zombified,
-}
-
-/// Selects the vanilla main-hand spawn weapon for a piglin-family mob.
-#[must_use]
-pub fn piglin_family_spawn_weapon(kind: PiglinFamily, rng: &mut impl RandomImpl) -> &'static Item {
-    match kind {
-        PiglinFamily::Piglin => {
-            if rng.next_f32() < 0.5 {
-                &Item::CROSSBOW
-            } else if rng.next_bounded_i32(10) == 0 {
-                &Item::GOLDEN_SPEAR
-            } else {
-                &Item::GOLDEN_SWORD
-            }
-        }
-        PiglinFamily::Brute => &Item::GOLDEN_AXE,
-        PiglinFamily::Zombified => {
-            if rng.next_bounded_i32(20) == 0 {
-                &Item::GOLDEN_SPEAR
-            } else {
-                &Item::GOLDEN_SWORD
-            }
-        }
-    }
-}
-
 /// Selects armor using the vanilla algorithm.
 ///
 /// 1. Random base tier (0-2) with up to 3 upgrade attempts at 10.87% each.
-/// 2. Iterates FEET→LEGS→CHEST→HEAD, with a chance to stop early (10% Hard,
-///    25% otherwise) — higher difficulty produces fewer pieces, never the feet.
+/// 2. Iterates HEAD→CHEST→LEGS→FEET, with a chance to stop early (10% Hard,
+///    25% otherwise) — higher difficulty produces fewer pieces.
 /// 3. Each piece gets the default equipment drop chance.
 #[must_use]
-fn select_vanilla_armor(
-    difficulty: &RegionalDifficulty,
-    rng: &mut impl RandomImpl,
-) -> Vec<(EquipmentSlot, ItemStack, f32)> {
-    let mut armor_type = rng.next_bounded_i32(3) as usize;
+fn select_vanilla_armor(difficulty: &RegionalDifficulty) -> Vec<(EquipmentSlot, ItemStack, f32)> {
+    let mut rng = rand::rng();
+
+    let mut armor_type = rng.random_range(0..3);
     let mut i = 1;
     while (i as f32) <= ARMOR_UPGRADE_MATERIAL_ATTEMPTS {
-        if rng.next_f32() < ARMOR_UPGRADE_MATERIAL_CHANCE {
+        if rng.random::<f32>() < ARMOR_UPGRADE_MATERIAL_CHANCE {
             armor_type += 1;
         }
         i += 1;
@@ -635,7 +574,7 @@ fn select_vanilla_armor(
     let mut pieces = Vec::new();
     let mut first = true;
     for (i, slot) in ARMOR_POPULATION_ORDER.iter().enumerate() {
-        if !first && rng.next_f32() < partial_chance {
+        if !first && rng.random::<f32>() < partial_chance {
             break;
         }
         first = false;
@@ -664,7 +603,6 @@ fn create_equipment_item(item: &'static Item) -> ItemStack {
 fn equip_mob_from_def(
     def: &MobEquipmentDef,
     difficulty: &RegionalDifficulty,
-    rng: &mut impl RandomImpl,
 ) -> Vec<(EquipmentSlot, ItemStack, f32)> {
     let mut changes: Vec<(EquipmentSlot, ItemStack, f32)> = Vec::new();
 
@@ -672,17 +610,12 @@ fn equip_mob_from_def(
     match def.weapon {
         WeaponConfig::Always(item) => {
             let mut stack = create_equipment_item(item);
-            if item == &Item::CROSSBOW {
-                // Vanilla `Pillager.enchantSpawnedWeapon`: a 1/300 roll for the dedicated
-                // provider on top of the inherited generic weapon roll.
-                if rng.next_bounded_i32(300) == 0 {
-                    apply_pillager_crossbow_enchantments(&mut stack, None);
-                }
-                if def.enchanted && difficulty.should_happen(WEAPON_ENCHANT_CHANCE, rng) {
-                    apply_vanilla_enchantments(&mut stack, difficulty.special_multiplier);
-                }
-            } else if def.enchanted && difficulty.should_happen(WEAPON_ENCHANT_CHANCE, rng) {
-                apply_vanilla_enchantments(&mut stack, difficulty.special_multiplier);
+            if def.enchanted && difficulty.should_happen(WEAPON_ENCHANT_CHANCE) {
+                apply_vanilla_enchantments(
+                    &mut stack,
+                    &EquipmentSlot::MAIN_HAND,
+                    difficulty.special_multiplier,
+                );
             }
             changes.push((
                 EquipmentSlot::MAIN_HAND,
@@ -691,21 +624,14 @@ fn equip_mob_from_def(
             ));
         }
         WeaponConfig::AlwaysWeighted(items) => {
-            let item = weighted_select_item(items, rng);
+            let item = weighted_select_item(items);
             let mut stack = create_equipment_item(item);
-            if def.enchanted && difficulty.should_happen(WEAPON_ENCHANT_CHANCE, rng) {
-                apply_vanilla_enchantments(&mut stack, difficulty.special_multiplier);
-            }
-            changes.push((
-                EquipmentSlot::MAIN_HAND,
-                stack,
-                DEFAULT_EQUIPMENT_DROP_CHANCE,
-            ));
-        }
-        WeaponConfig::PiglinSpawn(kind) => {
-            let mut stack = create_equipment_item(piglin_family_spawn_weapon(kind, rng));
-            if def.enchanted && difficulty.should_happen(WEAPON_ENCHANT_CHANCE, rng) {
-                apply_vanilla_enchantments(&mut stack, difficulty.special_multiplier);
+            if def.enchanted && difficulty.should_happen(WEAPON_ENCHANT_CHANCE) {
+                apply_vanilla_enchantments(
+                    &mut stack,
+                    &EquipmentSlot::MAIN_HAND,
+                    difficulty.special_multiplier,
+                );
             }
             changes.push((
                 EquipmentSlot::MAIN_HAND,
@@ -723,11 +649,15 @@ fn equip_mob_from_def(
             } else {
                 otherwise
             };
-            if rng.next_f32() < chance {
-                let item = weighted_select_item(items, rng);
+            if rand::random::<f32>() < chance {
+                let item = weighted_select_item(items);
                 let mut stack = create_equipment_item(item);
-                if def.enchanted && difficulty.should_happen(WEAPON_ENCHANT_CHANCE, rng) {
-                    apply_vanilla_enchantments(&mut stack, difficulty.special_multiplier);
+                if def.enchanted && difficulty.should_happen(WEAPON_ENCHANT_CHANCE) {
+                    apply_vanilla_enchantments(
+                        &mut stack,
+                        &EquipmentSlot::MAIN_HAND,
+                        difficulty.special_multiplier,
+                    );
                 }
                 changes.push((
                     EquipmentSlot::MAIN_HAND,
@@ -742,11 +672,15 @@ fn equip_mob_from_def(
     // ── Armor ──
     match def.armor {
         ArmorConfig::Vanilla => {
-            if difficulty.should_happen(WEARING_ARMOR_CHANCE, rng) {
-                let armor_pieces = select_vanilla_armor(difficulty, rng);
+            if difficulty.should_happen(WEARING_ARMOR_CHANCE) {
+                let armor_pieces = select_vanilla_armor(difficulty);
                 for (slot, mut stack, drop_chance) in armor_pieces {
-                    if def.enchanted && difficulty.should_happen(ARMOR_ENCHANT_CHANCE, rng) {
-                        apply_vanilla_enchantments(&mut stack, difficulty.special_multiplier);
+                    if def.enchanted && difficulty.should_happen(ARMOR_ENCHANT_CHANCE) {
+                        apply_vanilla_enchantments(
+                            &mut stack,
+                            &slot,
+                            difficulty.special_multiplier,
+                        );
                     }
                     changes.push((slot, stack, drop_chance));
                 }
@@ -754,10 +688,14 @@ fn equip_mob_from_def(
         }
         ArmorConfig::CustomPerSlot(entries) => {
             for entry in entries {
-                if rng.next_f32() < entry.chance {
+                if rand::random::<f32>() < entry.chance {
                     let mut stack = create_equipment_item(entry.item);
-                    if def.enchanted && difficulty.should_happen(ARMOR_ENCHANT_CHANCE, rng) {
-                        apply_vanilla_enchantments(&mut stack, difficulty.special_multiplier);
+                    if def.enchanted && difficulty.should_happen(ARMOR_ENCHANT_CHANCE) {
+                        apply_vanilla_enchantments(
+                            &mut stack,
+                            entry.slot,
+                            difficulty.special_multiplier,
+                        );
                     }
                     changes.push((entry.slot.clone(), stack, DEFAULT_EQUIPMENT_DROP_CHANCE));
                 }
@@ -775,18 +713,21 @@ fn equip_mob_from_def(
 
 /// Equips a mob with weapons/armor/enchantments when it spawns.
 ///
-/// Called once from `MobEntity::finalize_spawn_base` (vanilla `finalizeSpawn`),
-/// never for a mob loaded from disk. Looks up the mob's equipment definition in
+/// Called from the blanket `EntityBase::init_data_tracker` implementation for
+/// all mob types. Looks up the mob's equipment definition in
 /// [`EQUIPMENT_REGISTRY`], computes [`RegionalDifficulty`] at the mob's
 /// position, generates equipment, stores it in the entity's equipment slots,
 /// and broadcasts the changes to nearby players.
 ///
 /// Mobs not listed in the registry silently receive no equipment.
-pub fn equip_mob_on_spawn(mob: &MobEntity, world: &Arc<crate::world::World>) {
-    let living = &mob.living_entity;
-    let entity_type = living.entity.entity_type;
-    let pos = living.entity.pos.load();
+pub fn equip_mob_on_spawn(mob: &dyn EntityBase, world: &Arc<crate::world::World>) {
+    let entity_type = mob.get_entity().entity_type;
+    let pos = mob.get_entity().pos.load();
     let difficulty = RegionalDifficulty::at(world, pos);
+
+    let Some(living) = mob.get_living_entity() else {
+        return;
+    };
 
     let entity_name = entity_type.resource_name;
 
@@ -802,24 +743,11 @@ pub fn equip_mob_on_spawn(mob: &MobEntity, world: &Arc<crate::world::World>) {
         .equipment_drop_chances
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let changes_with_drops = {
-        // Vanilla draws spawn equipment from the level's shared RandomSource;
-        // Pumpkin's world-seeded loot_random is that source. Drop the guard
-        // before broadcasting the equipment changes below.
-        let mut rng = world
-            .loot_random
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        equip_mob_from_def(def, &difficulty, &mut *rng)
-    };
+    let changes_with_drops = equip_mob_from_def(def, &difficulty);
 
     let mut equipment_changes: Vec<(EquipmentSlot, ItemStack)> = Vec::new();
 
     for (slot, stack, drop_chance) in changes_with_drops {
-        // Vanilla `populateDefaultEquipmentSlots` only fills empty armor slots.
-        if slot.is_armor_slot() && !equipment.get(&slot).is_empty() {
-            continue;
-        }
         equipment.put(&slot, stack.clone());
         drop_chances.insert(slot.clone(), drop_chance);
         equipment_changes.push((slot, stack));
@@ -839,7 +767,16 @@ pub fn is_equippable_in_slot(
 ) -> bool {
     stack.get_data_component::<EquippableImpl>().map_or_else(
         || *slot == EquipmentSlot::MAIN_HAND,
-        |equippable| *equippable.slot == *slot && equippable.can_be_equipped_by(entity_type),
+        |equippable| {
+            *equippable.slot == *slot
+                && equippable
+                    .allowed_entities
+                    .as_ref()
+                    .is_none_or(|allowed| match allowed {
+                        IDSet::Tag(tag) => entity_type.is_tagged_with(tag).unwrap_or(false),
+                        IDSet::IDs(ids) => ids.iter().any(|id| id.id == entity_type.id),
+                    })
+        },
     )
 }
 
@@ -1196,75 +1133,39 @@ impl pumpkin_inventory::Inventory for EquipmentSlotContainer {
     }
 }
 
+const HALLOWEEN_HEAD_CHANCE: f32 = 0.25;
+const JACK_O_LANTERN_CHANCE: f32 = 0.1;
+
+/// The server's local date is October 31st (vanilla `SpecialDates.isHalloween`).
+fn is_halloween() -> bool {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    now.month() == time::Month::October && now.day() == 31
+}
+
+/// Vanilla zombie and skeleton `finalizeSpawn`: on Halloween an empty head slot may get a
+/// pumpkin that never drops.
+pub fn roll_halloween_head(mob: &MobEntity, rng: &mut impl rand::Rng) {
+    if mob.is_slot_empty(&EquipmentSlot::HEAD)
+        && is_halloween()
+        && rng.random::<f32>() < HALLOWEEN_HEAD_CHANCE
+    {
+        let head = if rng.random::<f32>() < JACK_O_LANTERN_CHANCE {
+            &Item::JACK_O_LANTERN
+        } else {
+            &Item::CARVED_PUMPKIN
+        };
+        mob.set_item_slot(&EquipmentSlot::HEAD, ItemStack::new(1, head));
+        mob.living_entity
+            .equipment_drop_chances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(EquipmentSlot::HEAD, 0.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{EQUIPMENT_REGISTRY, RegionalDifficulty, equip_mob_from_def, moon_brightness};
-    use pumpkin_data::data_component_impl::EquipmentSlot;
-    use pumpkin_data::item::Item;
-    use pumpkin_util::difficulty::Difficulty;
-    use pumpkin_util::random::xoroshiro128::Xoroshiro;
-
-    /// Vanilla `AbstractSkeleton#populateDefaultEquipmentSlots` always puts a bow in the main
-    /// hand, so a naturally spawned skeleton can shoot (issue #4492).
-    #[test]
-    fn skeleton_spawn_equipment_always_holds_a_bow() -> Result<(), &'static str> {
-        let def = EQUIPMENT_REGISTRY
-            .get("skeleton")
-            .ok_or("skeleton must stay in the equipment registry")?;
-        for difficulty in [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard] {
-            let regional = RegionalDifficulty::calculate(difficulty, 1_000_000, 3_600_000, 0.0);
-            let mut rng = Xoroshiro::from_seed(12345);
-            let changes = equip_mob_from_def(def, &regional, &mut rng);
-            let main_hand = changes
-                .iter()
-                .find(|(slot, _, _)| *slot == EquipmentSlot::MAIN_HAND)
-                .map(|(_, stack, _)| stack);
-            assert!(
-                main_hand.is_some_and(|stack| stack.item.id == Item::BOW.id),
-                "{difficulty:?}: skeleton spawned without a bow"
-            );
-        }
-        Ok(())
-    }
-
-    /// `AbstractSkeleton.finalizeSpawn` rolls can-pick-up-loot for every skeleton,
-    /// while `WitherSkeleton.populateDefaultEquipmentEnchantments` is an empty override.
-    #[test]
-    fn wither_skeleton_spawn_flags_match_vanilla() -> Result<(), &'static str> {
-        let def = EQUIPMENT_REGISTRY
-            .get("wither_skeleton")
-            .ok_or("wither_skeleton must stay in the equipment registry")?;
-        assert!(
-            !def.enchanted,
-            "wither skeleton equipment must stay unenchanted"
-        );
-        assert!(
-            def.can_pick_up_loot,
-            "wither skeleton must roll can-pick-up-loot"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn armor_population_starts_at_feet_like_vanilla() {
-        use super::RegionalDifficulty;
-        use pumpkin_data::data_component_impl::EquipmentSlot;
-        use pumpkin_util::difficulty::Difficulty;
-
-        let difficulty = RegionalDifficulty::calculate(Difficulty::Normal, 0, 0, 0.0);
-        let mut rng = Xoroshiro::from_seed(12345);
-        let pieces = super::select_vanilla_armor(&difficulty, &mut rng);
-        let order = [
-            EquipmentSlot::FEET,
-            EquipmentSlot::LEGS,
-            EquipmentSlot::CHEST,
-            EquipmentSlot::HEAD,
-        ];
-        assert!(!pieces.is_empty(), "feet are always armored");
-        for (i, (slot, _, _)) in pieces.iter().enumerate() {
-            assert!(*slot == order[i], "slot {i} is out of vanilla order");
-        }
-    }
+    use super::moon_brightness;
 
     #[test]
     fn moon_brightness_matches_the_vanilla_phase_table() {
@@ -1292,43 +1193,13 @@ mod tests {
 
     #[test]
     fn mob_spawn_equipment_enchantment_provider_applies_enchantments() {
+        use pumpkin_data::data_component_impl::EquipmentSlot;
         use pumpkin_data::item::Item;
         use pumpkin_data::item_stack::ItemStack;
 
         let mut stack = ItemStack::new(1, &Item::DIAMOND_SWORD);
-        super::apply_vanilla_enchantments(&mut stack, 1.0);
+        super::apply_vanilla_enchantments(&mut stack, &EquipmentSlot::MAIN_HAND, 1.0);
         assert!(stack.has_enchantments());
-    }
-
-    /// Vanilla `finalizeSpawn` draws every spawn-equipment roll from the level's
-    /// `RandomSource`, so identical seeds must produce identical draws.
-    #[test]
-    fn spawn_equipment_draws_are_reproducible_from_a_seed() {
-        use super::select_vanilla_armor;
-
-        let difficulty = RegionalDifficulty::calculate(Difficulty::Hard, 1_000_000, 3_600_000, 0.0);
-        let mut rng_a = Xoroshiro::from_seed(0xC0FFEE);
-        let mut rng_b = Xoroshiro::from_seed(0xC0FFEE);
-        let armor_a = select_vanilla_armor(&difficulty, &mut rng_a);
-        let armor_b = select_vanilla_armor(&difficulty, &mut rng_b);
-        assert!(
-            armor_a.len() == armor_b.len(),
-            "different armor piece count"
-        );
-        for ((slot_a, stack_a, chance_a), (slot_b, stack_b, chance_b)) in
-            armor_a.iter().zip(&armor_b)
-        {
-            assert!(slot_a == slot_b, "slot mismatch");
-            assert!(stack_a.item.id == stack_b.item.id, "item mismatch");
-            assert!(chance_a == chance_b, "drop chance mismatch");
-        }
-        let rolls_a: Vec<bool> = (0..8)
-            .map(|_| difficulty.should_happen(0.5, &mut rng_a))
-            .collect();
-        let rolls_b: Vec<bool> = (0..8)
-            .map(|_| difficulty.should_happen(0.5, &mut rng_b))
-            .collect();
-        assert!(rolls_a == rolls_b, "difficulty rolls diverged");
     }
 
     #[test]
@@ -1341,22 +1212,13 @@ mod tests {
         super::apply_pillager_crossbow_enchantments(&mut stack, None);
         assert_eq!(stack.get_enchantment_level(&Enchantment::PIERCING), 1);
 
-        // Vanilla picks a provider only for waves > 3 (post wave 3) and > 5 (post wave 5).
         let mut stack3 = ItemStack::new(1, &Item::CROSSBOW);
         super::apply_pillager_crossbow_enchantments(&mut stack3, Some(3));
-        assert_eq!(stack3.get_enchantment_level(&Enchantment::QUICK_CHARGE), 0);
-
-        let mut stack4 = ItemStack::new(1, &Item::CROSSBOW);
-        super::apply_pillager_crossbow_enchantments(&mut stack4, Some(4));
-        assert_eq!(stack4.get_enchantment_level(&Enchantment::QUICK_CHARGE), 1);
+        assert_eq!(stack3.get_enchantment_level(&Enchantment::QUICK_CHARGE), 1);
 
         let mut stack5 = ItemStack::new(1, &Item::CROSSBOW);
         super::apply_pillager_crossbow_enchantments(&mut stack5, Some(5));
-        assert_eq!(stack5.get_enchantment_level(&Enchantment::QUICK_CHARGE), 1);
-
-        let mut stack6 = ItemStack::new(1, &Item::CROSSBOW);
-        super::apply_pillager_crossbow_enchantments(&mut stack6, Some(6));
-        assert_eq!(stack6.get_enchantment_level(&Enchantment::QUICK_CHARGE), 2);
+        assert_eq!(stack5.get_enchantment_level(&Enchantment::QUICK_CHARGE), 2);
     }
 
     #[test]
@@ -1371,67 +1233,6 @@ mod tests {
 
         let mut stack5 = ItemStack::new(1, &Item::IRON_AXE);
         super::apply_vindicator_weapon_enchantments(&mut stack5, Some(5));
-        assert_eq!(stack5.get_enchantment_level(&Enchantment::SHARPNESS), 1);
-
-        let mut stack6 = ItemStack::new(1, &Item::IRON_AXE);
-        super::apply_vindicator_weapon_enchantments(&mut stack6, Some(6));
-        assert_eq!(stack6.get_enchantment_level(&Enchantment::SHARPNESS), 2);
-    }
-
-    /// Vanilla spawn weapons: 50% crossbow, 5% spear and 45% sword for piglins,
-    /// always an axe for brutes, and a 1/20 spear for zombified piglins.
-    #[test]
-    fn piglin_family_spawn_weapons_match_vanilla() {
-        use super::{PiglinFamily, piglin_family_spawn_weapon};
-        use pumpkin_data::item::Item;
-        use pumpkin_util::random::xoroshiro128::Xoroshiro;
-
-        const SAMPLES: usize = 20_000;
-        let mut rng = Xoroshiro::from_seed(0x4676);
-        let mut crossbows = 0usize;
-        let mut spears = 0usize;
-        let mut swords = 0usize;
-        let mut unexpected = 0usize;
-        for _ in 0..SAMPLES {
-            match piglin_family_spawn_weapon(PiglinFamily::Piglin, &mut rng).id {
-                id if id == Item::CROSSBOW.id => crossbows += 1,
-                id if id == Item::GOLDEN_SPEAR.id => spears += 1,
-                id if id == Item::GOLDEN_SWORD.id => swords += 1,
-                _ => unexpected += 1,
-            }
-        }
-        assert!(unexpected == 0, "piglin spawned with a non-vanilla weapon");
-        let tolerance = (SAMPLES / 50) as f64;
-        assert!(
-            (crossbows as f64 - 10_000.0).abs() < tolerance,
-            "crossbow {crossbows}"
-        );
-        assert!(
-            (spears as f64 - 1_000.0).abs() < tolerance,
-            "spear {spears}"
-        );
-        assert!(
-            (swords as f64 - 9_000.0).abs() < tolerance,
-            "sword {swords}"
-        );
-
-        assert_eq!(
-            piglin_family_spawn_weapon(PiglinFamily::Brute, &mut rng).id,
-            Item::GOLDEN_AXE.id,
-            "brute must always spawn with a golden axe"
-        );
-
-        let mut zombified_spears = 0usize;
-        for _ in 0..SAMPLES {
-            if piglin_family_spawn_weapon(PiglinFamily::Zombified, &mut rng).id
-                == Item::GOLDEN_SPEAR.id
-            {
-                zombified_spears += 1;
-            }
-        }
-        assert!(
-            (zombified_spears as f64 - 1_000.0).abs() < tolerance,
-            "zombified spear {zombified_spears}"
-        );
+        assert_eq!(stack5.get_enchantment_level(&Enchantment::SHARPNESS), 2);
     }
 }

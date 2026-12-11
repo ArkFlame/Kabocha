@@ -1,30 +1,15 @@
 use crate::entity::player::Player;
 use crate::entity::player::advancement::PlayerAdvancement;
-use crate::entity::player::advancement::predicate::{
-    self, CriterionConditions, DamageEntities, DamagePair, EntityDistance, EntityState,
-};
+use crate::entity::player::advancement::predicate::{self, CriterionConditions};
 use pumpkin_util::math::position::BlockPos;
-
-/// One entity hit by the bolt, used to test the lightning sub-predicate.
-#[derive(Debug, Clone)]
-pub struct LightningStruckEntity {
-    pub entity_type: String,
-    pub distance: Option<EntityDistance>,
-    pub is_baby: Option<bool>,
-}
 
 #[derive(Debug, Clone)]
 pub enum AdvancementTrigger {
     InventoryChanged,
     PlayerKilledEntity {
         entity_type_resource: String,
-        /// Victim snapshot: distance to the player, effects, equipment and baby flag.
-        state: EntityState,
     },
-    SniperDuel {
-        /// Killer-to-skeleton distance, checked against the skeleton's `distance` predicate.
-        distance: EntityDistance,
-    },
+    SniperDuel,
     TwoBirdsOneArrow,
     Arbalistic,
     EnterDimension {
@@ -33,26 +18,20 @@ pub enum AdvancementTrigger {
     SleptInBed,
     ConsumeItem {
         item_id: String,
-        count: u32,
     },
     PlacedBlock {
         block_id: String,
-        item_id: Option<String>,
-        count: u32,
-        enchantments: Vec<(String, u32)>,
     },
     EnterBlock {
         block_id: String,
     },
     FishedItem {
-        items: Vec<(String, u32)>,
+        item_id: String,
     },
     DeflectedDamage,
     PlayerKilled,
     BredAnimal {
         parent_type: String,
-        partner_type: String,
-        child_type: Option<String>,
     },
     LaunchedEyeOfEnder,
     GlowedSign,
@@ -61,13 +40,8 @@ pub enum AdvancementTrigger {
         is_blocked: bool,
         is_projectile: bool,
         is_mace_smash: bool,
-        original_damage: f64,
-        actual_damage: f64,
+        damage: f64,
         direct_entity_type: Option<String>,
-        source_entity_type: Option<String>,
-        source_distance: Option<EntityDistance>,
-        source_is_baby: Option<bool>,
-        damage_type: pumpkin_data::damage::DamageType,
     },
     Bullseye,
     CuredZombieVillager,
@@ -83,20 +57,15 @@ pub enum AdvancementTrigger {
     ItemUsedOnBlock {
         block_id: String,
         item_id: String,
-        state: Option<Vec<(String, String)>>,
+        state: Option<(String, String)>,
         smokey: Option<bool>,
         biome: Option<String>,
     },
     TameAnimal {
         entity_type: String,
-        /// Player-to-animal distance, checked against the entity's `distance` predicate.
-        distance: Option<EntityDistance>,
-        /// Data component values of the tamed entity (e.g. its wolf/cat variant).
-        components: Vec<(String, String)>,
     },
     FilledBucket {
         item_id: String,
-        count: u32,
     },
     UsingItem {
         item_id: String,
@@ -126,29 +95,27 @@ pub enum AdvancementTrigger {
         vehicle_type: Option<String>,
     },
     Levitation {
-        /// `entity - origin` delta the `distance` predicate is evaluated against.
-        delta: (f64, f64, f64),
+        distance_y: f64,
     },
     FallFromHeight {
-        delta: (f64, f64, f64),
+        distance_y: f64,
         from_y: f64,
         to_y: f64,
     },
     FallAfterExplosion {
-        delta: (f64, f64, f64),
+        distance_y: f64,
         cause: String,
     },
     NetherTravel {
-        delta: (f64, f64, f64),
+        distance_horizontal: f64,
     },
     RideEntityInLava {
-        delta: (f64, f64, f64),
+        distance_horizontal: f64,
         dimension: String,
         vehicle_type: Option<String>,
     },
     ShotCrossbow {
         item_id: String,
-        count: u32,
     },
     AvoidVibration,
     BeeNestDestroyed {
@@ -159,8 +126,7 @@ pub enum AdvancementTrigger {
         victim_type: String,
     },
     LightningStrike {
-        bystander_types: Vec<String>,
-        struck_entities: Vec<LightningStruckEntity>,
+        bystander_type: Option<String>,
         blocks_set_on_fire: i32,
         distance: f64,
     },
@@ -171,7 +137,6 @@ pub enum AdvancementTrigger {
         item_id: String,
         is_baby: bool,
         player_wearing_safe_armor: bool,
-        distance: EntityDistance,
     },
     ThrownItemPickedUpByEntity {
         entity_type: String,
@@ -182,7 +147,6 @@ pub enum AdvancementTrigger {
     PlayerShearedEquipment {
         entity_type: String,
         item_id: String,
-        distance: EntityDistance,
     },
     StartedRiding {
         vehicle_type: Option<String>,
@@ -190,24 +154,15 @@ pub enum AdvancementTrigger {
     },
     SummonedEntity {
         entity_type: String,
-        /// Player-to-summoned-entity distance, checked against the entity's `distance` predicate.
-        distance: Option<EntityDistance>,
     },
     CrafterRecipeCrafted {
         recipe_id: String,
-    },
-    EffectsChanged {
-        /// Entity type of the effect's source; vanilla passes `null` for removals and most sources.
-        source_type: Option<String>,
-        /// Distance from the source to the player, for the source's `distance` predicate.
-        source_distance: Option<EntityDistance>,
     },
     SpearMobs {
         count: i32,
     },
     UsedTotem {
         item_id: String,
-        count: u32,
     },
     Tick,
 }
@@ -260,6 +215,26 @@ impl Player {
         for (player, advancement, award) in to_finish {
             PlayerAdvancement::finish_award(&player, advancement, award);
         }
+    }
+
+    /// Evaluates `minecraft:effects_changed` against the player's current effects and source.
+    pub fn trigger_effects_changed(&self, source: Option<&dyn crate::entity::EntityBase>) {
+        let effects = self.get_active_effects();
+        let origin = self.position();
+
+        self.trigger_criterion_event("minecraft:effects_changed", |cond| match cond {
+            CriterionConditions::EffectsChanged {
+                effects: expected,
+                source: expected_source,
+            } => {
+                expected.matches(&effects)
+                    && expected_source.as_ref().is_none_or(|expected_source| {
+                        source.is_some_and(|source| expected_source.matches_entity(source, origin))
+                    })
+            }
+            CriterionConditions::Custom { .. } => true,
+            _ => false,
+        });
     }
 
     /// Evaluates data-driven advancement triggers for the player.
@@ -348,33 +323,16 @@ impl Player {
                     });
 
                 self.trigger_criterion_event("minecraft:location", |cond| match cond {
-                    CriterionConditions::Location(pred) => {
-                        let structure = pred
-                            .structure
-                            .as_ref()
-                            .and_then(|_| world.structure_at(block_pos));
-                        let light = pred
-                            .light
-                            .as_ref()
-                            .map(|_| i64::from(world.get_max_local_raw_brightness(&block_pos)));
-                        let fluid = pred
-                            .fluid
-                            .as_ref()
-                            .map(|_| world.get_fluid(&block_pos).name);
-                        pred.matches_at(
-                            (pos.x, pos.y, pos.z),
-                            Some(biome),
-                            Some(dimension),
-                            step_block,
-                            None,
-                            None,
-                            stepping_block,
-                            feet_item.as_deref(),
-                            structure,
-                            light,
-                            fluid,
-                        )
-                    }
+                    CriterionConditions::Location(pred) => pred.matches(
+                        (pos.x, pos.y, pos.z),
+                        Some(biome),
+                        Some(dimension),
+                        step_block,
+                        None,
+                        None,
+                        stepping_block,
+                        feet_item.as_deref(),
+                    ),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
@@ -382,21 +340,20 @@ impl Player {
 
             AdvancementTrigger::PlayerKilledEntity {
                 entity_type_resource,
-                state,
             } => {
                 self.trigger_criterion_event("minecraft:player_killed_entity", |cond| match cond {
                     CriterionConditions::PlayerKilledEntity(pred) => {
-                        pred.matches_entity(&entity_type_resource, &state)
+                        pred.matches(&entity_type_resource, None, None)
                     }
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
             }
 
-            AdvancementTrigger::SniperDuel { distance } => {
+            AdvancementTrigger::SniperDuel => {
                 self.trigger_criterion_event("minecraft:player_killed_entity", |cond| match cond {
                     CriterionConditions::PlayerKilledEntity(pred) => {
-                        pred.matches("minecraft:skeleton", Some(distance), None)
+                        pred.matches("minecraft:skeleton", Some(50.0), None)
                     }
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
@@ -419,28 +376,17 @@ impl Player {
                 self.trigger_criterion_event("minecraft:slept_in_bed", |_cond| true);
             }
 
-            AdvancementTrigger::ConsumeItem { item_id, count } => {
+            AdvancementTrigger::ConsumeItem { item_id } => {
                 self.trigger_criterion_event("minecraft:consume_item", |cond| match cond {
-                    CriterionConditions::ConsumeItem(pred) => pred.matches(&item_id, count, &[]),
+                    CriterionConditions::ConsumeItem(pred) => pred.matches(&item_id, 1, &[]),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
             }
 
-            AdvancementTrigger::PlacedBlock {
-                block_id,
-                item_id,
-                count,
-                enchantments,
-            } => {
-                let ench_refs: Vec<(&str, u32)> = enchantments
-                    .iter()
-                    .map(|(name, level)| (name.as_str(), *level))
-                    .collect();
+            AdvancementTrigger::PlacedBlock { block_id } => {
                 self.trigger_criterion_event("minecraft:placed_block", |cond| match cond {
-                    CriterionConditions::PlacedBlock(pred) => {
-                        pred.matches(&block_id, item_id.as_deref(), count, &ench_refs)
-                    }
+                    CriterionConditions::PlacedBlock(pred) => pred.matches(&block_id, None),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
@@ -456,11 +402,9 @@ impl Player {
                 });
             }
 
-            AdvancementTrigger::FishedItem { items } => {
+            AdvancementTrigger::FishedItem { item_id } => {
                 self.trigger_criterion_event("minecraft:fishing_rod_hooked", |cond| match cond {
-                    CriterionConditions::FishingRodHooked(pred) => items
-                        .iter()
-                        .any(|(item_id, count)| pred.matches(item_id, *count, &[])),
+                    CriterionConditions::FishingRodHooked(pred) => pred.matches(&item_id, 1, &[]),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
@@ -478,15 +422,9 @@ impl Player {
                 self.trigger_criterion_event("minecraft:entity_killed_player", |_cond| true);
             }
 
-            AdvancementTrigger::BredAnimal {
-                parent_type,
-                partner_type,
-                child_type,
-            } => {
+            AdvancementTrigger::BredAnimal { parent_type } => {
                 self.trigger_criterion_event("minecraft:bred_animals", |cond| match cond {
-                    CriterionConditions::BredAnimals(pred) => {
-                        pred.matches(&parent_type, &partner_type, child_type.as_deref())
-                    }
+                    CriterionConditions::BredAnimals(pred) => pred.matches(&parent_type),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
@@ -518,30 +456,16 @@ impl Player {
                 is_blocked,
                 is_projectile,
                 is_mace_smash,
-                original_damage,
-                actual_damage,
+                damage,
                 direct_entity_type,
-                source_entity_type,
-                source_distance,
-                source_is_baby,
-                damage_type,
             } => {
                 self.trigger_criterion_event("minecraft:player_hurt_entity", |cond| match cond {
-                    CriterionConditions::PlayerHurtEntity(pred) => pred.matches_with_damage_type(
+                    CriterionConditions::PlayerHurtEntity(pred) => pred.matches_with_context(
                         is_blocked,
                         is_projectile,
                         is_mace_smash,
-                        DamagePair {
-                            original: original_damage,
-                            actual: actual_damage,
-                        },
-                        &DamageEntities {
-                            direct_entity_type: direct_entity_type.as_deref(),
-                            source_entity_type: source_entity_type.as_deref(),
-                            source_distance,
-                            source_is_baby,
-                        },
-                        &damage_type,
+                        Some(damage),
+                        direct_entity_type.as_deref(),
                     ),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
@@ -569,7 +493,7 @@ impl Player {
                     "minecraft:allay_drop_item_on_block",
                     |cond| match cond {
                         CriterionConditions::AllayDropItemOnBlock(pred) => {
-                            pred.matches(&block_id, &item_id, &[], None, None)
+                            pred.matches(&block_id, &item_id, None, None, None)
                         }
                         CriterionConditions::Custom { .. } => true,
                         _ => false,
@@ -600,7 +524,7 @@ impl Player {
                     CriterionConditions::ItemUsedOnBlock(pred) => pred.matches(
                         &block_id,
                         &item_id,
-                        state.as_deref().unwrap_or(&[]),
+                        state.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
                         smokey,
                         biome.as_deref(),
                     ),
@@ -609,24 +533,17 @@ impl Player {
                 });
             }
 
-            AdvancementTrigger::TameAnimal {
-                entity_type,
-                distance,
-                components,
-            } => {
+            AdvancementTrigger::TameAnimal { entity_type } => {
                 self.trigger_criterion_event("minecraft:tame_animal", |cond| match cond {
-                    CriterionConditions::TameAnimal(pred) => {
-                        pred.matches(&entity_type, distance, None)
-                            && pred.matches_components(&components)
-                    }
+                    CriterionConditions::TameAnimal(pred) => pred.matches(&entity_type, None, None),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
             }
 
-            AdvancementTrigger::FilledBucket { item_id, count } => {
+            AdvancementTrigger::FilledBucket { item_id } => {
                 self.trigger_criterion_event("minecraft:filled_bucket", |cond| match cond {
-                    CriterionConditions::FilledBucket(pred) => pred.matches(&item_id, count, &[]),
+                    CriterionConditions::FilledBucket(pred) => pred.matches(&item_id, 1, &[]),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
@@ -746,27 +663,27 @@ impl Player {
                 );
             }
 
-            AdvancementTrigger::Levitation { delta } => {
+            AdvancementTrigger::Levitation { distance_y } => {
                 self.trigger_criterion_event("minecraft:levitation", |cond| match cond {
                     CriterionConditions::Levitation {
-                        distance: Some(bounds),
-                    } => bounds.matches(delta),
-                    CriterionConditions::Levitation { distance: None }
+                        distance_y: Some(bounds),
+                    } => bounds.matches(distance_y),
+                    CriterionConditions::Levitation { distance_y: None }
                     | CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
             }
 
             AdvancementTrigger::FallFromHeight {
-                delta,
+                distance_y,
                 from_y,
                 to_y,
             } => {
                 self.trigger_criterion_event("minecraft:fall_from_height", |cond| match cond {
                     CriterionConditions::FallFromHeight {
-                        distance: Some(bounds),
-                    } => bounds.matches(delta) && from_y >= 319.0 && to_y <= -59.0,
-                    CriterionConditions::FallFromHeight { distance: None } => {
+                        distance_y: Some(bounds),
+                    } => bounds.matches(distance_y) && from_y >= 319.0 && to_y <= -59.0,
+                    CriterionConditions::FallFromHeight { distance_y: None } => {
                         from_y >= 319.0 && to_y <= -59.0
                     }
                     CriterionConditions::Custom { .. } => true,
@@ -774,52 +691,56 @@ impl Player {
                 });
             }
 
-            AdvancementTrigger::FallAfterExplosion { delta, cause } => {
+            AdvancementTrigger::FallAfterExplosion { distance_y, cause } => {
                 self.trigger_criterion_event("minecraft:fall_after_explosion", |cond| match cond {
                     CriterionConditions::FallAfterExplosion {
-                        distance: Some(bounds),
+                        distance_y: Some(bounds),
                         cause_entity,
                     } => {
-                        bounds.matches(delta)
+                        bounds.matches(distance_y)
                             && cause_entity
                                 .as_ref()
-                                .is_none_or(|c| c.matches(&cause, None, None))
+                                .is_none_or(|c| predicate::matches_id(c, &cause))
                     }
                     CriterionConditions::FallAfterExplosion {
-                        distance: None,
+                        distance_y: None,
                         cause_entity,
                     } => cause_entity
                         .as_ref()
-                        .is_none_or(|c| c.matches(&cause, None, None)),
+                        .is_none_or(|c| predicate::matches_id(c, &cause)),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
             }
 
-            AdvancementTrigger::NetherTravel { delta } => {
+            AdvancementTrigger::NetherTravel {
+                distance_horizontal,
+            } => {
                 self.trigger_criterion_event("minecraft:nether_travel", |cond| match cond {
                     CriterionConditions::NetherTravel {
-                        distance: Some(bounds),
-                    } => bounds.matches(delta),
-                    CriterionConditions::NetherTravel { distance: None }
+                        distance_horizontal: Some(bounds),
+                    } => bounds.matches(distance_horizontal),
+                    CriterionConditions::NetherTravel {
+                        distance_horizontal: None,
+                    }
                     | CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
             }
 
             AdvancementTrigger::RideEntityInLava {
-                delta,
+                distance_horizontal,
                 dimension,
                 vehicle_type,
             } => {
                 self.trigger_criterion_event("minecraft:ride_entity_in_lava", |cond| match cond {
                     CriterionConditions::RideEntityInLava {
-                        distance: exp_d,
+                        distance_horizontal: exp_d,
                         dimension: exp_dim,
                         vehicle_type: exp_vt,
                     } => {
                         if let Some(d) = exp_d
-                            && !d.matches(delta)
+                            && !d.matches(distance_horizontal)
                         {
                             return false;
                         }
@@ -843,9 +764,9 @@ impl Player {
                 });
             }
 
-            AdvancementTrigger::ShotCrossbow { item_id, count } => {
+            AdvancementTrigger::ShotCrossbow { item_id } => {
                 self.trigger_criterion_event("minecraft:shot_crossbow", |cond| match cond {
-                    CriterionConditions::ShotCrossbow(pred) => pred.matches(&item_id, count, &[]),
+                    CriterionConditions::ShotCrossbow(pred) => pred.matches(&item_id, 1, &[]),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
@@ -885,34 +806,26 @@ impl Player {
             }
 
             AdvancementTrigger::LightningStrike {
-                bystander_types,
-                struck_entities,
+                bystander_type,
                 blocks_set_on_fire,
                 distance,
             } => {
                 self.trigger_criterion_event("minecraft:lightning_strike", |cond| match cond {
                     CriterionConditions::LightningStrike {
-                        bystander: req_b,
+                        bystander_type: req_b,
                         blocks_set_on_fire: req_fire,
-                        entity_struck: req_struck,
                         distance_max,
                     } => {
-                        if let Some(r) = req_b
-                            && !bystander_types
-                                .iter()
-                                .any(|b| r.matches(b.as_str(), None, None))
-                        {
-                            return false;
+                        if let Some(r) = req_b {
+                            let Some(b) = bystander_type.as_deref() else {
+                                return false;
+                            };
+                            if !predicate::matches_id(r, b) {
+                                return false;
+                            }
                         }
                         if let Some(f) = req_fire
-                            && !f.matches(i64::from(blocks_set_on_fire))
-                        {
-                            return false;
-                        }
-                        if let Some(struck) = req_struck
-                            && !struck_entities
-                                .iter()
-                                .any(|e| struck.matches(&e.entity_type, e.distance, e.is_baby))
+                            && blocks_set_on_fire != *f
                         {
                             return false;
                         }
@@ -955,7 +868,6 @@ impl Player {
                 item_id,
                 is_baby,
                 player_wearing_safe_armor,
-                distance,
             } => {
                 self.trigger_criterion_event("minecraft:player_interacted_with_entity", |cond| {
                     match cond {
@@ -965,7 +877,7 @@ impl Player {
                             player,
                         } => {
                             if let Some(e) = entity
-                                && !e.matches(&entity_type, Some(distance), Some(is_baby))
+                                && !e.matches(&entity_type, None, Some(is_baby))
                             {
                                 return false;
                             }
@@ -975,7 +887,7 @@ impl Player {
                                 return false;
                             }
                             if let Some(p) = player
-                                && p.safe_armor_disallowed == Some(true)
+                                && p.disallows_safe_armor()
                                 && player_wearing_safe_armor
                             {
                                 return false;
@@ -1012,7 +924,7 @@ impl Player {
                                 return false;
                             }
                             if let Some(p) = player
-                                && p.safe_armor_disallowed == Some(true)
+                                && p.disallows_safe_armor()
                                 && player_wearing_safe_armor
                             {
                                 return false;
@@ -1028,7 +940,6 @@ impl Player {
             AdvancementTrigger::PlayerShearedEquipment {
                 entity_type,
                 item_id,
-                distance,
             } => {
                 self.trigger_criterion_event(
                     "minecraft:player_sheared_equipment",
@@ -1036,7 +947,7 @@ impl Player {
                         CriterionConditions::PlayerShearedEquipment { entity, item } => {
                             entity
                                 .as_ref()
-                                .is_none_or(|e| e.matches(&entity_type, Some(distance), None))
+                                .is_none_or(|e| e.matches(&entity_type, None, None))
                                 && item.as_ref().is_none_or(|i| i.matches(&item_id, 1, &[]))
                         }
                         CriterionConditions::Custom { .. } => true,
@@ -1051,23 +962,7 @@ impl Player {
             } => {
                 self.trigger_criterion_event("minecraft:started_riding", |cond| match cond {
                     CriterionConditions::StartedRiding(Some(pred)) => {
-                        if let Some(vt) = &pred.vehicle_type {
-                            let Some(actual_v) = vehicle_type.as_deref() else {
-                                return false;
-                            };
-                            if !vt.matches(pumpkin_data::tag::RegistryKey::EntityType, actual_v) {
-                                return false;
-                            }
-                        }
-                        if let Some(pt) = &pred.passenger_type {
-                            let Some(actual_p) = passenger_type.as_deref() else {
-                                return false;
-                            };
-                            if !pt.matches(pumpkin_data::tag::RegistryKey::EntityType, actual_p) {
-                                return false;
-                            }
-                        }
-                        true
+                        pred.matches_riding(vehicle_type.as_deref(), passenger_type.as_deref())
                     }
                     CriterionConditions::StartedRiding(None)
                     | CriterionConditions::Custom { .. } => true,
@@ -1075,13 +970,10 @@ impl Player {
                 });
             }
 
-            AdvancementTrigger::SummonedEntity {
-                entity_type,
-                distance,
-            } => {
+            AdvancementTrigger::SummonedEntity { entity_type } => {
                 self.trigger_criterion_event("minecraft:summoned_entity", |cond| match cond {
                     CriterionConditions::SummonedEntity(pred) => {
-                        pred.matches(&entity_type, distance, None)
+                        pred.matches(&entity_type, None, None)
                     }
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
@@ -1101,21 +993,6 @@ impl Player {
                 );
             }
 
-            AdvancementTrigger::EffectsChanged {
-                source_type,
-                source_distance,
-            } => {
-                let effects = self.get_active_effects();
-                self.trigger_criterion_event("minecraft:effects_changed", |cond| {
-                    predicate::matches_effects_changed_condition(
-                        cond,
-                        &effects,
-                        source_type.as_deref(),
-                        source_distance,
-                    )
-                });
-            }
-
             AdvancementTrigger::SpearMobs { count } => {
                 self.trigger_criterion_event("minecraft:spear_mobs", |cond| match cond {
                     CriterionConditions::SpearMobs { count: req } => req.is_none_or(|r| count >= r),
@@ -1124,9 +1001,9 @@ impl Player {
                 });
             }
 
-            AdvancementTrigger::UsedTotem { item_id, count } => {
+            AdvancementTrigger::UsedTotem { item_id } => {
                 self.trigger_criterion_event("minecraft:used_totem", |cond| match cond {
-                    CriterionConditions::UsedTotem(pred) => pred.matches(&item_id, count, &[]),
+                    CriterionConditions::UsedTotem(pred) => pred.matches(&item_id, 1, &[]),
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });

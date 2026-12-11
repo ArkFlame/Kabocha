@@ -7,7 +7,7 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::BlockAccessor;
 
 use crate::{
-    block::{CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs},
+    block::{BlockIsReplacing, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs},
     entity::player::Player,
 };
 
@@ -40,9 +40,7 @@ pub trait WallMountedBlock: Send + Sync {
     ) -> (AttachFace, HorizontalFacing) {
         let mut directions = args.player.get_entity().get_entity_facing_order();
 
-        // Vanilla `BlockPlaceContext.getNearestLookingDirections` reorders only when the
-        // clicked block does not give way, i.e. the block lands at the relative position.
-        if *args.position != args.use_item_on.position {
+        if args.replacing == BlockIsReplacing::None {
             let face = args.direction.to_facing();
             let mut i = 0;
             while i < directions.len() && directions[i] != face {

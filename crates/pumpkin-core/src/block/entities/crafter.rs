@@ -171,10 +171,6 @@ impl BlockEntity for CrafterBlockEntity {
         Some(nbt)
     }
 
-    fn client_update_tag(&self, _saved: NbtCompound) -> NbtCompound {
-        NbtCompound::new()
-    }
-
     fn bedrock_block_actor_data(
         &self,
         _state_id: pumpkin_data::BlockStateId,
@@ -252,11 +248,13 @@ impl CrafterBlockEntity {
 
     #[must_use]
     pub fn is_slot_disabled(&self, slot: usize) -> bool {
-        slot < Self::INVENTORY_SIZE
-            && self
-                .disabled_slots
+        if slot < Self::INVENTORY_SIZE {
+            self.disabled_slots
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)[slot]
+        } else {
+            false
+        }
     }
 
     pub fn set_slot_state(&self, slot: usize, enabled: bool) {

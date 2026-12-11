@@ -321,10 +321,6 @@ impl CommandSource {
     /// - If this source actually contains a server, it returns that.
     /// - If it doesn't, this function **panics**. Ideally, a source should contain a world, but it may not in a unit test.
     #[must_use]
-    #[expect(
-        clippy::expect_used,
-        reason = "documented panic when the source has no world"
-    )]
     pub const fn world(&self) -> &Arc<World> {
         self.world.as_ref().expect("Expected world to exist")
     }
@@ -334,10 +330,6 @@ impl CommandSource {
     /// - If this source actually contains a server, it returns that.
     /// - If it doesn't, this function **panics**. Ideally, a source should contain the server, but it may not in a unit test.
     #[must_use]
-    #[expect(
-        clippy::expect_used,
-        reason = "documented panic when the source has no server"
-    )]
     pub const fn server(&self) -> &Arc<Server> {
         self.server.as_ref().expect("Expected server to exist")
     }
@@ -396,25 +388,13 @@ impl CommandSource {
                 CommandSender::Player(sender) => Some(sender),
                 _ => None,
             };
-            // Vanilla CommandSourceStack#broadcastToAdmins targets ops (PlayerList#isOp),
-            // not a permission-level threshold.
-            let ops = server
-                .data
-                .operator_config
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for player in server.get_all_players() {
-                if output_player != Some(&player) && ops.get_entry(&player.gameprofile.id).is_some()
+                if output_player != Some(&player)
+                    && player.permission_lvl.load() >= server.basic_config.op_permission_level
                 {
                     player.send_system_message(&text);
                 }
             }
-        }
-        // Vanilla `broadcastToAdmins` also echoes to the server console under `logAdminCommands`.
-        if !matches!(self.output, CommandSender::Console)
-            && server.level_info.load().game_rules.log_admin_commands
-        {
-            tracing::info!("{}", text.get_text());
         }
     }
 
@@ -492,7 +472,7 @@ impl pumpkin_command::source::CommandSource for CommandSource {
         self.send_error(error);
     }
 
-    fn call_result(&self, result: ReturnValue) -> Result<(), CommandSyntaxError> {
+    fn call_result(&self, result: ReturnValue) {
         if result.success_value()
             && let crate::command::CommandSender::CommandBlock(block_entity, _) = &self.output
         {
@@ -500,7 +480,7 @@ impl pumpkin_command::source::CommandSource for CommandSource {
                 .success_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        self.command_result_taker.call(result)
+        self.command_result_taker.call(result);
     }
 
     fn has_permission(&self, permission: &str) -> bool {
@@ -544,6 +524,6 @@ impl pumpkin_command::source::CommandSource for CommandSource {
         let pos = self.position;
         self.entity
             .as_ref()
-            .map_or(pos, |e| anchor.transform_position(pos, e.get_entity()))
+            .map_or_else(|| pos, |e| anchor.transform_position(pos, e.get_entity()))
     }
 }

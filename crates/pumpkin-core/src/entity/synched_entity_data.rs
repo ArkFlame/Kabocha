@@ -19,9 +19,6 @@ pub trait ErasedSerializer: Send + Sync {
     ) -> Result<(), WritingError>;
 
     fn write_canonical(&self, index: TrackedId, r#type: MetaDataType) -> Vec<u8>;
-
-    /// Exposes the stored value for typed reads, mirroring vanilla `SynchedEntityData.get`.
-    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 struct SerializerHolder<T> {
@@ -47,10 +44,6 @@ impl<T: MetadataSerializer + Clone + Send + Sync + 'static> ErasedSerializer
         let meta = Metadata::new_raw(index, r#type, &self.value);
         let _ = meta.write(&mut buf, &JavaMinecraftVersion::V_26_3);
         buf
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        &self.value
     }
 }
 
@@ -115,6 +108,25 @@ impl SynchedEntityData {
         tracked: TrackedData,
         value: T,
     ) -> bool {
+        self.set_with_force(tracked, value, false)
+    }
+
+    /// Like [`Self::set`], but marks the value dirty even when it is unchanged, so it is sent
+    /// again. Vanilla `set(accessor, value, true)`.
+    pub fn set_forced<T: MetadataSerializer + Clone + Send + Sync + 'static>(
+        &self,
+        tracked: TrackedData,
+        value: T,
+    ) {
+        self.set_with_force(tracked, value, true);
+    }
+
+    fn set_with_force<T: MetadataSerializer + Clone + Send + Sync + 'static>(
+        &self,
+        tracked: TrackedData,
+        value: T,
+        force: bool,
+    ) -> bool {
         let holder = SerializerHolder { value };
         let new_canonical = holder.write_canonical(tracked.id, tracked.r#type);
 
@@ -123,7 +135,7 @@ impl SynchedEntityData {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(item) = items.get_mut(&tracked) {
-            if item.canonical_bytes == new_canonical {
+            if !force && item.canonical_bytes == new_canonical {
                 return false;
             }
             item.canonical_bytes = new_canonical;
@@ -146,20 +158,6 @@ impl SynchedEntityData {
         true
     }
 
-    /// Returns the stored value of the requested type, or `None` when it is not
-    /// registered or was written with a different type.
-    #[must_use]
-    pub fn get<T: Clone + 'static>(&self, tracked: TrackedData) -> Option<T> {
-        let items = self
-            .items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        items
-            .get(&tracked)
-            .and_then(|item| item.serializer.as_any().downcast_ref::<T>())
-            .cloned()
-    }
-
     /// Whether any value changed since the last [`Self::clear_dirty`].
     #[must_use]
     pub fn is_dirty(&self) -> bool {
@@ -180,21 +178,17 @@ impl SynchedEntityData {
         let mut buf = Vec::new();
         let mut has_any = false;
 
-        // Vanilla `SynchedEntityData.packDirty` walks `itemsById`, so entries always go out
-        // in ascending tracked-id order. A `HashMap` iteration would randomise the field
-        // order and some clients/dumps then expect field 0 to be another serializer.
-        let mut ordered: Vec<&DataItem> = items.values().filter(|item| item.dirty).collect();
-        ordered.sort_unstable_by_key(|item| item.tracked.id.get(version));
-
-        for item in ordered {
-            let before_len = buf.len();
-            if item
-                .serializer
-                .write(item.tracked.id, item.tracked.r#type, &mut buf, version)
-                .is_ok()
-                && buf.len() > before_len
-            {
-                has_any = true;
+        for item in items.values() {
+            if item.dirty {
+                let before_len = buf.len();
+                if item
+                    .serializer
+                    .write(item.tracked.id, item.tracked.r#type, &mut buf, version)
+                    .is_ok()
+                    && buf.len() > before_len
+                {
+                    has_any = true;
+                }
             }
         }
 
@@ -231,19 +225,17 @@ impl SynchedEntityData {
         let mut buf = Vec::new();
         let mut has_any = false;
 
-        // Same ascension rule as `packDirty` (vanilla `getNonDefaultValues`).
-        let mut ordered: Vec<&DataItem> = items.values().filter(|item| !item.is_default).collect();
-        ordered.sort_unstable_by_key(|item| item.tracked.id.get(version));
-
-        for item in ordered {
-            let before_len = buf.len();
-            if item
-                .serializer
-                .write(item.tracked.id, item.tracked.r#type, &mut buf, version)
-                .is_ok()
-                && buf.len() > before_len
-            {
-                has_any = true;
+        for item in items.values() {
+            if !item.is_default {
+                let before_len = buf.len();
+                if item
+                    .serializer
+                    .write(item.tracked.id, item.tracked.r#type, &mut buf, version)
+                    .is_ok()
+                    && buf.len() > before_len
+                {
+                    has_any = true;
+                }
             }
         }
 
@@ -261,17 +253,6 @@ mod test {
     use pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMISATION;
 
     use super::*;
-
-    /// Typed reads mirror vanilla `SynchedEntityData.get`: the stored value comes back
-    /// unchanged and a different Rust type does not match even with the same wire bytes.
-    #[test]
-    fn typed_get_returns_stored_value() {
-        let data = SynchedEntityData::new();
-        assert_eq!(data.get::<u8>(PLAYER_MODE_CUSTOMISATION), None);
-        data.set(PLAYER_MODE_CUSTOMISATION, 0x7Fu8);
-        assert_eq!(data.get::<u8>(PLAYER_MODE_CUSTOMISATION), Some(0x7F));
-        assert_eq!(data.get::<i8>(PLAYER_MODE_CUSTOMISATION), None);
-    }
 
     /// Metadata ids no longer vary per version: core serializes the current format for
     /// every client and `pumpkin-java-multiversion` translates. So the senders need no
@@ -304,33 +285,25 @@ mod test {
         );
     }
 
-    /// Vanilla packs the dirty items in ascending tracked-id order. `FishingHook` relies on it
-    /// for its field 0 flags byte and its BITING boolean; sending them out of order makes
-    /// clients report `Byte` vs `Boolean` for field 0 (upstream #3051).
+    /// Setting an unchanged value sends nothing, but a forced set sends it again, which is what
+    /// restarts a display's interpolation (vanilla `setTransformationInterpolationDelay`).
     #[test]
-    fn fishing_bobber_metadata_is_packed_in_ascending_id_order() {
-        use pumpkin_data::tracked_data::{
-            entity::DATA_SHARED_FLAGS_ID,
-            fishing_bobber::{DATA_BITING, DATA_HOOKED_ENTITY},
-        };
-
+    fn a_forced_set_resends_an_unchanged_value() {
         let data = SynchedEntityData::new();
-        // Insert in reverse id order on purpose.
-        data.set(DATA_BITING, true);
-        data.set(DATA_HOOKED_ENTITY, 42i32);
-        data.set(DATA_SHARED_FLAGS_ID, 1i8);
+        data.define(PLAYER_MODE_CUSTOMISATION, 0u8);
+        data.set(PLAYER_MODE_CUSTOMISATION, 3u8);
+        data.clear_dirty();
 
-        let version = JavaMinecraftVersion::V_26_3;
-        let packed = data
-            .get_non_default_values_for_version(&version)
-            .expect("dirty values must be packed");
+        assert!(!data.set(PLAYER_MODE_CUSTOMISATION, 3u8));
+        assert!(
+            data.pack_dirty_for_version(&JavaMinecraftVersion::V_26_3)
+                .is_none()
+        );
 
-        // [id 0, BYTE(0), 1] [id 8, INT(1), 42] [id 9, BOOLEAN(8), 1] [255]
-        let expected: &[u8] = &[0, 0, 1, 8, 1, 42, 9, 8, 1, 255];
-        assert_eq!(&*packed, expected);
-        assert_eq!(
-            data.pack_dirty_for_version(&version).as_deref(),
-            Some(expected)
+        data.set_forced(PLAYER_MODE_CUSTOMISATION, 3u8);
+        assert!(
+            data.pack_dirty_for_version(&JavaMinecraftVersion::V_26_3)
+                .is_some()
         );
     }
 }

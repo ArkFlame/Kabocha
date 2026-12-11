@@ -16,6 +16,7 @@ use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
+use pumpkin_util::text::color::NamedColor;
 
 const DESCRIPTION: &str = "Manages teams.";
 const PERMISSION: &str = "minecraft:command.team";
@@ -114,11 +115,10 @@ impl CommandExecutor for TeamAddExecutor {
             name: team_name_owned,
             display_name: display_name_clone.clone(),
             // Vanilla PlayerTeam starts with allowFriendlyFire and seeFriendlyInvisibles enabled.
-            options: Team::NEW_TEAM_OPTIONS,
+            options: Team::ALLOW_FRIENDLY_FIRE | Team::SEE_FRIENDLY_INVISIBLES,
             nametag_visibility: NameTagVisibility::Always,
             collision_rule: CollisionRule::Always,
-            color: None,
-            death_message_visibility: NameTagVisibility::Always,
+            color: NamedColor::White,
             player_prefix: TextComponent::empty(),
             player_suffix: TextComponent::empty(),
             players: vec![],
@@ -457,11 +457,11 @@ impl CommandExecutor for TeamModifyColorResetExecutor {
         };
 
         let mut team = team.clone();
-        if team.color.is_none() {
+        if team.color == NamedColor::White {
             return Err(COLOR_UNCHANGED_ERROR.create_without_context());
         }
 
-        team.color = None;
+        team.color = NamedColor::White;
         let team_display_name = team.display_name.clone();
         scoreboard.update_team(&world, team);
 
@@ -500,11 +500,11 @@ impl CommandExecutor for TeamModifyColorExecutor {
         };
 
         let mut team = team.clone();
-        if team.color == Some(new_color) {
+        if team.color == new_color {
             return Err(COLOR_UNCHANGED_ERROR.create_without_context());
         }
 
-        team.color = Some(new_color);
+        team.color = new_color;
         let team_display_name = team.display_name.clone();
         scoreboard.update_team(&world, team);
 
@@ -819,7 +819,7 @@ impl CommandExecutor for TeamModifyNametagVisibilityExecutor {
 }
 
 struct TeamModifyDeathMessageVisibilityExecutor {
-    value: NameTagVisibility,
+    value: &'static str,
 }
 
 impl CommandExecutor for TeamModifyDeathMessageVisibilityExecutor {
@@ -829,7 +829,7 @@ impl CommandExecutor for TeamModifyDeathMessageVisibilityExecutor {
         let team_name_owned = team_name.to_string();
         let value = self.value;
 
-        let mut scoreboard = world
+        let scoreboard = world
             .scoreboard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -840,19 +840,13 @@ impl CommandExecutor for TeamModifyDeathMessageVisibilityExecutor {
             );
         };
 
-        let mut team = team.clone();
-        team.death_message_visibility = value;
         let team_display_name = team.display_name.clone();
-        scoreboard.update_team(&world, team);
 
         context.source.send_feedback(
             TextComponent::translate_cross(
                 translation::java::COMMANDS_TEAM_OPTION_DEATHMESSAGEVISIBILITY_SUCCESS,
                 translation::java::COMMANDS_TEAM_OPTION_DEATHMESSAGEVISIBILITY_SUCCESS,
-                [
-                    team_display_name,
-                    TextComponent::text(value.to_str().to_string()),
-                ],
+                [team_display_name, TextComponent::text(value.to_string())],
             ),
             true,
         );
@@ -1027,23 +1021,21 @@ fn modify_branch() -> LiteralArgumentBuilder {
             .then(
                 literal("deathMessageVisibility")
                     .then(
-                        literal("always").executes(TeamModifyDeathMessageVisibilityExecutor {
-                            value: NameTagVisibility::Always,
-                        }),
+                        literal("always")
+                            .executes(TeamModifyDeathMessageVisibilityExecutor { value: "always" }),
                     )
                     .then(
-                        literal("never").executes(TeamModifyDeathMessageVisibilityExecutor {
-                            value: NameTagVisibility::Never,
-                        }),
+                        literal("never")
+                            .executes(TeamModifyDeathMessageVisibilityExecutor { value: "never" }),
                     )
                     .then(literal("hideForOtherTeams").executes(
                         TeamModifyDeathMessageVisibilityExecutor {
-                            value: NameTagVisibility::HideForOtherTeams,
+                            value: "hideForOtherTeams",
                         },
                     ))
                     .then(literal("hideForOwnTeam").executes(
                         TeamModifyDeathMessageVisibilityExecutor {
-                            value: NameTagVisibility::HideForOwnTeam,
+                            value: "hideForOwnTeam",
                         },
                     )),
             )

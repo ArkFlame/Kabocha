@@ -21,20 +21,11 @@ pub trait Behavior: Send + Sync {
         true
     }
 
-    fn timed_out(&self, time: i64, end_timestamp: i64) -> bool {
-        time > end_timestamp
-    }
-
     fn start(&mut self, _tick: &mut BrainTick<'_>) {}
 
     fn tick(&mut self, _tick: &mut BrainTick<'_>) {}
 
-    fn stop(&mut self, _tick: &mut BrainTick<'_>) {}
-
-    /// Stops with the same timeout result vanilla exposes to its behavior callbacks.
-    fn stop_with_timeout(&mut self, tick: &mut BrainTick<'_>, _timed_out: bool) {
-        self.stop(tick);
-    }
+    fn stop(&mut self, _tick: &mut BrainTick<'_>, _timed_out: bool) {}
 
     fn can_still_use(&mut self, _tick: &mut BrainTick<'_>) -> bool {
         false
@@ -62,8 +53,8 @@ impl<B: Behavior> Timed<B> {
     }
 
     #[must_use]
-    pub fn has_timed_out(&self, time: i64) -> bool {
-        self.inner.timed_out(time, self.end_timestamp)
+    pub const fn has_timed_out(&self, time: i64) -> bool {
+        time > self.end_timestamp
     }
 
     pub const fn start_at(&mut self, time: i64, duration: i32) {
@@ -120,8 +111,8 @@ impl<B: Behavior> BehaviorControl for Timed<B> {
 
     fn do_stop(&mut self, tick: &mut BrainTick<'_>) {
         self.status = Status::Stopped;
-        self.inner
-            .stop_with_timeout(tick, self.has_timed_out(tick.time));
+        let timed_out = self.has_timed_out(tick.time);
+        self.inner.stop(tick, timed_out);
     }
 
     fn debug_string(&self) -> String {

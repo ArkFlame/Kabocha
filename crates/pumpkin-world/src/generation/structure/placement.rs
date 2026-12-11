@@ -522,26 +522,18 @@ impl GlobalStructureCache {
         if self.stronghold_job.is_some() {
             return self.get_stronghold_chunks();
         }
-        if let Some(chunks) = self.stronghold_chunks.get() {
-            return chunks.as_deref().unwrap_or_default();
-        }
-        // The ring search runs on rayon, so it must not run inside `get_or_init`: every other
-        // pool worker that asks for the layout meanwhile blocks on the init and the search
-        // has no threads left to run on, deadlocking the pool. Compute first, then publish.
-        let computed = Some(multi_noise.map_or_else(
-            || {
-                let random_config = crate::GlobalRandomConfig::new(seed as u64, false);
-                let base = pumpkin_data::noise_router::BaseNoiseRouters::from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
-                let base_router = crate::generation::noise::router::proto_noise_router::ProtoNoiseRouters::generate(base, &random_config);
-                Self::calculate_strongholds(seed, placement, &base_router.multi_noise)
-            },
-            |multi_noise| Self::calculate_strongholds(seed, placement, multi_noise),
-        ));
-        let _ = self.stronghold_chunks.set(computed);
-        self.stronghold_chunks
-            .get()
-            .and_then(Option::as_deref)
-            .unwrap_or_default()
+        // A panic here leaves the cell empty, so the next caller retries instead of waiting.
+        self.stronghold_chunks.get_or_init(|| {
+            Some(multi_noise.map_or_else(
+                || {
+                    let random_config = crate::GlobalRandomConfig::new(seed as u64, false);
+                    let base = pumpkin_data::noise_router::BaseNoiseRouters::from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+                    let base_router = crate::generation::noise::router::proto_noise_router::ProtoNoiseRouters::generate(base, &random_config);
+                    Self::calculate_strongholds(seed, placement, &base_router.multi_noise)
+                },
+                |multi_noise| Self::calculate_strongholds(seed, placement, multi_noise),
+            ))
+        }).as_deref().unwrap_or_default()
     }
 }
 
@@ -614,7 +606,6 @@ fn should_generate_frequency(
 ) -> bool {
     match method {
         FrequencyReductionMethod::Default => {
-            // Vanilla probabilityReducer: setLargeFeatureWithSalt(seed, salt, sourceX, sourceZ).
             let region_seed = get_large_feature_with_salt(seed, salt as i32, chunk_x, chunk_z);
             let mut random = LegacyRand::from_seed(region_seed);
             random.next_f32() < frequency
@@ -709,17 +700,15 @@ fn is_start_chunk_random_spread(
 #[cfg(test)]
 mod tests {
     use pumpkin_data::structures::{
-        FrequencyReductionMethod, RandomSpreadStructurePlacement, StructurePlacementCalculator,
-        StructureSet,
+        RandomSpreadStructurePlacement, StructurePlacementCalculator, StructureSet,
     };
     use pumpkin_util::random::{
-        RandomGenerator, RandomImpl, get_large_feature_with_salt, get_region_seed,
-        legacy_rand::LegacyRand,
+        RandomGenerator, RandomImpl, get_region_seed, legacy_rand::LegacyRand,
     };
 
     use crate::generation::structure::placement::{
         GlobalStructureCache, apply_frequency_reduction, get_start_chunk_random_spread,
-        is_start_chunk, should_generate_frequency, should_generate_structure,
+        is_start_chunk, should_generate_structure,
     };
 
     #[test]
@@ -768,27 +757,6 @@ mod tests {
         let region_seed = get_region_seed(123, 1, 1, 14357620);
         let mut random = RandomGenerator::Legacy(LegacyRand::from_seed(region_seed));
         assert_eq!(random.next_bounded_i32(32 - 8), 8);
-    }
-
-    #[test]
-    fn default_frequency_reduction_uses_salt_then_chunk_order() {
-        let seed = 123;
-        let salt = 14357620;
-        for (chunk_x, chunk_z) in [(1, 1), (-1002, -595), (37, -4)] {
-            let region_seed = get_large_feature_with_salt(seed, salt as i32, chunk_x, chunk_z);
-            let expected = LegacyRand::from_seed(region_seed).next_f32() < 0.5;
-            assert_eq!(
-                should_generate_frequency(
-                    FrequencyReductionMethod::Default,
-                    seed,
-                    chunk_x,
-                    chunk_z,
-                    salt,
-                    0.5,
-                ),
-                expected
-            );
-        }
     }
 
     #[test]

@@ -12,66 +12,6 @@ use crate::{
 
 // raw -> compress -> encrypt
 
-/// A validated Java packet payload consisting of a packet ID `VarInt` followed by packet fields.
-///
-/// This type deliberately excludes the outer packet-length prefix, compression framing, and
-/// connection-local encryption.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SerializedPacket {
-    bytes: Bytes,
-}
-
-impl SerializedPacket {
-    /// Validates bytes supplied by raw/plugin packet APIs.
-    pub fn try_from_bytes(bytes: Bytes) -> Result<Self, PacketEncodeError> {
-        if bytes.is_empty() {
-            return Err(PacketEncodeError::Message(
-                "Serialized packet must contain a packet ID".into(),
-            ));
-        }
-        if bytes.len() > MAX_PACKET_DATA_SIZE {
-            return Err(PacketEncodeError::TooLong(bytes.len()));
-        }
-
-        let mut packet_id = 0u32;
-        let mut complete = false;
-        for (index, byte) in bytes.iter().copied().take(5).enumerate() {
-            packet_id |= u32::from(byte & 0x7f) << (index * 7);
-            if byte & 0x80 == 0 {
-                complete = true;
-                break;
-            }
-        }
-        if !complete || packet_id > i32::MAX as u32 {
-            return Err(PacketEncodeError::Message(
-                "Serialized packet has an invalid packet ID VarInt".into(),
-            ));
-        }
-
-        Ok(Self { bytes })
-    }
-
-    #[must_use]
-    pub const fn as_bytes(&self) -> &Bytes {
-        &self.bytes
-    }
-
-    #[must_use]
-    pub fn into_bytes(self) -> Bytes {
-        self.bytes
-    }
-
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-}
-
 /// Encoder: Server -> Client
 /// Supports `ZLib` endecoding/compression
 /// Supports Aes128 Encryption
@@ -224,7 +164,7 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
     }
 
     #[must_use]
-    pub fn is_compressing_packet(&self, packet_data: &[u8]) -> bool {
+    pub fn is_compressing_packet(&self, packet_data: &Bytes) -> bool {
         self.compression
             .is_some_and(|(threshold, _)| packet_data.len() >= threshold)
     }
@@ -232,7 +172,7 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
     #[allow(clippy::too_many_lines)]
     pub fn frame_packet(
         &mut self,
-        packet_data: &[u8],
+        packet_data: &Bytes,
         out: &mut Vec<u8>,
     ) -> Result<(), PacketEncodeError> {
         let data_len = packet_data.len();
@@ -253,7 +193,7 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
             self.compression
         {
             if data_len >= compression_threshold {
-                self.compress_packet_data(packet_data, compression_level)?;
+                self.compress_packet_data(packet_data.as_ref(), compression_level)?;
                 debug_assert!(!self.compression_scratch.is_empty());
 
                 let full_packet_len_var_int: VarInt = (data_len_var_int.written_size()
@@ -302,7 +242,7 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
                     .encode(&mut header_cursor)
                     .map_err(|err| PacketEncodeError::Message(err.to_string()))?;
 
-                packet_data
+                packet_data.as_ref()
             }
         } else {
             let full_packet_len_var_int: VarInt = data_len_var_int;
@@ -317,7 +257,7 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
                 .encode(&mut header_cursor)
                 .map_err(|err| PacketEncodeError::Message(err.to_string()))?;
 
-            packet_data
+            packet_data.as_ref()
         };
 
         let header_len = header_cursor.position() as usize;

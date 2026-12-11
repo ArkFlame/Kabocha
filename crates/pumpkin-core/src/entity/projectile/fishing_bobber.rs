@@ -1,859 +1,263 @@
+use crate::entity::projectile::owner::ProjectileOwner;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use crossbeam::atomic::AtomicCell;
-
-use crate::entity::ai::util::RandomExt;
 use crate::entity::experience_orb::ExperienceOrbEntity;
 use crate::entity::item::ItemEntity;
-use crate::entity::projectile::owner::ProjectileOwner;
-use crate::entity::projectile::{ProjectileHit, get_hit_result_on_move_vector, update_rotation};
-use crate::world::World;
-use crate::world::loot::{
-    LootContextParameters, LootTableHandle, generate_loot_from_handle, is_open_water_at,
+use crate::entity::projectile::{
+    ProjectileHit, get_hit_result_on_move_vector, hit_target_or_deflect_self,
 };
+use crate::world::loot::{LootContextParameters, LootTableHandle, generate_loot_from_handle};
 use crate::{
     entity::{Entity, EntityBase, living::LivingEntity, player::Player},
     server::Server,
 };
-use pumpkin_data::Block;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::entity::{EntityStatus, EntityType};
-use pumpkin_data::fluid::Fluid;
-use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::particle::Particle;
 use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::tag::{self, Taggable};
+use pumpkin_data::tag::Taggable;
 use pumpkin_protocol::bedrock::server::ActorEventID;
-use pumpkin_util::Hand;
-use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::clip::ClipBlock;
-
-use crate::plugin::api::events::player::fish::{PlayerFishEvent, PlayerFishState};
-use pumpkin_util::random::RandomImpl;
-use pumpkin_util::random::legacy_rand::LegacyRand;
-
-/// Vanilla `FishingHook.FishHookState`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum HookState {
-    Flying,
-    HookedIn(i32),
-    Bobbing { out_of_water_time: u8 },
-}
-
-impl HookState {
-    /// Vanilla `FishingHook.MAX_OUT_OF_WATER_TIME`.
-    const MAX_OUT_OF_WATER_TIME: u8 = 10;
-}
+use rand::RngExt;
 
 pub struct FishingBobberEntity {
     pub entity: Entity,
     pub owner: ProjectileOwner,
-    pub state: AtomicCell<HookState>,
-    /// Vanilla `FishingHook.openWater`: latched while a fish is near the hook.
-    pub open_water: AtomicBool,
-    pub life: AtomicI32,
+    pub hooked_entity_id: AtomicI32,
+    pub in_ground: AtomicBool,
+    pub has_hit: AtomicBool,
     pub wait_countdown: AtomicI32,
     pub bite_countdown: AtomicI32,
-    pub hook_countdown: AtomicI32,
-    pub fish_angle: AtomicCell<f32>,
-    pub luck_bonus: i32,
-    pub wait_time_reduction_ticks: i32,
 }
 
 impl FishingBobberEntity {
-    const INERTIA: f64 = 0.92;
+    const WATER_INERTIA: f64 = 0.8;
+    const AIR_INERTIA: f64 = 0.92;
     const GRAVITY: f64 = 0.03;
-    /// Vanilla `FishingHook.minWaitTime` / `maxWaitTime` defaults.
-    const MIN_WAIT_TIME: i32 = 100;
-    const MAX_WAIT_TIME: i32 = 600;
 
-    /// Creates a bobber owned by `owner`, thrown along the given `yaw` and `pitch`.
-    pub fn new(
-        entity: Entity,
-        owner: &Player,
-        yaw: f32,
-        pitch: f32,
-        luck_bonus: i32,
-        wait_time_reduction_ticks: i32,
-    ) -> Self {
-        let owner_entity = &owner.living_entity.entity;
+    pub fn new(entity: Entity, owner: &Player) -> Self {
+        Self::new_with_rod(entity, owner, 0)
+    }
 
-        // Vanilla draws `RandomSource.triangle(0.5, 0.0103365)` once per axis.
-        let mut rng = rand::rng();
-        let triangle = Vector3::new(
-            rng.triangle(0.5, 0.010_336_5),
-            rng.triangle(0.5, 0.010_336_5),
-            rng.triangle(0.5, 0.010_336_5),
-        );
-        let (origin, velocity) = throw_setup(yaw, pitch, triangle);
+    pub fn new_with_rod(entity: Entity, owner: &Player, time_reduction: i32) -> Self {
+        let mut owner_pos = owner.living_entity.entity.pos.load();
+        owner_pos.y += owner.living_entity.entity.get_eye_height() - 0.1;
+        entity.set_pos(owner_pos);
 
-        let owner_pos = owner_entity.pos.load();
-        // Move the whole entity, so the bounding box follows the eye position. Vanilla
-        // `FishingHook` spawns at `player.getEyeY()`.
-        entity.set_pos(Vector3::new(
-            owner_pos.x + origin.x,
-            owner_pos.y + owner_entity.get_eye_height(),
-            owner_pos.z + origin.z,
-        ));
-        entity.update_last_pos();
-        // Vanilla derives the hook's rotation from its launch movement.
-        entity.set_rotation(
-            (velocity.x.atan2(velocity.z) as f32).to_degrees(),
-            (velocity.y.atan2(velocity.horizontal_length()) as f32).to_degrees(),
-        );
-        // Vanilla `FishingHook.getAddEntityPacket` sends the owner id as the spawn data.
-        entity.data.store(owner_entity.entity_id, Ordering::Relaxed);
-        entity.velocity.store(velocity);
+        let wait_ticks = (rand::rng().random_range(100..=600) - time_reduction).max(0);
 
-        // Vanilla `FishingHook` registers both tracked values in its constructor via
-        // `defineId(FishingHook.class, DATA_HOOKED_ENTITY, EntityDataSerializers.INT)` and
-        // `DATA_BITING` with `BOOLEAN`, so the client assumes 0/false and only non-default
-        // values are re-sent when a player starts tracking the hook.
-        entity.synched_data.define(
-            pumpkin_data::tracked_data::fishing_bobber::HOOKED_ENTITY,
-            0i32,
-        );
-        entity.synched_data.define(
-            pumpkin_data::tracked_data::fishing_bobber::DATA_BITING,
-            false,
-        );
-
-        // Vanilla `FishingHook` constructor: `this.luck = Math.max(0, luck)`.
-        let luck_bonus = luck_bonus.max(0);
-        let wait_time_reduction_ticks = wait_time_reduction_ticks.max(0);
         Self {
             entity,
-            owner: ProjectileOwner::new(Some(owner_entity)),
-            state: AtomicCell::new(HookState::Flying),
-            open_water: AtomicBool::new(true),
-            life: AtomicI32::new(0),
-            // Vanilla `FishingHook.timeUntilLured` starts at 0; the first wet tick rolls it.
-            wait_countdown: AtomicI32::new(0),
+            owner: ProjectileOwner::new(Some(&owner.living_entity.entity)),
+            hooked_entity_id: AtomicI32::new(0),
+            in_ground: AtomicBool::new(false),
+            has_hit: AtomicBool::new(false),
+            wait_countdown: AtomicI32::new(wait_ticks),
             bite_countdown: AtomicI32::new(0),
-            hook_countdown: AtomicI32::new(0),
-            fish_angle: AtomicCell::new(0.0),
-            luck_bonus,
-            wait_time_reduction_ticks,
         }
     }
 
-    /// Rebuilds a bobber created by `/summon` or loaded from a chunk. Vanilla
-    /// `EntityType.FISHING_BOBBER` always deserialises to a `FishingHook`; the owner is restored
-    /// from the `Owner` NBT key by `EntityBase::read_nbt_non_mut` after `from_type`, so an
-    /// ownerless hook removes itself on its first tick like vanilla `FishingHook.tick:170-172`.
-    #[must_use]
-    pub fn from_loaded(entity: Entity) -> Self {
-        // Vanilla `FishingHook` registers both tracked values in its constructor; a loaded hook
-        // must define them too or the client desyncs on the first data update.
-        entity.synched_data.define(
-            pumpkin_data::tracked_data::fishing_bobber::HOOKED_ENTITY,
-            0i32,
-        );
-        entity.synched_data.define(
-            pumpkin_data::tracked_data::fishing_bobber::DATA_BITING,
-            false,
-        );
-        Self {
-            entity,
-            owner: ProjectileOwner::none(),
-            state: AtomicCell::new(HookState::Flying),
-            open_water: AtomicBool::new(true),
-            life: AtomicI32::new(0),
-            wait_countdown: AtomicI32::new(0),
-            bite_countdown: AtomicI32::new(0),
-            hook_countdown: AtomicI32::new(0),
-            fish_angle: AtomicCell::new(0.0),
-            luck_bonus: 0,
-            wait_time_reduction_ticks: 0,
-        }
-    }
-
-    /// Vanilla `FishingHook.isOpenWaterFishing`.
-    pub fn is_open_water_fishing(&self) -> bool {
-        self.open_water.load(Ordering::Relaxed)
-    }
-
-    /// Matches vanilla `FishingBobberEntity.use(ItemStack usedItem)`.
-    #[expect(clippy::too_many_lines)]
-    pub fn reel_in(&self, player: &Player, used_item: &ItemStack, hand: Hand) -> Option<i32> {
-        // Vanilla `FishingHook.retrieve`: a hook whose owner stopped fishing yields nothing.
-        if self.should_stop_fishing(player) {
-            return Some(0);
-        }
-
+    pub fn reel_in(&self, player: &Player, rod: &ItemStack) -> i32 {
         let world = self.entity.world.load();
-        let mut damage = 0;
+        let hooked_id = self.hooked_entity_id.load(Ordering::Relaxed);
+        let mut dmg = 0;
 
-        if let HookState::HookedIn(hooked_id) = self.state.load()
+        if hooked_id != 0
             && let Some(hooked) = world.get_entity_by_id(hooked_id)
         {
-            // Bukkit `PlayerFishEvent`: reeling in a hooked entity is the `CAUGHT_ENTITY` outcome.
-            self.fire_fish_event(
-                &world,
-                PlayerFishState::CaughtEntity,
-                Some(&*hooked),
-                hand,
-                0,
-            )?;
-
-            // Vanilla `FishingHook.retrieve`: re-read `hookedIn` after the event. A plugin may have
-            // unhooked or removed the entity, in which case nothing is pulled or damaged.
-            if let HookState::HookedIn(current_id) = self.state.load()
-                && current_id == hooked_id
-                && !hooked.get_entity().is_removed()
-            {
-                let player_pos = player.get_entity().pos.load();
-                let bobber_pos = self.entity.pos.load();
-                let delta = player_pos - bobber_pos;
-                let motion = delta * 0.1;
-                hooked.get_entity().add_velocity(motion);
-                world.send_entity_status(
-                    &self.entity,
-                    EntityStatus::FishingRodReelIn,
-                    ActorEventID::FishhookHookTime,
-                );
-                // Vanilla `FISHING_ROD_HOOKED` fires with an empty item list on the entity path.
-                player.trigger_advancement(
-                    crate::entity::player::advancement::trigger::AdvancementTrigger::FishedItem {
-                        items: Vec::new(),
-                    },
-                );
-
-                damage = if hooked.get_entity().entity_type == &EntityType::ITEM {
-                    3
-                } else {
-                    5
-                };
-            }
-        } else if self.bite_countdown.load(Ordering::Relaxed) > 0 {
+            let player_pos = player.get_entity().pos.load();
             let bobber_pos = self.entity.pos.load();
-            let player_luck = player.living_entity.get_attribute_value(&Attributes::LUCK) as f32;
-            let total_luck = self.luck_bonus as f32 + player_luck;
-
+            let delta = player_pos - bobber_pos;
+            let motion =
+                delta
+                    .multiply(0.1, 0.1, 0.1)
+                    .add_raw(0.0, delta.length().sqrt() * 0.08, 0.0);
+            hooked.get_entity().add_velocity(motion);
+            world.send_entity_status(
+                &self.entity,
+                EntityStatus::FishingRodReelIn,
+                ActorEventID::FishhookHookTime,
+            );
+            dmg = if hooked.get_entity().entity_type == &EntityType::ITEM {
+                3
+            } else {
+                5
+            };
+        } else if self.bite_countdown.load(Ordering::Relaxed) > 0 {
+            let luck =
+                crate::enchantment::helper::EnchantmentHelper::modify_fishing_luck_bonus(rod, 0.0)
+                    + player.living_entity.get_attribute_value(&Attributes::LUCK) as f32;
+            let bobber_pos = self.entity.pos.load();
+            let player_pos = player.get_entity().pos.load();
             let params = LootContextParameters {
-                tool: Some(used_item.clone()),
                 position: Some(bobber_pos),
+                tool: Some(rod.clone()),
                 this_entity: Some(self),
                 world: Some(&world),
-                luck: total_luck,
+                luck,
                 ..Default::default()
             };
-
             let handle = world
-                .get_loot_table("minecraft:gameplay/fishing")
+                .server
+                .upgrade()
+                .and_then(|s| {
+                    s.datapack_manager
+                        .get_loot_table("minecraft:gameplay/fishing")
+                })
                 .unwrap_or(LootTableHandle::Static(
                     &pumpkin_data::loot_table::GAMEPLAY_FISHING,
                 ));
-            let loot = generate_loot_from_handle(&handle, rand::random::<i64>(), &params);
+            let items = generate_loot_from_handle(&handle, 0, &params);
+            let delta = player_pos - bobber_pos;
+            let vy = delta.y * 0.1 + delta.length().sqrt() * 0.08;
 
-            // Vanilla `FishingHook.retrieve:537` fires FISHING_ROD_HOOKED once with the full
-            // caught-item list before spawning the items. The item predicate matches when any
-            // caught item qualifies, so fire a single event rather than one per item.
-            let caught_items: Vec<(String, u32)> = loot
-                .iter()
-                .filter(|stack| !stack.is_empty())
-                .map(|stack| {
-                    (
-                        format!("minecraft:{}", stack.item.registry_key),
-                        u32::from(stack.item_count),
-                    )
-                })
-                .collect();
-            player.trigger_advancement(
-                crate::entity::player::advancement::trigger::AdvancementTrigger::FishedItem {
-                    items: caught_items,
-                },
-            );
-
-            for item_stack in loot {
+            for item_stack in items {
                 if item_stack.is_empty() {
                     continue;
                 }
-                let player_pos = player.position();
-                let delta = player_pos - bobber_pos;
-                let dist_sq = delta.length_squared();
-                let velocity = Vector3::new(
-                    delta.x * 0.1,
-                    delta.y * 0.1 + dist_sq.sqrt().sqrt() * 0.08,
-                    delta.z * 0.1,
-                );
-
-                // Bukkit `PlayerFishEvent`: each caught item is a `CAUGHT_FISH` outcome.
-                let Some(xp) = self.fire_fish_event(
-                    &world,
-                    PlayerFishState::CaughtFish,
-                    None,
-                    hand,
-                    rand::random_range(1..=6),
-                ) else {
-                    // Vanilla retrieve aborts the whole catch when the event is cancelled.
-                    return None;
-                };
-
-                if let Some(entity) = world.new_item_entity(bobber_pos, &item_stack) {
-                    // Vanilla `FishingHook.retrieve` builds the catch with `new ItemEntity(...)`
-                    // and never calls `setDefaultPickUpDelay`, so the pickup delay stays 0.
-                    let item_entity =
-                        ItemEntity::new_with_velocity(entity, item_stack.clone(), velocity, 0);
-                    world.spawn_entity(Arc::new(item_entity));
-                }
-
-                let mut xp_pos = player_pos;
-                xp_pos.y += 0.5;
-                xp_pos.z += 0.5;
-                ExperienceOrbEntity::spawn(&world, xp_pos, xp.max(0) as u32);
-
-                if item_stack.item.has_tag(&tag::Item::MINECRAFT_FISHES) {
+                if item_stack
+                    .item
+                    .has_tag(&pumpkin_data::tag::Item::MINECRAFT_FISHES)
+                {
                     player.increment_stat(
                         pumpkin_data::statistic::StatisticCategory::Custom,
                         pumpkin_data::statistic::CustomStatistic::FishCaught as i32,
                         1,
                     );
                 }
+                player.trigger_advancement(
+                    crate::entity::player::advancement::trigger::AdvancementTrigger::FishedItem {
+                        item_id: format!("minecraft:{}", item_stack.item.registry_key),
+                    },
+                );
+                let item_entity = ItemEntity::new_with_velocity(
+                    Entity::new(world.clone(), bobber_pos, &EntityType::ITEM),
+                    item_stack,
+                    Vector3::new(delta.x * 0.1, vy, delta.z * 0.1),
+                    0,
+                );
+                world.spawn_entity(Arc::new(item_entity));
             }
 
-            damage = 1;
+            let xp_amount = rand::rng().random_range(1..=6);
+            ExperienceOrbEntity::spawn(&world, player_pos.add_raw(0.0, 0.5, 0.5), xp_amount);
+            dmg = 1;
         }
 
-        if self.entity.on_ground.load(Ordering::Relaxed) {
-            // Bukkit PlayerFishEvent: a hook at rest is the IN_GROUND outcome.
-            self.fire_fish_event(&world, PlayerFishState::InGround, None, hand, 0)?;
-            damage = 2;
+        if self.in_ground.load(Ordering::Relaxed) {
+            dmg = dmg.max(2);
         }
 
-        // Bukkit PlayerFishEvent: reeling in with nothing caught is the REEL_IN outcome.
-        if damage == 0
-            && self
-                .fire_fish_event(&world, PlayerFishState::ReelIn, None, hand, 0)
-                .is_none()
-        {
-            return None;
-        }
-
-        Some(damage)
+        dmg
     }
 
-    /// Vanilla `FishingHook.tick`: the bite motion uses a random reseeded from the hook UUID and
-    /// game time, so the client predicts the same motion instead of jittering.
-    fn synced_random(&self, world: &World) -> LegacyRand {
-        let (_, uuid_low) = self.entity.entity_uuid.as_u64_pair();
-        let game_time = world
-            .level_time
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .world_age;
-        LegacyRand::from_seed(uuid_low ^ game_time as u64)
-    }
-
-    /// Fires the Bukkit `PlayerFishEvent` for `state`. Returns `None` when a plugin cancelled it,
-    /// otherwise the experience to drop.
-    fn fire_fish_event(
-        &self,
-        world: &World,
-        state: PlayerFishState,
-        caught: Option<&dyn EntityBase>,
-        hand: Hand,
-        exp_to_drop: i32,
-    ) -> Option<i32> {
-        let Some(owner) = self.owner.get_player(world) else {
-            return Some(exp_to_drop);
-        };
-        let Some(server) = world.server.upgrade() else {
-            return Some(exp_to_drop);
-        };
-
-        let mut event = PlayerFishEvent::new(
-            owner,
-            caught.map(|entity| entity.get_entity().entity_uuid),
-            self.entity.entity_uuid,
-            caught.map_or_else(String::new, |entity| {
-                entity.get_entity().entity_type.registry_key().to_string()
-            }),
-            state,
-            hand,
-            exp_to_drop,
-        );
-        server.plugin_manager.fire_blocking(&server, &mut event);
-
-        if event.cancelled {
-            None
-        } else {
-            Some(event.exp_to_drop)
-        }
-    }
-
-    /// Advances the bobber a tick, moving it and running the fishing cycle.
-    #[expect(clippy::too_many_lines)]
-    pub fn process_tick(&self, caller: &dyn EntityBase) {
+    pub fn process_tick(&self, caller: &dyn EntityBase, server: &Server) {
         let entity = self.get_entity();
         let world = entity.world.load();
         self.owner.tick(entity);
 
-        // Vanilla `FishingBobberEntity.tick`: drop the hook once the owner stops fishing.
-        let Some(owner) = self.owner.get(&world) else {
-            entity.remove();
-            return;
-        };
-        let Some(player) = owner.cast_any().downcast_ref::<Player>() else {
-            entity.remove();
-            return;
-        };
-        // Vanilla derives the spawn-data owner id from the live owner when a hook starts being
-        // tracked, which happens after load for a chunk-loaded bobber.
-        entity
-            .data
-            .store(owner.get_entity().entity_id, Ordering::Relaxed);
-        if self.should_stop_fishing(player) {
+        if self.in_ground.load(Ordering::Relaxed) {
             return;
         }
 
-        // Vanilla `FishingHook.tick`: a grounded hook despawns after 1200 ticks, but only returns
-        // then. Until it expires the fluid and state checks below still run, so water placed
-        // around a resting hook can start it bobbing.
-        if entity.on_ground.load(Ordering::Relaxed) {
-            let life = self.life.fetch_add(1, Ordering::Relaxed) + 1;
-            if life >= 1200 {
-                self.discard(player);
-                return;
+        let hooked_id = self.hooked_entity_id.load(Ordering::Relaxed);
+        if hooked_id != 0 {
+            if let Some(hooked) = world.get_entity_by_id(hooked_id) {
+                if hooked.get_entity().removed.load(Ordering::Relaxed) {
+                    self.hooked_entity_id.store(0, Ordering::Relaxed);
+                } else {
+                    let mut hooked_pos = hooked.get_entity().pos.load();
+                    hooked_pos.y += hooked.get_entity().get_eye_height() * 0.8;
+                    entity.set_pos(hooked_pos);
+                    return;
+                }
+            } else {
+                self.hooked_entity_id.store(0, Ordering::Relaxed);
             }
-        } else {
-            self.life.store(0, Ordering::Relaxed);
         }
-
-        let block_pos = entity.block_pos.load();
-        let (fluid, fluid_state) = world.get_fluid_and_fluid_state(&block_pos);
-        // Vanilla tests the fluid tag, not the resolved height: a water block whose height is
-        // zero still suppresses gravity.
-        let is_water = fluid.matches_type(&Fluid::WATER);
-        let water_height = if is_water {
-            f64::from(world.get_fluid_height(&block_pos, fluid, &fluid_state))
-        } else {
-            0.0
-        };
-        let in_water = water_height > 0.0;
 
         let mut velocity = entity.velocity.load();
-        let start_pos = entity.pos.load();
 
-        let mut state = self.state.load();
-        match state {
-            HookState::HookedIn(hooked_id) => {
-                if let Some(hooked) = world.get_entity_by_id(hooked_id)
-                    && can_interact_with_level(&*hooked)
-                    && hooked.get_entity().world.load().dimension
-                        == self.entity.world.load().dimension
-                {
-                    let mut hooked_pos = hooked.get_entity().pos.load();
-                    hooked_pos.y += f64::from(hooked.get_entity().height()) * 0.8;
-                    entity.set_pos(hooked_pos);
-                } else {
-                    self.set_hooked_entity(None);
-                }
-                return;
-            }
-            // Vanilla `FishingBobberEntity.tick`: entering water turns the flying
-            // bobber into a bobbing one and kills most of its momentum.
-            HookState::Flying if in_water => {
-                entity
-                    .velocity
-                    .store(velocity * Vector3::new(0.3, 0.2, 0.3));
-                self.state.store(HookState::Bobbing {
-                    out_of_water_time: 0,
-                });
-                return;
-            }
-            HookState::Bobbing { out_of_water_time } => {
-                velocity = bob_velocity(
-                    velocity,
-                    start_pos.y,
-                    block_pos.0.y,
-                    water_height,
-                    rand::random::<f32>(),
-                );
+        if entity.touching_water.load(Ordering::Relaxed) {
+            velocity.y += 0.02; // Buoyancy
 
-                // Vanilla `FishingHook.tick:233-237`: latch open water while a fish is
-                // near, then reset it once the hook goes idle again.
-                let nibble = self.bite_countdown.load(Ordering::Relaxed);
-                let hooked = self.hook_countdown.load(Ordering::Relaxed);
-                let area_open = (nibble > 0 || hooked > 0) && is_open_water_at(&world, &block_pos);
-                self.open_water.store(
-                    latched_open_water(
-                        self.open_water.load(Ordering::Relaxed),
-                        nibble,
-                        hooked,
-                        out_of_water_time,
-                        area_open,
-                    ),
-                    Ordering::Relaxed,
-                );
-
-                if in_water {
-                    // Vanilla `FishingBobberEntity.tick`: a biting bobber is pulled down every tick.
-                    if self.bite_countdown.load(Ordering::Relaxed) > 0 {
-                        let mut synced = self.synced_random(&world);
-                        velocity.y -= 0.1 * f64::from(synced.next_f32() * synced.next_f32());
-                    }
-                    self.catching_fish(
-                        &world,
-                        &block_pos,
-                        &mut velocity,
-                        crate::item::hand_holding(player, &Item::FISHING_ROD),
-                    );
-                    state = HookState::Bobbing {
-                        out_of_water_time: out_of_water_time.saturating_sub(1),
-                    };
-                } else {
-                    state = HookState::Bobbing {
-                        out_of_water_time: out_of_water_time
-                            .saturating_add(1)
-                            .min(HookState::MAX_OUT_OF_WATER_TIME),
-                    };
-                }
-            }
-            HookState::Flying => {}
-        }
-        self.state.store(state);
-
-        // Vanilla `FishingBobberEntity.tick`: gravity while airborne and unhooked.
-        if !is_water && !entity.on_ground.load(Ordering::Relaxed) {
-            velocity.y -= Self::GRAVITY;
-        }
-
-        // Vanilla `FishingHook.checkCollision`: ray-cast the movement and hook the nearest entity.
-        if matches!(state, HookState::Flying) {
-            entity.velocity.store(velocity);
-            velocity = self.check_collision(&world, caller);
-        }
-
-        // Vanilla moves the hook through the engine's collision resolution, so it comes to rest on
-        // block surfaces instead of hovering above them.
-        entity.move_entity(caller, velocity);
-
-        // Vanilla `FishingHook.tick:260-269`: block effects and rotation from the post-move
-        // velocity before the momentum is damped again.
-        if let Some(server) = world.server.upgrade() {
-            Entity::check_block_collision(caller, &server);
-        }
-        update_rotation(entity, false);
-
-        // Vanilla zeroes the hook's momentum when it comes to rest while flying.
-        if matches!(state, HookState::Flying)
-            && (entity.on_ground.load(Ordering::Relaxed)
-                || entity.horizontal_collision.load(Ordering::Relaxed))
-        {
-            entity.velocity.store(Vector3::new(0.0, 0.0, 0.0));
-        }
-        entity
-            .velocity
-            .store(entity.velocity.load() * Self::INERTIA);
-    }
-
-    /// Vanilla `FishingHook.checkCollision`: ray-cast the movement, hooking the nearest entity or
-    /// stopping at the nearest block.
-    fn check_collision(&self, world: &World, caller: &dyn EntityBase) -> Vector3<f64> {
-        let original = self.entity.velocity.load();
-        let mut velocity = original;
-
-        let hit = get_hit_result_on_move_vector(
-            caller,
-            |other| {
-                let candidate = other.get_entity();
-                // Vanilla `Projectile.canHitEntity`: not the hook, not a spectator, not a
-                // projectile, alive, and not the owner's vehicle chain until the hook leaves it.
-                candidate.entity_id != self.entity.entity_id
-                    && !other.is_spectator()
-                    && (other.can_be_hit_by_projectile()
-                        || candidate.entity_type == &EntityType::ITEM)
-                    && self.owner.can_hit(world, candidate)
-            },
-            ClipBlock::Collider,
-        );
-
-        match hit {
-            Some(ProjectileHit::Entity { entity, .. }) => {
-                self.set_hooked_entity(Some(entity.get_entity().entity_id));
-                // Clear the momentum so if the hooked entity is removed the hook stops.
-                velocity = Vector3::new(0.0, 0.0, 0.0);
-            }
-            Some(ProjectileHit::Block { hit_pos, .. }) => {
-                // Vanilla `FishingHook.onHitBlock`: stop the hook at the block face instead of
-                // carrying its tangential motion to the edge.
-                let distance = (hit_pos - self.entity.pos.load()).length();
-                velocity = original.normalize() * distance;
-            }
-            None => {}
-        }
-
-        velocity
-    }
-
-    /// Vanilla `FishingHook.setHookedEntity`: records the hooked entity and syncs it to the client.
-    fn set_hooked_entity(&self, hooked_id: Option<i32>) {
-        self.state
-            .store(hooked_id.map_or(HookState::Flying, HookState::HookedIn));
-        self.entity.set_synced_data(
-            pumpkin_data::tracked_data::fishing_bobber::HOOKED_ENTITY,
-            hooked_id.map_or(0, |id| id + 1),
-        );
-    }
-
-    /// Vanilla `FishingBobberEntity.shouldStopFishing(Player)`, which discards the hook when it
-    /// returns `true`.
-    fn should_stop_fishing(&self, player: &Player) -> bool {
-        let owner = player.get_entity();
-        // Vanilla `Entity.canInteractWithLevel` gates the checks below.
-        if can_interact_with_level(player) {
-            let inventory = player.inventory();
-            let holding_rod = inventory.held_item().item.id == Item::FISHING_ROD.id
-                || inventory.get_stack_in_hand(Hand::Left).item.id == Item::FISHING_ROD.id;
-            if holding_rod {
-                let owner_pos = owner.pos.load();
-                let bobber_pos = self.entity.pos.load();
-                if owner_pos.squared_distance_to_vec(&bobber_pos) <= 1024.0 {
-                    return false;
-                }
-            }
-        }
-        self.discard(player);
-        true
-    }
-
-    /// Vanilla `FishingBobberEntity.remove`: clears `owner.fishing` and drops the hook.
-    fn discard(&self, player: &Player) {
-        // Vanilla `updateOwnerInfo` only clears the owner's hook when it is this hook, so an
-        // older hook removed after the player recast does not orphan the new bobber.
-        let _ = player.fishing_bobber.compare_exchange(
-            self.entity.entity_id,
-            -1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-        self.entity.remove();
-    }
-
-    /// Matches vanilla `FishingBobberEntity.catchingFish(BlockPos)`.
-    #[expect(clippy::too_many_lines)]
-    fn catching_fish(
-        &self,
-        world: &World,
-        block_pos: &BlockPos,
-        velocity: &mut Vector3<f64>,
-        hand: Hand,
-    ) {
-        let entity = self.get_entity();
-        let pos = entity.pos.load();
-
-        let mut fishing_speed = 1;
-        let above = block_pos.up();
-        if rand::random::<f32>() < 0.25 && world.is_raining_at(&above) {
-            fishing_speed += 1;
-        }
-        if rand::random::<f32>() < 0.5 && !world.can_see_sky(&above) {
-            fishing_speed -= 1;
-        }
-
-        let nibble = self.bite_countdown.load(Ordering::Relaxed);
-        if nibble > 0 {
-            let next = nibble - 1;
-            self.bite_countdown.store(next, Ordering::Relaxed);
-            if next <= 0 {
-                self.wait_countdown.store(0, Ordering::Relaxed);
-                self.hook_countdown.store(0, Ordering::Relaxed);
-                entity.set_synced_data(
-                    pumpkin_data::tracked_data::fishing_bobber::DATA_BITING,
-                    false,
-                );
-                // Bukkit `PlayerFishEvent`: the bite window closed without a reel.
-                self.fire_fish_event(world, PlayerFishState::FailedAttempt, None, hand, 0);
-            }
-        } else if self.hook_countdown.load(Ordering::Relaxed) > 0 {
-            let hooked = self.hook_countdown.load(Ordering::Relaxed) - fishing_speed;
-            self.hook_countdown.store(hooked, Ordering::Relaxed);
-            if hooked > 0 {
-                // Vanilla `RandomSource.triangle(0.0, 9.188)`: the approaching fish wanders.
-                let angle = self.fish_angle.load() + rand::rng().triangle(0.0, 9.188) as f32;
-                self.fish_angle.store(angle);
-                let radians = f64::from(angle).to_radians();
-                let angle_sin = radians.sin();
-                let angle_cos = radians.cos();
-                let fish_x = pos.x + angle_sin * f64::from(hooked) * 0.1;
-                let fish_y = f64::from(block_pos.0.y) + 1.0;
-                let fish_z = pos.z + angle_cos * f64::from(hooked) * 0.1;
-                let splash_pos = BlockPos::floored(fish_x, fish_y - 1.0, fish_z);
-                if world.get_block(&splash_pos) == &Block::WATER {
-                    if rand::random::<f32>() < 0.15 {
-                        world.spawn_particle(
-                            Vector3::new(fish_x, fish_y - 0.1, fish_z),
-                            Vector3::new(angle_sin as f32, 0.1, angle_cos as f32),
-                            0.0,
-                            1,
-                            Particle::Bubble,
-                        );
-                    }
-
-                    let x_movement = angle_sin as f32 * 0.04;
-                    let z_movement = angle_cos as f32 * 0.04;
+            let bite = self.bite_countdown.load(Ordering::Relaxed);
+            if bite > 0 {
+                self.bite_countdown.store(bite - 1, Ordering::Relaxed);
+                if bite % 5 == 0 {
                     world.spawn_particle(
-                        Vector3::new(fish_x, fish_y, fish_z),
-                        Vector3::new(z_movement, 0.01, -x_movement),
-                        1.0,
-                        0,
-                        Particle::Fishing,
-                    );
-                    world.spawn_particle(
-                        Vector3::new(fish_x, fish_y, fish_z),
-                        Vector3::new(-z_movement, 0.01, x_movement),
-                        1.0,
-                        0,
-                        Particle::Fishing,
+                        entity.pos.load(),
+                        Vector3::new(0.1f32, 0.1f32, 0.1f32),
+                        0.0,
+                        5,
+                        pumpkin_data::particle::Particle::Bubble,
                     );
                 }
             } else {
-                // Bukkit `PlayerFishEvent`: a fish bit the hook. A cancelled event cancels
-                // the whole bite, so fire it before opening the window or showing the bite.
-                if self
-                    .fire_fish_event(world, PlayerFishState::Bite, None, hand, 0)
-                    .is_none()
-                {
-                    self.hook_countdown.store(0, Ordering::Relaxed);
-                    return;
-                }
+                let wait = self.wait_countdown.load(Ordering::Relaxed);
+                if wait > 0 {
+                    self.wait_countdown.store(wait - 1, Ordering::Relaxed);
+                } else {
+                    // Start bite
+                    self.bite_countdown.store(40, Ordering::Relaxed);
+                    self.wait_countdown
+                        .store(rand::random::<i32>().abs() % 600 + 100, Ordering::Relaxed);
 
-                world.play_sound_fine(
-                    Sound::EntityFishingBobberSplash,
-                    SoundCategory::Neutral,
-                    &pos,
-                    0.25,
-                    rand::rng().triangle(1.0, 0.4) as f32,
-                );
-
-                let width = entity.width();
-                let count = (1.0 + width * 20.0) as i32;
-                let particle_pos = Vector3::new(pos.x, pos.y + 0.5, pos.z);
-                let particle_offset = Vector3::new(width, 0.0, width);
-                world.spawn_particle(particle_pos, particle_offset, 0.2, count, Particle::Bubble);
-                world.spawn_particle(particle_pos, particle_offset, 0.2, count, Particle::Fishing);
-
-                self.bite_countdown
-                    .store(rand::random_range(20..=40), Ordering::Relaxed);
-                entity.set_synced_data(
-                    pumpkin_data::tracked_data::fishing_bobber::DATA_BITING,
-                    true,
-                );
-                // Vanilla applies the bite's downward kick in `onSyncedDataUpdated`.
-                let mut synced = self.synced_random(world);
-                velocity.y = -0.4 * (f64::from(synced.next_f32()) * 0.4 + 0.6);
-            }
-        } else if self.wait_countdown.load(Ordering::Relaxed) > 0 {
-            let wait = self.wait_countdown.load(Ordering::Relaxed) - fishing_speed;
-            self.wait_countdown.store(wait, Ordering::Relaxed);
-            let mut tease_chance: f32 = 0.15;
-            if wait < 20 {
-                tease_chance += (20 - wait) as f32 * 0.05;
-            } else if wait < 40 {
-                tease_chance += (40 - wait) as f32 * 0.02;
-            } else if wait < 60 {
-                tease_chance += (60 - wait) as f32 * 0.01;
-            }
-
-            if rand::random::<f32>() < tease_chance {
-                let angle = f64::from(rand::random::<f32>() * 360.0).to_radians();
-                let distance = f64::from(25.0f32 + rand::random::<f32>() * 35.0);
-                let fish_x = pos.x + angle.sin() * distance * 0.1;
-                let fish_y = f64::from(block_pos.0.y) + 1.0;
-                let fish_z = pos.z + angle.cos() * distance * 0.1;
-                let splash_pos = BlockPos::floored(fish_x, fish_y - 1.0, fish_z);
-                if world.get_block(&splash_pos) == &Block::WATER {
-                    world.spawn_particle(
-                        Vector3::new(fish_x, fish_y, fish_z),
-                        Vector3::new(0.1, 0.0, 0.1),
-                        0.0,
-                        2 + rand::random_range(0..2),
-                        Particle::Splash,
+                    world.play_sound(
+                        Sound::EntityFishingBobberSplash,
+                        SoundCategory::Neutral,
+                        &entity.pos.load(),
                     );
                 }
             }
-
-            if wait <= 0 {
-                self.fish_angle.store(rand::random::<f32>() * 360.0);
-                self.hook_countdown
-                    .store(rand::random_range(20..=80), Ordering::Relaxed);
-                // Paper PlayerFishEvent.State.LURED: a cancelled lure closes the bite window.
-                if self
-                    .fire_fish_event(world, PlayerFishState::Lured, None, hand, 0)
-                    .is_none()
-                {
-                    self.hook_countdown.store(0, Ordering::Relaxed);
-                }
-            }
         } else {
-            self.wait_countdown.store(
-                roll_wait_countdown(self.wait_time_reduction_ticks),
-                Ordering::Relaxed,
-            );
+            velocity.y -= Self::GRAVITY;
+        }
+
+        let inertia = if entity.touching_water.load(Ordering::Relaxed) {
+            Self::WATER_INERTIA
+        } else {
+            Self::AIR_INERTIA
+        };
+        velocity = velocity.multiply(inertia, inertia, inertia);
+        entity.velocity.store(velocity);
+
+        // Hits are checked along the path first, then the move handles block collision.
+        let hit = get_hit_result_on_move_vector(
+            caller,
+            |other| {
+                (other.can_be_hit_by_projectile() && self.owner.can_hit(&world, other.get_entity()))
+                    || (other.get_entity().is_alive()
+                        && other.get_entity().entity_type == &EntityType::ITEM)
+            },
+            ClipBlock::Collider,
+        );
+        if let Some(hit) = hit {
+            hit_target_or_deflect_self(caller, hit, server);
+        }
+        if self.hooked_entity_id.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+
+        entity.move_entity(caller, entity.velocity.load());
+        if entity.on_ground.load(Ordering::Relaxed)
+            || entity.horizontal_collision.load(Ordering::Relaxed)
+        {
+            self.in_ground.store(true, Ordering::Relaxed);
+            entity.velocity.store(Vector3::new(0.0, 0.0, 0.0));
         }
     }
-}
 
-/// Vanilla `Entity.canInteractWithLevel`: alive, not removed and not a spectator.
-fn can_interact_with_level(entity: &dyn EntityBase) -> bool {
-    entity.get_entity().is_alive()
-        && !entity.is_spectator()
-        && entity
-            .get_living_entity()
-            .is_none_or(|living| living.health.load() > 0.0)
-}
-
-/// Vanilla `FishingHook.resetTimeUntilLured`: roll the wait, then Paper's fix for the Lure
-/// infinite loop makes a lure at or above the maximum wait leave a single tick.
-fn roll_wait_countdown(wait_time_reduction_ticks: i32) -> i32 {
-    let wait =
-        rand::random_range(FishingBobberEntity::MIN_WAIT_TIME..=FishingBobberEntity::MAX_WAIT_TIME);
-    if wait_time_reduction_ticks >= FishingBobberEntity::MAX_WAIT_TIME {
-        1
-    } else {
-        wait - wait_time_reduction_ticks
+    fn set_hooked_entity(&self, hooked: &Entity) {
+        self.hooked_entity_id
+            .store(hooked.entity_id, Ordering::Relaxed);
+        self.entity.set_synced_data(
+            pumpkin_data::tracked_data::fishing_bobber::HOOKED_ENTITY,
+            hooked.entity_id + 1,
+        );
     }
-}
-
-/// Vanilla `FishHookState.BOBBING`: damp the bobber toward the water surface.
-fn bob_velocity(
-    velocity: Vector3<f64>,
-    y: f64,
-    block_y: i32,
-    water_height: f64,
-    random: f32,
-) -> Vector3<f64> {
-    let mut force = y + velocity.y - f64::from(block_y) - water_height;
-    if force.abs() < 0.01 {
-        force += force.signum() * 0.1;
-    }
-    Vector3::new(
-        velocity.x * 0.9,
-        velocity.y - force * f64::from(random) * 0.2,
-        velocity.z * 0.9,
-    )
-}
-
-/// Vanilla `FishingBobberEntity(Player, Level, int, int)`: the throw origin offset (X/Z,
-/// relative to the owner) and launch velocity for the owner's yaw and pitch.
-fn throw_setup(yaw: f32, pitch: f32, triangle: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
-    let yaw_rad = f64::from(yaw).to_radians();
-    let pitch_rad = f64::from(pitch).to_radians();
-    let y_sin = (-yaw_rad - std::f64::consts::PI).sin();
-    let y_cos = (-yaw_rad - std::f64::consts::PI).cos();
-    let x_cos = -(-pitch_rad).cos();
-    let x_sin = (-pitch_rad).sin();
-
-    let origin = Vector3::new(-y_sin * 0.3, 0.0, -y_cos * 0.3);
-
-    let mut movement = Vector3::new(-y_sin, (-(x_sin / x_cos)).clamp(-5.0, 5.0), -y_cos);
-    let scale = 0.6 / movement.length();
-    movement = movement * triangle.add_raw(scale, scale, scale);
-    (origin, movement)
 }
 
 impl EntityBase for FishingBobberEntity {
@@ -889,15 +293,17 @@ impl EntityBase for FishingBobberEntity {
         None
     }
 
+    fn can_use_portal(&self) -> bool {
+        false
+    }
+
     fn cast_any(&self) -> &dyn std::any::Any {
         self
     }
-
     fn on_hit(&self, hit: ProjectileHit) {
+        self.has_hit.store(true, Ordering::Relaxed);
         match hit {
-            ProjectileHit::Entity { entity, .. } => {
-                self.set_hooked_entity(Some(entity.get_entity().entity_id));
-            }
+            ProjectileHit::Entity { entity, .. } => self.set_hooked_entity(entity.get_entity()),
             ProjectileHit::Block { hit_pos, .. } => {
                 let entity = &self.entity;
                 let distance = (hit_pos - entity.pos.load()).length();
@@ -907,184 +313,7 @@ impl EntityBase for FishingBobberEntity {
         }
     }
 
-    fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
-        self.process_tick(caller);
-    }
-
-    /// Vanilla `FishingHook.preRemove` / `onClientRemoval`: clear the owner's hook reference for
-    /// every removal path, not only the tick and reel-in discards.
-    fn on_removed(&self) {
-        let world = self.entity.world.load();
-        if let Some(player) = self.owner.get_player(&world) {
-            let _ = player.fishing_bobber.compare_exchange(
-                self.entity.entity_id,
-                -1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
-    }
-}
-
-/// Vanilla `FishingHook.tick` open-water latch: a quiet hook resets the flag, while a
-/// fish nearby keeps it only if the hook has not been out of water too long and the
-/// surrounding 5x5 area is open water.
-const fn latched_open_water(
-    current: bool,
-    nibble: i32,
-    hooked: i32,
-    out_of_water_time: u8,
-    area_open: bool,
-) -> bool {
-    if nibble <= 0 && hooked <= 0 {
-        true
-    } else {
-        current && out_of_water_time < HookState::MAX_OUT_OF_WATER_TIME && area_open
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bob_settles_at_the_water_surface() {
-        let block_y = 62;
-        let water_height = 0.9;
-        let surface = f64::from(block_y) + water_height;
-
-        // From above and below the surface the bobber must converge instead of rising
-        // out of the water and falling back in.
-        for start in [surface + 2.0, surface - 1.0] {
-            let mut y = start;
-            let mut velocity = Vector3::new(0.0, 0.0, 0.0);
-            for _ in 0..200 {
-                // Mirror `process_tick`: move with the velocity, then damp it.
-                velocity = bob_velocity(velocity, y, block_y, water_height, 0.5f32);
-                y += velocity.y;
-                velocity = velocity * FishingBobberEntity::INERTIA;
-                assert!(
-                    y - surface < 2.1,
-                    "bobber rose {:.3} above the surface from {start}",
-                    y - surface
-                );
-            }
-            assert!(
-                (y - surface).abs() < 0.2,
-                "bobber settled at {y}, expected the surface at {surface}"
-            );
-        }
-    }
-
-    #[test]
-    fn throw_uses_the_look_direction() {
-        // Due +Z at the default rotation, spawned 0.3 blocks in front of the eye.
-        let (origin, forward) = throw_setup(0.0, 0.0, Vector3::new(0.5, 0.5, 0.5));
-        assert!((origin.z - 0.3).abs() < 1e-9 && origin.x.abs() < 1e-9);
-        assert!(
-            forward.x.abs() < 1e-9 && (forward.z - 1.1).abs() < 1e-9 && forward.y.abs() < 1e-9,
-            "expected due +Z at 1.1, got {forward:?}"
-        );
-
-        // Looking east throws east and offsets the origin to -X.
-        let (origin, east) = throw_setup(90.0, 0.0, Vector3::new(0.5, 0.5, 0.5));
-        assert!((origin.x + 0.3).abs() < 1e-9 && origin.z.abs() < 1e-9);
-        assert!(
-            (east.x + 1.1).abs() < 1e-9 && east.z.abs() < 1e-9,
-            "expected due -X at 1.1, got {east:?}"
-        );
-    }
-
-    #[test]
-    fn throw_clamps_steep_pitch() {
-        let (_, down) = throw_setup(0.0, 90.0, Vector3::new(0.0, 0.0, 0.0));
-        assert!(down.y < 0.0 && down.z > 0.0);
-        assert!(
-            (down.y / down.z + 5.0).abs() < 1e-9,
-            "expected the -Y clamp, got {down:?}"
-        );
-
-        let (_, up) = throw_setup(0.0, -90.0, Vector3::new(0.0, 0.0, 0.0));
-        assert!(up.y > 0.0 && up.z > 0.0);
-        assert!(
-            (up.y / up.z - 5.0).abs() < 1e-9,
-            "expected the +Y clamp, got {up:?}"
-        );
-    }
-
-    /// Vanilla `FishingHook` field indexes and serializers: `DATA_HOOKED_ENTITY` is the
-    /// `VarInt` at index 8 (entity id + 1, 0 when unhooked) and `DATA_BITING` is the boolean
-    /// at index 9. A wrong index or serializer desyncs the client's Set Entity Data parse,
-    /// which shows up as a trailing `0xFF` read as an NBT tag.
-    #[test]
-    fn hook_metadata_uses_vanilla_field_indexes_and_serializers() {
-        use pumpkin_protocol::java::client::play::Metadata;
-        use pumpkin_util::version::JavaMinecraftVersion;
-
-        let version = JavaMinecraftVersion::V_26_3;
-
-        let mut hooked = Vec::new();
-        assert!(
-            Metadata::new(
-                pumpkin_data::tracked_data::fishing_bobber::HOOKED_ENTITY,
-                4i32,
-            )
-            .write(&mut hooked, &version)
-            .is_ok()
-        );
-        // Index 8, INT serializer id 1, VarInt value.
-        assert_eq!(hooked, [8u8, 1u8, 4u8]);
-
-        let mut biting = Vec::new();
-        assert!(
-            Metadata::new(
-                pumpkin_data::tracked_data::fishing_bobber::DATA_BITING,
-                true,
-            )
-            .write(&mut biting, &version)
-            .is_ok()
-        );
-        // Index 9, BOOLEAN serializer id 8, one byte value.
-        assert_eq!(biting, [9u8, 8u8, 1u8]);
-    }
-
-    #[test]
-    fn throw_scales_each_axis_independently() {
-        // A yaw/pitch where every base component is non-zero, so a per-axis scale is visible.
-        let (yaw, pitch) = (45.0, 30.0);
-        let (_, uniform) = throw_setup(yaw, pitch, Vector3::new(0.0, 0.0, 0.0));
-        let (_, varied) = throw_setup(yaw, pitch, Vector3::new(0.1, 0.2, 0.3));
-
-        // Vanilla multiplies each axis by its own `0.6 / dist + triangle` value; a single shared
-        // scale would leave these ratios equal.
-        let ratio_x = varied.x / uniform.x;
-        let ratio_y = varied.y / uniform.y;
-        let ratio_z = varied.z / uniform.z;
-        assert!((ratio_x - ratio_y).abs() > 1e-6);
-        assert!((ratio_y - ratio_z).abs() > 1e-6);
-        assert!((ratio_x - ratio_z).abs() > 1e-6);
-    }
-
-    #[test]
-    fn open_water_resets_while_the_hook_is_idle() {
-        // Vanilla sets openWater = true when nibble <= 0 && timeUntilHooked <= 0,
-        // even if the surrounding water was previously unsuitable.
-        assert!(latched_open_water(false, 0, 0, 10, false));
-        assert!(latched_open_water(false, -1, -1, 0, false));
-    }
-
-    #[test]
-    fn open_water_latches_false_while_a_fish_is_near() {
-        // Any unsuitable layer permanently clears the flag until the hook goes idle.
-        assert!(!latched_open_water(true, 1, 0, 0, false));
-        assert!(!latched_open_water(false, 0, 1, 0, true));
-        assert!(latched_open_water(true, 0, 1, 0, true));
-    }
-
-    #[test]
-    fn open_water_requires_a_wet_hook() {
-        // Vanilla ANDs with outOfWaterTime < 10 before the 5x5 scan.
-        assert!(latched_open_water(true, 1, 0, 9, true));
-        assert!(!latched_open_water(true, 1, 0, 10, true));
+    fn tick(&self, caller: &dyn EntityBase, server: &Server) {
+        self.process_tick(caller, server);
     }
 }

@@ -630,8 +630,9 @@ impl NbtPath {
                         }
                     }
                     _ => {
-                        return Err(ERROR_EXPECTED_LIST
-                            .create_without_context(TextComponent::text(target_tag.to_string())));
+                        return Err(ERROR_EXPECTED_LIST.create_without_context(
+                            TextComponent::text(format!("{target_tag:?}")),
+                        ));
                     }
                 }
             }

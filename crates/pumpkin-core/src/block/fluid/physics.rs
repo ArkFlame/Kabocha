@@ -1,80 +1,56 @@
-use pumpkin_data::fluid::Fluid;
+use pumpkin_data::BlockState;
 use pumpkin_data::tag::Taggable;
-use pumpkin_data::{Block, tag};
+use pumpkin_data::{Block, fluid::Fluid, tag};
 
-/// Mirrors vanilla `FlowingFluid.canHoldFluid` for the given fluid.
-///
-/// A `LiquidBlockContainer` is only a hole for a fluid its `canPlaceLiquid` accepts:
-/// `SimpleWaterloggedBlock` (slabs, stairs, ...) accepts water and sets its `waterlogged`
-/// property, but rejects lava. Kelp, seagrass and lily pad reject every fluid. Any other
-/// block in `#minecraft:washed_away_by_fluids` can hold fluid.
+/// Check if a specific block can be replaced by fluid (based on block properties)
 #[must_use]
-pub fn can_hold_fluid(block: &Block, fluid: &Fluid) -> bool {
-    if is_liquid_block_container(block) {
-        return block.is_waterloggable()
-            && (fluid.id == Fluid::FLOWING_WATER.id || fluid.id == Fluid::WATER.id);
-    }
-    block.has_tag(&tag::Block::MINECRAFT_WASHED_AWAY_BY_FLUIDS)
-}
-
-/// Blocks implementing vanilla's `LiquidBlockContainer`.
-///
-/// Every `SimpleWaterloggedBlock` counts, plus kelp, seagrass and lily pad. The last three are
-/// in the washed-away tag but carry no `waterlogged` property, so they are named explicitly.
-#[must_use]
-pub fn is_liquid_block_container(block: &Block) -> bool {
-    block.is_waterloggable()
-        || block == &Block::KELP
-        || block == &Block::KELP_PLANT
-        || block == &Block::SEAGRASS
-        || block == &Block::TALL_SEAGRASS
-        || block == &Block::LILY_PAD
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kelp_and_seagrass_are_liquid_block_containers_but_stone_is_not() {
-        assert!(is_liquid_block_container(&Block::KELP));
-        assert!(is_liquid_block_container(&Block::TALL_SEAGRASS));
-        assert!(!is_liquid_block_container(&Block::STONE));
+pub fn can_be_replaced(block_state: &BlockState, block: &Block, fluid: &'static Fluid) -> bool {
+    // Waterlogged blocks should not be replaced by water
+    if block.is_waterlogged(block_state.id) {
+        return false;
     }
 
-    #[test]
-    fn lily_pad_is_a_liquid_block_container() {
-        // Vanilla `WaterlilyBlock` implements `LiquidBlockContainer` with a rejecting
-        // `canPlaceLiquid`, so neither flowing fluid nor a water bucket replaces it.
-        assert!(is_liquid_block_container(&Block::LILY_PAD));
-        assert!(!can_hold_fluid(&Block::LILY_PAD, &Fluid::FLOWING_WATER));
-        assert!(can_hold_fluid(&Block::FIRE, &Fluid::FLOWING_WATER));
-        assert!(!can_hold_fluid(&Block::STONE, &Fluid::FLOWING_WATER));
+    // Fluid Logic
+    if let Some(other_fluid) = Fluid::from_state_id(block_state.id)
+        && !fluid.matches_type(other_fluid)
+    {
+        return true;
     }
 
-    #[test]
-    fn water_is_washed_away_so_lava_needs_no_special_hole_case() {
-        // Water is in #minecraft:washed_away_by_fluids and is not a liquid container,
-        // so `can_hold_fluid` already reports it as a hole for every fluid, lava included.
-        assert!(can_hold_fluid(&Block::WATER, &Fluid::FLOWING_LAVA));
+    let id = block.id;
+
+    // Blocks that fluid should never replace
+    if block.has_tag(&tag::Block::MINECRAFT_DOORS)
+        || block.has_tag(&tag::Block::MINECRAFT_BEDS)
+        || block.has_tag(&tag::Block::MINECRAFT_LEAVES)
+        || block.has_tag(&tag::Block::MINECRAFT_PRESSURE_PLATES)
+        || block.has_tag(&tag::Block::C_CLUSTERS)
+        || block.has_tag(&tag::Block::MINECRAFT_WALL_CORALS)
+        || block.has_tag(&tag::Block::MINECRAFT_SHULKER_BOXES)
+        || block.has_tag(&tag::Block::MINECRAFT_PORTALS)
+        || id == Block::BELL.id
+        || id == Block::BIG_DRIPLEAF.id
+        || id == Block::BIG_DRIPLEAF_STEM.id
+        || id == Block::SMALL_DRIPLEAF.id
+        || id == Block::CAKE.id
+        || id == Block::CONDUIT.id
+        || id == Block::CAMPFIRE.id
+        || id == Block::DRAGON_EGG.id
+        || id == Block::KELP.id
+        || id == Block::KELP_PLANT.id
+        || id == Block::SEAGRASS.id
+        || id == Block::TALL_SEAGRASS.id
+        || id == Block::LADDER.id
+        || id == Block::POINTED_DRIPSTONE.id
+        || id == Block::SCAFFOLDING.id
+    {
+        return false;
     }
 
-    #[test]
-    fn waterloggable_blocks_hold_water_but_not_lava() {
-        // Vanilla `SimpleWaterloggedBlock.canPlaceLiquid` accepts only water, so a
-        // waterloggable slab is a hole for water but never for lava.
-        let slab = &Block::OAK_SLAB;
-        assert!(slab.is_waterloggable());
-        assert!(can_hold_fluid(slab, &Fluid::FLOWING_WATER));
-        assert!(!can_hold_fluid(slab, &Fluid::FLOWING_LAVA));
-    }
-
-    #[test]
-    fn dry_waterloggable_state_can_be_waterlogged() {
-        let slab = &Block::OAK_SLAB;
-        let dry = slab.default_state.id;
-        assert!(!slab.is_waterlogged(dry));
-        let wet = slab.set_waterlogged(dry, true).unwrap_or(dry);
-        assert!(slab.is_waterlogged(wet));
-    }
+    // Only replace air, explicitly replaceable blocks, or carpets
+    block_state.replaceable()
+        || id == Block::AIR.id
+        || block.has_tag(&tag::Block::MINECRAFT_WOOL_CARPETS)
+        // Only use PistonBehavior::Destroy if it didn't pass the checks above
+        || block_state.piston_behavior == pumpkin_data::block_state::PistonBehavior::Destroy
 }

@@ -7,13 +7,11 @@ use crate::block::{
     OnScheduledTickArgs, PlacedArgs,
 };
 use crate::entity::Entity;
-use crate::entity::EntityBase;
 use crate::entity::mob::warden::WardenEntity;
 use crate::entity::mob::warden_spawn_tracker::{MAX_WARNING_LEVEL, WardenSpawnTracker};
 use crate::entity::player::Player;
 use crate::entity::spawn_util::{SpawnStrategy, try_spawn_mob};
 use crate::world::World;
-use crate::world::game_event::GameEventContext;
 use pumpkin_data::{
     Block, BlockId, BlockStateId,
     block_properties::SculkShriekerLikeProperties,
@@ -34,7 +32,7 @@ const WARDEN_SPAWN_ATTEMPTS: i32 = 20;
 const WARDEN_SPAWN_RANGE_XZ: i32 = 5;
 const WARDEN_SPAWN_RANGE_Y: i32 = 6;
 const DARKNESS_RADIUS: f64 = 40.0;
-const SHRIEKING_TICKS: u32 = 90;
+const SHRIEKING_TICKS: u8 = 90;
 
 pub struct SculkShriekerBlock;
 
@@ -111,13 +109,7 @@ impl SculkShriekerBlock {
         world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_LISTENERS);
         world.schedule_block_tick(block, *pos, SHRIEKING_TICKS, TickPriority::Normal);
         world.sync_world_event(WorldEvent::ParticlesSculkShriek, *pos, 0);
-        world.emit_game_event_with_context(
-            GameEvent::Shriek.name(),
-            pos.to_centered_f64(),
-            &GameEventContext {
-                source_entity: Some(player.as_ref() as &dyn EntityBase),
-            },
-        );
+        world.emit_game_event(GameEvent::Shriek.name(), pos.to_centered_f64());
     }
 
     fn try_respond(world: &Arc<World>, pos: &BlockPos, can_summon: bool) {
@@ -145,18 +137,7 @@ impl SculkShriekerBlock {
         if !Self::try_summon_warden(world, pos, warning_level) {
             Self::play_warden_reply_sound(world, pos, warning_level);
         }
-        // Vanilla `SculkShriekerBlockEntity#tryRespond` applies darkness only on this
-        // response path, gated by the same can-respond and warning-level checks.
-        WardenEntity::apply_darkness_around(world, pos.to_centered_f64(), DARKNESS_RADIUS);
-    }
-
-    /// Vanilla `SculkShriekerBlockEntity#preRemoveSideEffects` only attempts the warden summon:
-    /// no reply sound and no darkness when a shrieking block is broken.
-    pub fn summon_warden_on_removal(world: &Arc<World>, pos: &BlockPos, warning_level: i32) {
-        if !Self::can_respond(world, true) || warning_level <= 0 {
-            return;
-        }
-        Self::try_summon_warden(world, pos, warning_level);
+        WardenEntity::apply_darkness_around(world, pos.to_centered_f64(), None, DARKNESS_RADIUS);
     }
 
     fn try_summon_warden(world: &Arc<World>, pos: &BlockPos, warning_level: i32) -> bool {
@@ -205,7 +186,7 @@ impl BlockBehaviour for SculkShriekerBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = SculkShriekerLikeProperties::default(args.block);
         props.shrieking = false;
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
 
@@ -236,7 +217,7 @@ impl BlockBehaviour for SculkShriekerBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

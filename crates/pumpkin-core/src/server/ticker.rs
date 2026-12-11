@@ -1,21 +1,18 @@
-use super::server_test_manager::{drain_game_test_queue, has_pending_game_tests};
-
 use crate::{
     plugin::server::{
         server_tick_end::ServerTickEndEvent, server_tick_start::ServerTickStartEvent,
     },
     server::Server,
 };
-use pumpkin_gametest::GameTestRunner;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 const NANOSECONDS_PER_MILLISECOND: i64 = 1_000_000;
 const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000;
-/// Vanilla `OVERLOADED_THRESHOLD_NANOS` (`30L * 1s / 20` = 1.5s, CraftBukkit-tagged).
-const OVERLOADED_THRESHOLD_NANOS: i64 = 30 * NANOSECONDS_PER_SECOND / 20;
+/// Vanilla `OVERLOADED_THRESHOLD_NANOS` (`20 * 1s / 20` = 1s).
+const OVERLOADED_THRESHOLD_NANOS: i64 = 20 * NANOSECONDS_PER_SECOND / 20;
 /// Vanilla `OVERLOADED_TICKS_THRESHOLD`.
 const OVERLOADED_TICKS_THRESHOLD: i64 = 20;
 /// Vanilla `OVERLOADED_WARNING_INTERVAL_NANOS`.
@@ -42,30 +39,6 @@ impl TickSchedule {
     }
 }
 
-/// Vanilla `emptyTicks`: consecutive ticks with no players and no sprint.
-/// Reaching `pause-when-empty-seconds * 20` skips world ticking; the crossing
-/// tick is where vanilla logs once and writes a single autosave.
-#[derive(Clone, Copy, Default)]
-struct EmptyTickClock {
-    ticks: i32,
-}
-
-impl EmptyTickClock {
-    /// Advances the counter, returning true on the tick that reaches `threshold_ticks`.
-    const fn observe(&mut self, is_empty: bool, threshold_ticks: i32) -> bool {
-        if threshold_ticks <= 0 || !is_empty {
-            self.ticks = 0;
-            return false;
-        }
-        self.ticks = self.ticks.saturating_add(1);
-        self.ticks == threshold_ticks
-    }
-
-    const fn paused(self, threshold_ticks: i32) -> bool {
-        threshold_ticks > 0 && self.ticks >= threshold_ticks
-    }
-}
-
 pub struct Ticker;
 
 impl Ticker {
@@ -74,8 +47,7 @@ impl Ticker {
         // Single monotonic base, the schedule is plain nanosecond arithmetic.
         let base = Instant::now();
         let mut schedule = TickSchedule::new();
-        let mut game_test_runner = GameTestRunner::new();
-        let mut empty_clock = EmptyTickClock::default();
+        server.game_test_driver.set_ticker_running(true);
 
         let park_thread = std::thread::current();
         let stop = server.stop_token.clone();
@@ -88,38 +60,17 @@ impl Ticker {
             // Doubles as the tick-duration start, so the loop reads the clock twice.
             let tick_start_nanos = elapsed_nanos(base);
             let manager = &server.tick_rate_manager;
-            // Vanilla `runServer` gates the sprint path on `isSprinting() &&
-            // checkShouldSprintThisTick()`, which returns false while the game
-            // is not running normally. Without it, `/tick freeze` during a sprint
-            // keeps ticking worlds on zero-length ticks.
-            let sprinting = manager.is_sprinting() && manager.runs_normally();
+            let sprinting = manager.is_sprinting();
             let this_tick_nanos = if sprinting {
                 0
             } else {
                 manager.nanoseconds_per_tick()
             };
 
-            // Vanilla `tickServer` pause-when-empty: after the configured
-            // number of empty seconds, skip world/game ticking while still
-            // ticking connections so a joining player can end the pause.
-            let pause_threshold_ticks = server
-                .management_hub
-                .settings
-                .pause_when_empty_seconds
-                .load(Ordering::Relaxed)
-                .saturating_mul(20);
-            let is_empty = !sprinting && server.get_player_count() == 0;
-            let pause_crossing = empty_clock.observe(is_empty, pause_threshold_ticks);
-            let paused = empty_clock.paused(pause_threshold_ticks);
-
             // Vanilla `MinecraftServer.runServer`: skip ticks when more than
             // `OVERLOADED_THRESHOLD + 20 * nanosecondsPerTick` behind (~2s at 20 TPS).
-            let (updated, skipped) = apply_overload_skip(
-                schedule,
-                tick_start_nanos,
-                this_tick_nanos,
-                manager.runs_normally(),
-            );
+            let (updated, skipped) =
+                apply_overload_skip(schedule, tick_start_nanos, this_tick_nanos);
             schedule = updated;
             if let Some((behind_ms, ticks)) = skipped {
                 warn!(
@@ -131,34 +82,18 @@ impl Ticker {
             // following iteration catch-up-runs with no park.
             schedule.next_tick_nanos += this_tick_nanos;
 
-            #[cfg(profiler)]
-            let profile_tick = pumpkin_profiler::cpu::tick(this_tick_nanos.max(0) as u64);
-            // Vanilla `tickServer` advances `tickCount` at the top of the tick,
-            // before `tickRateManager.tick()` and `tickChildren`, so in-tick
-            // readers (scheduled functions, autosave, tick events) see the
-            // current tick. Frozen, non-stepping ticks do not advance it.
-            if super::advances_tick_count(manager.runs_normally(), manager.is_sprinting()) {
-                server.tick_count.fetch_add(1, Ordering::Relaxed);
-            }
             manager.tick();
 
-            fire_tick_start_event(server);
+            let tick_number = server.tick_count.load(Ordering::Relaxed);
+            if server.plugin_manager.has_handlers::<ServerTickStartEvent>() {
+                server
+                    .plugin_manager
+                    .fire_blocking(server, ServerTickStartEvent::new(tick_number));
+            }
 
-            if paused {
-                if pause_crossing {
-                    info!(
-                        "Server empty for {} seconds, pausing",
-                        pause_threshold_ticks / 20
-                    );
-                    server.autosave_if_due(true);
-                }
-                // Vanilla still runs the scheduler heartbeat and ticks
-                // connections while paused so players can rejoin.
-                server.simulation_pool.install(|| {
-                    server.plugin_manager.tick_loaders(server);
-                    server.tick_players_and_network();
-                });
-            } else if sprinting {
+            let should_tick_game_tests = server.game_test_driver.has_work(server);
+
+            if sprinting {
                 manager.start_sprint_tick_work();
                 server.tick();
 
@@ -169,16 +104,10 @@ impl Ticker {
                 server.tick();
             }
 
-            // Vanilla gates game tests on `runsNormally()` at the end of the tick,
-            // next to `GameTestTicker.SINGLETON.tick()`, so a mid-tick freeze applies at once.
-            if !paused
-                && (manager.runs_normally() || sprinting)
-                && (has_pending_game_tests() || !game_test_runner.is_empty())
-            {
-                server.runtime.block_on(async {
-                    drain_game_test_queue(server, &mut game_test_runner).await;
-                    game_test_runner.tick().await;
-                });
+            if should_tick_game_tests {
+                server
+                    .runtime
+                    .block_on(server.game_test_driver.tick(server));
             }
 
             let tick_duration_nanos = elapsed_nanos(base) - tick_start_nanos;
@@ -187,13 +116,11 @@ impl Ticker {
             if server.plugin_manager.has_handlers::<ServerTickEndEvent>() {
                 server.plugin_manager.fire_blocking(
                     server,
-                    &mut ServerTickEndEvent::new(tick_number, tick_duration_nanos),
+                    ServerTickEndEvent::new(tick_number, tick_duration_nanos),
                 );
             }
 
             server.update_tick_times(tick_duration_nanos);
-            #[cfg(profiler)]
-            drop(profile_tick);
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;
@@ -206,17 +133,8 @@ impl Ticker {
             }
         }
 
+        server.game_test_driver.set_ticker_running(false);
         debug!("Ticker stopped");
-    }
-}
-
-/// Fires the start-of-tick plugin event when handlers are registered.
-fn fire_tick_start_event(server: &Arc<Server>) {
-    if server.plugin_manager.has_handlers::<ServerTickStartEvent>() {
-        let tick_number = server.tick_count.load(Ordering::Relaxed);
-        server
-            .plugin_manager
-            .fire_blocking(server, &mut ServerTickStartEvent::new(tick_number));
     }
 }
 
@@ -224,16 +142,12 @@ fn fire_tick_start_event(server: &Arc<Server>) {
 /// when the deadline jumped, the `(behind_ms, ticks)` log payload.
 ///
 /// Skip and warning share one gate, as in vanilla: at most one skip per
-/// 10s + 100 ticks of wall time. In between, deadline stays behind and missed
+/// 10s + 100 ticks of deadline. In between, deadline stays behind and missed
 /// ticks run back to back. Accepted lag for vanilla timing parity.
-///
-/// `runs_normally` mirrors vanilla's `tickRateManager.runsNormally()` guard: a
-/// frozen server runs no game work and must not report overload.
 const fn apply_overload_skip(
     schedule: TickSchedule,
     now_nanos: i64,
     this_tick_nanos: i64,
-    runs_normally: bool,
 ) -> (TickSchedule, Option<(i64, i64)>) {
     let TickSchedule {
         next_tick_nanos,
@@ -249,14 +163,11 @@ const fn apply_overload_skip(
         return (reset, None);
     }
 
-    let behind_nanos = now_nanos.saturating_sub(next_tick_nanos);
-    // Vanilla measures from the wall clock (`l - lastOverloadWarningNanos`), so a
-    // sustained overload re-warns every interval even though the deadline only
-    // advances one tick per iteration.
-    let since_warning = now_nanos.saturating_sub(last_overload_warning_nanos);
+    let behind_nanos = now_nanos - next_tick_nanos;
+    // Vanilla measures from the scheduled tick, not from now.
+    let since_warning = next_tick_nanos - last_overload_warning_nanos;
 
-    if runs_normally
-        && behind_nanos > OVERLOADED_THRESHOLD_NANOS + OVERLOADED_TICKS_THRESHOLD * this_tick_nanos
+    if behind_nanos > OVERLOADED_THRESHOLD_NANOS + OVERLOADED_TICKS_THRESHOLD * this_tick_nanos
         && since_warning
             >= OVERLOADED_WARNING_INTERVAL_NANOS
                 + OVERLOADED_TICKS_WARNING_INTERVAL * this_tick_nanos
@@ -266,8 +177,7 @@ const fn apply_overload_skip(
         let behind_ms = behind_nanos / NANOSECONDS_PER_MILLISECOND;
         let skipped = TickSchedule {
             next_tick_nanos: jumped,
-            // Vanilla stamps the warning with the current time, not the deadline.
-            last_overload_warning_nanos: now_nanos,
+            last_overload_warning_nanos: jumped,
         };
         return (skipped, Some((behind_ms, ticks)));
     }
@@ -312,31 +222,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_tick_clock_pauses_after_threshold_and_logs_once() {
-        let mut clock = EmptyTickClock::default();
-        assert!(!clock.paused(3));
-        assert!(!clock.observe(true, 3));
-        assert!(!clock.observe(true, 3));
-        assert!(clock.observe(true, 3));
-        assert!(clock.paused(3));
-        assert!(!clock.observe(true, 3));
-        assert!(clock.paused(3));
-        // A player joining resets the counter.
-        assert!(!clock.observe(false, 3));
-        assert!(!clock.paused(3));
-    }
-
-    #[test]
-    fn empty_tick_clock_ignored_when_disabled() {
-        let mut clock = EmptyTickClock::default();
-        assert!(!clock.observe(true, 0));
-        assert!(!clock.paused(0));
-        assert_eq!(clock.ticks, 0);
-    }
-
-    #[test]
     fn on_time_tick_does_not_skip() {
-        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), 0, TICK_20_TPS, true);
+        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), 0, TICK_20_TPS);
         assert!(skipped.is_none());
         assert_eq!(schedule.next_tick_nanos, 0);
         assert_eq!(schedule.last_overload_warning_nanos, NEVER_WARNED);
@@ -345,7 +232,7 @@ mod tests {
     #[test]
     fn short_lag_catch_up_does_not_skip() {
         let now = 60 * NANOSECONDS_PER_MILLISECOND;
-        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), now, TICK_20_TPS, true);
+        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), now, TICK_20_TPS);
         assert!(skipped.is_none());
         assert_eq!(schedule.next_tick_nanos, 0);
     }
@@ -353,17 +240,20 @@ mod tests {
     #[test]
     fn first_overload_warns_and_jumps_the_deadline() {
         let now = 3 * NANOSECONDS_PER_SECOND;
-        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), now, TICK_20_TPS, true);
+        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), now, TICK_20_TPS);
         let (behind_ms, ticks) = skipped.expect("the first overload always warns");
         assert_eq!((behind_ms, ticks), (3000, 60));
         assert_eq!(schedule.next_tick_nanos, 60 * TICK_20_TPS);
-        assert_eq!(schedule.last_overload_warning_nanos, now);
+        assert_eq!(
+            schedule.last_overload_warning_nanos,
+            schedule.next_tick_nanos
+        );
     }
 
     #[test]
     fn overload_warning_is_rate_limited() {
         let now = 3 * NANOSECONDS_PER_SECOND;
-        let (schedule, skipped) = apply_overload_skip(warned_at(0), now, TICK_20_TPS, true);
+        let (schedule, skipped) = apply_overload_skip(warned_at(0), now, TICK_20_TPS);
         assert!(skipped.is_none());
         assert_eq!(schedule.last_overload_warning_nanos, 0);
         // Vanilla holds the deadline too, so the server catches up instead of skipping.
@@ -371,40 +261,9 @@ mod tests {
     }
 
     #[test]
-    fn frozen_overload_does_not_skip_or_warn() {
-        let now = 3 * NANOSECONDS_PER_SECOND;
-        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), now, TICK_20_TPS, false);
-        assert!(skipped.is_none());
-        // The deadline and warning clock are untouched while the game is frozen.
-        assert_eq!(schedule.next_tick_nanos, 0);
-        assert_eq!(schedule.last_overload_warning_nanos, NEVER_WARNED);
-    }
-
-    /// One 3s tick per iteration: the deadline only advances one tick per loop,
-    /// so the warning interval must come from the wall clock as in vanilla.
-    #[test]
-    fn sustained_overload_warns_again_after_wall_clock_interval() {
-        let mut schedule = TickSchedule::new();
-        let mut warned_on = Vec::new();
-
-        for tick in 0..8i64 {
-            let now = tick * 3 * NANOSECONDS_PER_SECOND;
-            let (updated, skipped) = apply_overload_skip(schedule, now, TICK_20_TPS, true);
-            schedule = updated;
-            schedule.next_tick_nanos += TICK_20_TPS;
-            if skipped.is_some() {
-                warned_on.push(tick);
-            }
-        }
-
-        // 10s + 100 * 50ms = 15s at 20 TPS, so the second warning lands on tick 6.
-        assert_eq!(warned_on, vec![1, 6]);
-    }
-
-    #[test]
     fn sprint_resets_deadline_to_now() {
         let now = NANOSECONDS_PER_SECOND;
-        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), now, 0, true);
+        let (schedule, skipped) = apply_overload_skip(TickSchedule::new(), now, 0);
         assert!(skipped.is_none());
         assert_eq!(schedule.next_tick_nanos, now);
         assert_eq!(schedule.last_overload_warning_nanos, now);
@@ -417,7 +276,7 @@ mod tests {
 
         for tick in 0..100i64 {
             let now = tick * TICK_20_TPS;
-            let (updated, skipped) = apply_overload_skip(schedule, now, TICK_20_TPS, true);
+            let (updated, skipped) = apply_overload_skip(schedule, now, TICK_20_TPS);
             assert!(skipped.is_none());
             schedule = updated;
             schedule.next_tick_nanos += TICK_20_TPS;

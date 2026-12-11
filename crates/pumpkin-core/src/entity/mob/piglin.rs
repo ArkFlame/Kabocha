@@ -10,11 +10,9 @@ use pumpkin_data::Enchantment;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::block_properties::CampfireLikeProperties;
 use pumpkin_data::data_component_impl::{BlocksAttacksImpl, EquipmentSlot};
-use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::potion::Effect;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
@@ -23,7 +21,6 @@ use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::math::position::BlockPos;
 
 use crate::entity::ai::target_match::TargetMatch;
-use crate::entity::attributes::{Modifier, ModifierOperation};
 use crate::entity::item::ItemEntity;
 use crate::entity::living::LivingEntity;
 use crate::entity::mob::{MobMetadata, equipment as mob_equipment};
@@ -31,16 +28,17 @@ use crate::entity::player::Player;
 use crate::entity::{
     Entity, EntityBase,
     ai::goal::{
-        active_target::ActiveTargetGoal, avoid_entity::AvoidEntityGoal,
-        go_to_wanted_item::GoToWantedItemGoal, look_around::RandomLookAroundGoal,
-        look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal, open_door::OpenDoorGoal,
+        active_target::ActiveTargetGoal, go_to_wanted_item::GoToWantedItemGoal,
+        look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
+        melee_attack::MeleeAttackGoal, open_door::OpenDoorGoal,
         ranged_crossbow_attack::RangedCrossbowAttackGoal, revenge::RevengeGoal, swim::SwimGoal,
         wander_around::WanderAroundGoal,
     },
-    custom_sound::CustomSound,
-    mob::{Mob, MobEntity, crossbow_attack_mob::CrossbowAttackMob, piglin_ai::PiglinAi},
+    mob::{
+        Mob, MobEntity, crossbow_attack_mob::CrossbowAttackMob, equipment::RegionalDifficulty,
+        piglin_ai::PiglinAi,
+    },
 };
-use crate::plugin::api::events::entity::entity_target::TargetReason;
 use crate::world::World;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,17 +47,6 @@ pub enum PiglinActivity {
     AdmireItem,
     Fight,
     Celebrate,
-}
-
-const SPEED_MODIFIER_BABY_ID: &str = "minecraft:baby";
-const SPEED_MODIFIER_BABY: f64 = 0.2;
-
-/// Vanilla `PiglinAi.wantsToStopFleeing`: while hoglins outnumber the piglin's
-/// visible side it keeps fleeing from hoglins instead of hunting them.
-fn outnumbered_by_hoglins(mob: &dyn Mob) -> bool {
-    mob.cast_any()
-        .downcast_ref::<PiglinEntity>()
-        .is_some_and(PiglinAi::hoglins_outnumber_piglins)
 }
 
 pub struct PiglinEntity {
@@ -82,12 +69,6 @@ pub struct PiglinEntity {
     pub nearest_wanted_item: Mutex<Option<Weak<dyn EntityBase>>>,
     pub nearest_visible_player: Mutex<Option<Weak<Player>>>,
     pub near_repellent: AtomicBool,
-    pub visible_adult_piglin_count: AtomicI32,
-    pub visible_adult_hoglin_count: AtomicI32,
-    /// Vanilla `NEAREST_VISIBLE_ADULT_PIGLINS`: visible adult piglins told to flee with this one.
-    visible_adult_piglins: Mutex<Vec<Weak<dyn EntityBase>>>,
-    /// Vanilla `NEARBY_ADULT_PIGLINS`: all adult piglins in sensing range, told about anger targets.
-    nearby_adult_piglins: Mutex<Vec<Weak<dyn EntityBase>>>,
     pub activity: AtomicCell<PiglinActivity>,
 }
 
@@ -119,10 +100,6 @@ impl PiglinEntity {
             nearest_wanted_item: Mutex::new(None),
             nearest_visible_player: Mutex::new(None),
             near_repellent: AtomicBool::new(false),
-            visible_adult_piglin_count: AtomicI32::new(0),
-            visible_adult_hoglin_count: AtomicI32::new(0),
-            visible_adult_piglins: Mutex::new(Vec::new()),
-            nearby_adult_piglins: Mutex::new(Vec::new()),
             activity: AtomicCell::new(PiglinActivity::Idle),
         };
         let mob_arc = Arc::new(piglin);
@@ -140,13 +117,6 @@ impl PiglinEntity {
             goal_selector.add_goal(
                 2,
                 Box::new(GoToWantedItemGoal::new(Arc::downgrade(&mob_arc), 1.0)),
-            );
-            goal_selector.add_goal(
-                2,
-                Box::new(
-                    AvoidEntityGoal::new(TargetMatch::Type(&EntityType::HOGLIN), 8.0, 1.0, 1.2)
-                        .as_long_as(outnumbered_by_hoglins),
-                ),
             );
             goal_selector.add_goal(3, Box::new(MeleeAttackGoal::new(1.0, true)));
             goal_selector.add_goal(4, Box::new(RangedCrossbowAttackGoal::new(1.0, 8.0)));
@@ -180,7 +150,7 @@ impl PiglinEntity {
                 ActiveTargetGoal::with_default(&mob_arc.mob_entity, TargetMatch::WITHER_LIKE, true),
             );
 
-            let piglin_weak = Arc::downgrade(&mob_arc);
+            let piglin_clone = mob_arc.clone();
             target_selector.add_goal(
                 4,
                 Box::new(ActiveTargetGoal::new(
@@ -190,11 +160,7 @@ impl PiglinEntity {
                     true,
                     false,
                     Some(move |_target: &LivingEntity, _world: &World| {
-                        piglin_weak.upgrade().is_some_and(|piglin| {
-                            piglin.is_adult()
-                                && piglin.can_hunt()
-                                && !PiglinAi::hoglins_outnumber_piglins(&piglin)
-                        })
+                        piglin_clone.is_adult() && piglin_clone.can_hunt()
                     }),
                 )),
             );
@@ -237,19 +203,6 @@ impl PiglinEntity {
     pub fn set_baby(&self, baby: bool) {
         self.mob_entity
             .set_baby_flag(&self.is_baby, tracked_data::piglin::DATA_BABY_ID, baby);
-        // Vanilla `Piglin.setBaby` swaps the `minecraft:baby` speed modifier (+0.2 base).
-        self.mob_entity
-            .living_entity
-            .update_attribute(&Attributes::MOVEMENT_SPEED, |speed| {
-                speed.remove_modifier(SPEED_MODIFIER_BABY_ID);
-                if baby {
-                    speed.add_or_replace_modifier(Modifier {
-                        id: SPEED_MODIFIER_BABY_ID.to_string(),
-                        amount: SPEED_MODIFIER_BABY,
-                        operation: ModifierOperation::MultiplyBase,
-                    });
-                }
-            });
     }
 
     #[must_use]
@@ -385,9 +338,8 @@ impl PiglinEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inv.len() < Self::INVENTORY_SIZE
             || inv.iter().any(|slot| {
-                slot.is_empty()
-                    || (slot.are_items_and_components_equal(item)
-                        && slot.item_count < slot.get_max_stack_size())
+                slot.are_items_and_components_equal(item)
+                    && slot.item_count < slot.get_max_stack_size()
             })
     }
 
@@ -409,12 +361,6 @@ impl PiglinEntity {
             slot.increment(moved);
             remaining.decrement(moved);
             if remaining.is_empty() {
-                return None;
-            }
-        }
-        for slot in inv.iter_mut() {
-            if slot.is_empty() {
-                *slot = std::mem::replace(&mut remaining, ItemStack::EMPTY.clone());
                 return None;
             }
         }
@@ -533,73 +479,6 @@ impl PiglinEntity {
         self.refresh_nearest_wanted_item();
         self.refresh_nearest_visible_player();
         self.refresh_nearest_repellent();
-        self.refresh_visible_adult_counts();
-    }
-
-    /// Vanilla `PiglinSpecificSensor` counts: visible adult piglins and hoglins in follow range.
-    fn refresh_visible_adult_counts(&self) {
-        let living = &self.mob_entity.living_entity;
-        let entity = &living.entity;
-        let world = entity.world.load();
-        let pos = entity.pos.load();
-        let eye_pos = entity.get_eye_pos();
-        let follow_range = living.get_attribute_value(&Attributes::FOLLOW_RANGE);
-
-        let mut piglins = 0;
-        let mut hoglins = 0;
-        let mut visible_piglins: Vec<Weak<dyn EntityBase>> = Vec::new();
-        let mut nearby_piglins: Vec<Weak<dyn EntityBase>> = Vec::new();
-        for candidate in world.get_nearby_entities(pos, follow_range).values() {
-            let other = candidate.get_entity();
-            if other.entity_uuid == entity.entity_uuid || !other.is_alive() {
-                continue;
-            }
-            if candidate
-                .get_living_entity()
-                .is_some_and(LivingEntity::is_baby)
-            {
-                continue;
-            }
-            let is_piglin = other.entity_type == &EntityType::PIGLIN
-                || other.entity_type == &EntityType::PIGLIN_BRUTE;
-            let is_hoglin = other.entity_type == &EntityType::HOGLIN;
-            if !(is_piglin || is_hoglin) {
-                continue;
-            }
-            // Vanilla NEARBY_ADULT_PIGLINS has no line-of-sight requirement.
-            if is_piglin {
-                nearby_piglins.push(Arc::downgrade(candidate));
-            }
-            let visible = world
-                .clip(&pumpkin_world::clip::ClipContext::new(
-                    eye_pos,
-                    other.get_eye_pos(),
-                    pumpkin_world::clip::ClipBlock::Visual,
-                    pumpkin_world::clip::ClipFluid::None,
-                ))
-                .is_miss;
-            if !visible {
-                continue;
-            }
-            if is_piglin {
-                piglins += 1;
-                visible_piglins.push(Arc::downgrade(candidate));
-            } else {
-                hoglins += 1;
-            }
-        }
-        self.visible_adult_piglin_count
-            .store(piglins, Ordering::Relaxed);
-        self.visible_adult_hoglin_count
-            .store(hoglins, Ordering::Relaxed);
-        *self
-            .visible_adult_piglins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = visible_piglins;
-        *self
-            .nearby_adult_piglins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = nearby_piglins;
     }
 
     fn refresh_nearest_wanted_item(&self) {
@@ -847,7 +726,7 @@ impl PiglinEntity {
                         outcomes,
                     );
                 if let Some(server) = entity.world.load().server.upgrade() {
-                    server.plugin_manager.fire_blocking(&server, &mut event);
+                    event = server.plugin_manager.fire_blocking(&server, event);
                 }
 
                 if !event.cancelled {
@@ -886,73 +765,6 @@ impl PiglinEntity {
             self.admiring_disabled_timer
                 .store(PiglinAi::ADMIRING_DISABLED_DURATION, Ordering::Relaxed);
         }
-        // Vanilla `PiglinAi.wasHurtBy`: a grown piglin hit by a hoglin while hoglins
-        // outnumber piglins drops its target, stops walking and stops hunting hoglins.
-        if PiglinAi::should_retreat_from_hoglin(
-            self.is_baby(),
-            attacker_entity.entity_type,
-            PiglinAi::hoglins_outnumber_piglins(self),
-        ) {
-            self.start_retreat_from_hoglin();
-            // Vanilla `PiglinAi.broadcastRetreat`: visible adult piglins flee together.
-            let allies = self
-                .visible_adult_piglins
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            for weak in allies {
-                let Some(ally) = weak.upgrade() else {
-                    continue;
-                };
-                let Some(piglin) = ally.cast_any().downcast_ref::<Self>() else {
-                    continue;
-                };
-                piglin.start_retreat_from_hoglin();
-            }
-        } else {
-            // Vanilla `PiglinAi.maybeRetaliate`/`broadcastAngerTarget`: nearby adult
-            // piglins share this one's anger target.
-            let world = self.mob_entity.living_entity.entity.world.load();
-            if let Some(attacker_arc) = world.get_entity_by_id(attacker_entity.entity_id) {
-                self.broadcast_anger_target(&attacker_arc);
-            }
-        }
-    }
-
-    /// Vanilla `PiglinAi.broadcastAngerTarget`: nearby adult piglins adopt the anger target.
-    fn broadcast_anger_target(&self, attacker: &Arc<dyn EntityBase>) {
-        let nearby = self
-            .nearby_adult_piglins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let is_hoglin = attacker.get_entity().entity_type.id == EntityType::HOGLIN.id;
-        for weak in nearby {
-            let Some(ally) = weak.upgrade() else {
-                continue;
-            };
-            let Some(piglin) = ally.cast_any().downcast_ref::<Self>() else {
-                continue;
-            };
-            if piglin.mob_entity.get_target().is_some() {
-                continue;
-            }
-            // Vanilla skips a hoglin target for an ally that cannot hunt hoglins.
-            if is_hoglin && !piglin.can_hunt() {
-                continue;
-            }
-            piglin.mob_entity.set_target(Some(attacker.clone()));
-        }
-    }
-
-    /// Vanilla `PiglinAi.setAvoidTargetAndDontHuntForAWhile`: stop and refuse to hunt hoglins.
-    fn start_retreat_from_hoglin(&self) {
-        <Self as Mob>::set_mob_target(self, None, TargetReason::Fleeing);
-        self.stop_walking();
-        self.hunt_cooldown_timer.store(
-            rand::random_range(PiglinAi::MIN_TIME_BETWEEN_HUNTS..=PiglinAi::MAX_TIME_BETWEEN_HUNTS),
-            Ordering::Relaxed,
-        );
     }
 
     pub fn cancel_admiring(&self) {
@@ -1007,8 +819,6 @@ impl PiglinEntity {
             );
         }
 
-        // Vanilla `Piglin.finishConversion` drops the admired off-hand item before converting.
-        self.cancel_admiring();
         self.drop_inventory();
 
         let zombified = crate::entity::r#type::from_type(
@@ -1025,16 +835,6 @@ impl PiglinEntity {
 
         if let Some(living) = zombified.get_living_entity() {
             living.set_health(self.mob_entity.living_entity.health.load());
-            // Vanilla `AbstractPiglin.finishConversion` gives the converted mob nausea.
-            living.add_effect(Effect {
-                effect_type: &StatusEffect::NAUSEA,
-                duration: 200,
-                amplifier: 0,
-                ambient: false,
-                show_particles: true,
-                show_icon: true,
-                blend: false,
-            });
         }
 
         if let Some(custom_name) = &**entity.custom_name.load() {
@@ -1059,33 +859,12 @@ impl PiglinEntity {
             }
         }
 
-        // Vanilla `ConversionType.convertCommon` keeps the baby state on conversion.
-        if self.is_baby()
-            && let Some(mob) = zombified.get_mob()
-        {
-            mob.spawn_as_baby();
-        }
-
         world.spawn_entity(zombified);
         entity.remove();
     }
 }
 
-impl CustomSound for PiglinEntity {
-    fn death_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityPiglinDeath)
-    }
-
-    fn hurt_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityPiglinHurt)
-    }
-}
-
 impl Mob for PiglinEntity {
-    fn as_custom_sound(&self) -> Option<&dyn CustomSound> {
-        Some(self)
-    }
-
     fn get_ambient_sound(&self) -> Option<Sound> {
         Some(PiglinAi::get_sound_for_activity(self, self.activity.load()))
     }
@@ -1103,20 +882,6 @@ impl Mob for PiglinEntity {
         self.play_entity_sound(Sound::EntityPiglinStep, 0.15, 1.0);
     }
 
-    /// Vanilla `PiglinAi.onGuardedBlockInteracted`: adults that can still hunt turn
-    /// on the player who opens a container they guard.
-    fn on_guarded_block_interacted(&self, target: Arc<dyn EntityBase>) {
-        if self.is_baby()
-            || !self.can_hunt()
-            || self.mob_entity.get_target().is_some()
-            || !self.mob_entity.living_entity.can_attack(target.as_ref())
-        {
-            return;
-        }
-        self.mob_entity.set_target(Some(target));
-        self.play_entity_sound(Sound::EntityPiglinAngry, 1.0, 1.0);
-    }
-
     fn mob_metadata(&self) -> Option<MobMetadata> {
         self.is_baby().then(|| MobMetadata::new().baby(true))
     }
@@ -1128,6 +893,51 @@ impl Mob for PiglinEntity {
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
+    }
+
+    fn populate_default_equipment_slots(
+        &self,
+        _world: &Arc<World>,
+        _difficulty: &RegionalDifficulty,
+    ) {
+        if !self.is_baby.load(Ordering::Relaxed) {
+            let living = &self.mob_entity.living_entity;
+            let mut equipment = living
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let weapon = if rand::random::<f32>() < 0.5 {
+                &Item::CROSSBOW
+            } else if rand::random_range(0..10) == 0 {
+                &Item::GOLDEN_SPEAR
+            } else {
+                &Item::GOLDEN_SWORD
+            };
+            equipment.put(&EquipmentSlot::MAIN_HAND, ItemStack::new(1, weapon));
+
+            if rand::random::<f32>() < 0.1 {
+                equipment.put(
+                    &EquipmentSlot::HEAD,
+                    ItemStack::new(1, &Item::GOLDEN_HELMET),
+                );
+            }
+            if rand::random::<f32>() < 0.1 {
+                equipment.put(
+                    &EquipmentSlot::CHEST,
+                    ItemStack::new(1, &Item::GOLDEN_CHESTPLATE),
+                );
+            }
+            if rand::random::<f32>() < 0.1 {
+                equipment.put(
+                    &EquipmentSlot::LEGS,
+                    ItemStack::new(1, &Item::GOLDEN_LEGGINGS),
+                );
+            }
+            if rand::random::<f32>() < 0.1 {
+                equipment.put(&EquipmentSlot::FEET, ItemStack::new(1, &Item::GOLDEN_BOOTS));
+            }
+        }
     }
 
     fn mob_init_data_tracker(&self) {
@@ -1205,11 +1015,6 @@ impl Mob for PiglinEntity {
         if let Some(dancing) = nbt.get_bool("IsDancing") {
             self.set_dancing(dancing);
         }
-        // Vanilla `AbstractPiglin.readAdditionalSaveData` keeps loot picking enabled when the
-        // tag carries no `CanPickUpLoot`; the generic mob read defaults it to false.
-        if nbt.get_bool("CanPickUpLoot").is_none() {
-            self.mob_entity.set_can_pick_up_loot(true);
-        }
         if let Some(inv_list) = nbt.get_list("Inventory") {
             let mut inv = self
                 .inventory
@@ -1232,8 +1037,7 @@ impl Mob for PiglinEntity {
             self.start_admiring(taken);
             return true;
         }
-        self.mob_entity
-            .mob_interact(player, item_stack, self.can_be_leashed())
+        false
     }
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
@@ -1343,34 +1147,10 @@ impl Mob for PiglinEntity {
         source: Option<&dyn EntityBase>,
     ) {
         if self.mob_entity.living_entity.dead.load(Ordering::Relaxed) {
-            if Mob::should_drop_loot(self) {
-                self.drop_inventory();
-            }
+            self.drop_inventory();
         } else if let Some(attacker) = source {
             self.was_hurt_by(attacker);
         }
-    }
-
-    /// Vanilla `PiglinTasks.startCelebratingIfTargetDead` and `setHuntedRecently`.
-    fn killed_entity(&self, killed: &dyn EntityBase) -> bool {
-        if self.is_adult() {
-            let killed_type = killed.get_entity().entity_type;
-            if PiglinAi::wants_to_dance(killed_type) {
-                self.admire_timer.store(0, Ordering::Relaxed);
-                self.celebration_timer
-                    .store(PiglinAi::CELEBRATION_TIME, Ordering::Relaxed);
-                self.set_dancing(true);
-            }
-            if killed_type.id == EntityType::HOGLIN.id {
-                self.hunt_cooldown_timer.store(
-                    rand::random_range(
-                        PiglinAi::MIN_TIME_BETWEEN_HUNTS..=PiglinAi::MAX_TIME_BETWEEN_HUNTS,
-                    ),
-                    Ordering::Relaxed,
-                );
-            }
-        }
-        true
     }
 
     fn get_preferred_weapon_type(&self) -> Option<&'static tag::Tag> {
@@ -1418,95 +1198,5 @@ impl CrossbowAttackMob for PiglinEntity {
 
     fn is_charging_crossbow(&self) -> bool {
         self.is_charging_crossbow()
-    }
-
-    /// Vanilla `Piglin.onCrossbowAttackPerformed`: shooting resets the idle counter.
-    fn on_crossbow_attack_performed(&self) {
-        self.mob_entity
-            .living_entity
-            .no_action_time
-            .store(0, Ordering::Relaxed);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use pumpkin_data::entity::EntityType;
-    use pumpkin_util::math::vector3::Vector3;
-
-    use super::*;
-    use crate::entity::Entity;
-    use crate::entity::ai::test_support::world;
-    use crate::entity::mob::hoglin::HoglinEntity;
-    use crate::world::World;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    fn piglin(world: &Arc<World>, x: f64) -> Arc<PiglinEntity> {
-        PiglinEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(x, 64.0, 0.0),
-            &EntityType::PIGLIN,
-        ))
-    }
-
-    fn hoglin(world: &Arc<World>, x: f64) -> Arc<HoglinEntity> {
-        HoglinEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(x, 64.0, 0.0),
-            &EntityType::HOGLIN,
-        ))
-    }
-
-    #[tokio::test]
-    async fn retreat_broadcasts_to_visible_adult_piglins() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let body = piglin(&world, 0.0);
-        let ally = piglin(&world, 2.0);
-        let attacker = hoglin(&world, 1.0);
-
-        body.visible_adult_piglin_count.store(0, Ordering::Relaxed);
-        body.visible_adult_hoglin_count.store(2, Ordering::Relaxed);
-        let ally_dyn: Arc<dyn EntityBase> = ally.clone();
-        body.visible_adult_piglins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::downgrade(&ally_dyn));
-
-        body.was_hurt_by(attacker.as_ref());
-        world.level.shutdown().await;
-
-        assert!(
-            ally.hunt_cooldown_timer.load(Ordering::Relaxed) >= PiglinAi::MIN_TIME_BETWEEN_HUNTS
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn anger_broadcasts_to_nearby_adult_piglins() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let body = piglin(&world, 0.0);
-        let ally = piglin(&world, 2.0);
-        let attacker = hoglin(&world, 1.0);
-        let attacker_dyn: Arc<dyn EntityBase> = attacker.clone();
-        world.spawn_entity(attacker_dyn.clone());
-
-        let ally_dyn: Arc<dyn EntityBase> = ally.clone();
-        body.nearby_adult_piglins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::downgrade(&ally_dyn));
-
-        body.was_hurt_by(attacker_dyn.as_ref());
-        world.level.shutdown().await;
-
-        assert!(ally.mob_entity.get_target().is_some_and(
-            |target| target.get_entity().entity_uuid == attacker_dyn.get_entity().entity_uuid
-        ));
-        Ok(())
     }
 }

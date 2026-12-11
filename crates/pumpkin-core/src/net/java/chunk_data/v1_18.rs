@@ -1,5 +1,4 @@
 use super::util::write_compound_nbt;
-use crate::block::entities::create_block_entity;
 use pumpkin_protocol::codec::bit_set::BitSet;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::ser::NetworkWriteExt;
@@ -8,7 +7,7 @@ use pumpkin_util::math::position::get_local_cord;
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::chunk::ChunkData;
 use pumpkin_world::chunk::format::LightContainer;
-use pumpkin_world::chunk::palette::{BiomePalette, NetworkPalette};
+use pumpkin_world::chunk::palette::NetworkPalette;
 use std::io::Write;
 
 /// Serializes chunk data for Minecraft 1.18+ through 26.2+.
@@ -127,12 +126,42 @@ pub fn write_chunk_data(
                 }
             }
 
-            let biome_storage_len =
-                write_biomes(&mut blocks_and_biomes_buf, biome_palette, version)?;
+            let biome_network = biome_palette.convert_network();
+            blocks_and_biomes_buf.write_u8(biome_network.bits_per_entry)?;
+
+            match biome_network.palette {
+                NetworkPalette::Single(registry_id) => {
+                    blocks_and_biomes_buf.write_var_int(&registry_id.into())?;
+                }
+                NetworkPalette::Indirect(palette) => {
+                    blocks_and_biomes_buf.write_var_int(&palette.len().try_into().map_err(
+                        |_| {
+                            WritingError::Message(format!(
+                                "{} is not representable as a VarInt!",
+                                palette.len()
+                            ))
+                        },
+                    )?)?;
+                    for registry_id in palette {
+                        blocks_and_biomes_buf.write_var_int(&registry_id.into())?;
+                    }
+                }
+                NetworkPalette::Direct => {}
+            }
+
+            if version <= &JavaMinecraftVersion::V_1_21_4 {
+                blocks_and_biomes_buf.write_list(&biome_network.packed_data, |buf, &packed| {
+                    buf.write_i64_be(packed)
+                })?;
+            } else {
+                for packed in &biome_network.packed_data {
+                    blocks_and_biomes_buf.write_i64_be(*packed)?;
+                }
+            }
 
             if version == &JavaMinecraftVersion::V_1_21_5 {
                 let block_storage_len = block_network.packed_data.len() as i32;
-                let biome_storage_len = biome_storage_len as i32;
+                let biome_storage_len = biome_network.packed_data.len() as i32;
                 zero_bytes_count += VarInt(block_storage_len).written_size()
                     + VarInt(biome_storage_len).written_size();
             }
@@ -155,28 +184,23 @@ pub fn write_chunk_data(
         .pending_block_entities
         .lock()
         .map_err(|_| WritingError::Message("block_entities lock poisoned".into()))?;
-    // Entries without a known BlockEntityType (e.g. Pumpkin-only ids) are dropped
-    // before the count is written; the client would otherwise get a wrong type.
-    let block_entities: Vec<_> = block_entities
-        .iter()
-        .filter_map(|(pos, nbt)| block_entity_type_id(nbt).map(|id| (pos, nbt, id)))
-        .collect();
     write.write_var_int(&VarInt(block_entities.len() as i32))?;
-    for (pos, nbt, id) in block_entities {
+    for (pos, nbt) in block_entities.iter() {
         let local_xz = ((get_local_cord(pos.0.x) & 0xF) << 4) | (get_local_cord(pos.0.z) & 0xF);
 
         write.write_u8(local_xz as u8)?;
         write.write_i16_be(pos.0.y as i16)?;
 
+        let id = nbt.get_string("id").map_or(0, |id_str| {
+            let name = id_str.split(':').next_back().unwrap_or(id_str);
+            pumpkin_data::block_properties::BLOCK_ENTITY_TYPES
+                .iter()
+                .position(|&n| n == name)
+                .unwrap_or(0)
+        });
         write.write_var_int(&VarInt(id as i32))?;
 
-        let mut client_nbt = u16::try_from(id)
-            .ok()
-            .and_then(|type_id| create_block_entity(type_id, *pos))
-            .map_or_else(
-                || nbt.clone(),
-                |block_entity| block_entity.client_update_tag(nbt.clone()),
-            );
+        let mut client_nbt = nbt.clone();
         client_nbt.child_tags.remove("id");
         client_nbt.child_tags.remove("x");
         client_nbt.child_tags.remove("y");
@@ -201,8 +225,6 @@ pub fn write_chunk_data(
         let mut block_light_empty_mask = 0u64;
         let mut sky_light_mask = 0u64;
         let mut block_light_mask = 0u64;
-        let mut sky_light_arrays = Vec::new();
-        let mut block_light_arrays = Vec::new();
 
         // Bit 0 represents the section below the world (always empty)
         sky_light_empty_mask |= 1 << 0;
@@ -212,16 +234,14 @@ pub fn write_chunk_data(
         for section_index in 0..num_sections {
             let bit_index = section_index + 1; // Offset by 1 for the below-world section
 
-            if let Some(data) = light_engine.sky_light[section_index].nibbles() {
+            if let LightContainer::Full(_) = &light_engine.sky_light[section_index] {
                 sky_light_mask |= 1 << bit_index;
-                sky_light_arrays.push(data);
             } else {
                 sky_light_empty_mask |= 1 << bit_index;
             }
 
-            if let Some(data) = light_engine.block_light[section_index].nibbles() {
+            if let LightContainer::Full(_) = &light_engine.block_light[section_index] {
                 block_light_mask |= 1 << bit_index;
-                block_light_arrays.push(data);
             } else {
                 block_light_empty_mask |= 1 << bit_index;
             }
@@ -249,87 +269,23 @@ pub fn write_chunk_data(
         let light_data_size: VarInt = VarInt(LightContainer::ARRAY_SIZE as i32);
 
         // Write Sky Light arrays
-        write.write_var_int(&VarInt(sky_light_arrays.len() as i32))?;
-        for data in &sky_light_arrays {
-            write.write_var_int(&light_data_size)?;
-            write.write_slice(data)?;
+        write.write_var_int(&VarInt(sky_light_mask.count_ones() as i32))?;
+        for section_index in 0..num_sections {
+            if let LightContainer::Full(data) = &light_engine.sky_light[section_index] {
+                write.write_var_int(&light_data_size)?;
+                write.write_slice(data.as_ref())?;
+            }
         }
 
         // Write Block Light arrays
-        write.write_var_int(&VarInt(block_light_arrays.len() as i32))?;
-        for data in &block_light_arrays {
-            write.write_var_int(&light_data_size)?;
-            write.write_slice(data)?;
+        write.write_var_int(&VarInt(block_light_mask.count_ones() as i32))?;
+        for section_index in 0..num_sections {
+            if let LightContainer::Full(data) = &light_engine.block_light[section_index] {
+                write.write_var_int(&light_data_size)?;
+                write.write_slice(data.as_ref())?;
+            }
         }
     }
 
     Ok(())
-}
-
-/// Writes one section's biome container as `version` reads it, returning how
-/// many longs of packed data it holds.
-pub fn write_biomes(
-    buf: &mut Vec<u8>,
-    biomes: &BiomePalette,
-    version: &JavaMinecraftVersion,
-) -> Result<usize, WritingError> {
-    let network = biomes.convert_network();
-    buf.write_u8(network.bits_per_entry)?;
-
-    match network.palette {
-        NetworkPalette::Single(registry_id) => {
-            buf.write_var_int(&registry_id.into())?;
-        }
-        NetworkPalette::Indirect(palette) => {
-            buf.write_var_int(&palette.len().try_into().map_err(|_| {
-                WritingError::Message(format!(
-                    "{} is not representable as a VarInt!",
-                    palette.len()
-                ))
-            })?)?;
-            for registry_id in palette {
-                buf.write_var_int(&registry_id.into())?;
-            }
-        }
-        NetworkPalette::Direct => {}
-    }
-
-    if version <= &JavaMinecraftVersion::V_1_21_4 {
-        buf.write_list(&network.packed_data, |buf, &packed| {
-            buf.write_i64_be(packed)
-        })?;
-    } else {
-        for packed in &network.packed_data {
-            buf.write_i64_be(*packed)?;
-        }
-    }
-    Ok(network.packed_data.len())
-}
-
-/// Registry index of a block entity's `id` in `BLOCK_ENTITY_TYPES`, or `None` when unknown.
-fn block_entity_type_id(nbt: &pumpkin_nbt::compound::NbtCompound) -> Option<usize> {
-    let name = nbt.get_string("id")?.split(':').next_back()?;
-    pumpkin_data::block_properties::BLOCK_ENTITY_TYPES
-        .iter()
-        .position(|&n| n == name)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::block_entity_type_id;
-    use pumpkin_nbt::compound::NbtCompound;
-
-    fn with_id(id: &str) -> NbtCompound {
-        let mut nbt = NbtCompound::new();
-        nbt.put_string("id", id.to_string());
-        nbt
-    }
-
-    #[test]
-    fn unknown_block_entity_id_is_dropped() {
-        assert!(block_entity_type_id(&with_id("minecraft:furnace")).is_some());
-        // Pumpkin-only ids must not be sent as a furnace fallback.
-        assert_eq!(block_entity_type_id(&with_id("minecraft:bed")), None);
-        assert_eq!(block_entity_type_id(&NbtCompound::new()), None);
-    }
 }

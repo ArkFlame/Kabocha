@@ -30,7 +30,7 @@ use crate::entity::{
     mob::{Mob, MobEntity, RangedAttackMob},
     player::Player,
     projectile::snowball::SnowballEntity,
-    shearable::{Shearable, shear_by_player, shear_by_player_in_hand, shearing_loot},
+    shearable::{Shearable, shear_by_player_in_hand, shearing_loot},
 };
 
 const SNOW_GOLEM_HUNTS: &[Hunt] = &[Hunt::new(1, TargetMatch::Enemy, true)];
@@ -247,10 +247,10 @@ impl Mob for SnowGolemEntity {
                 if let Some(server) = world.server.upgrade()
                     && let Some(golem) = world.get_entity_by_id(entity.entity_id)
                 {
-                    let mut event = crate::plugin::api::events::block::entity_block_form::EntityBlockFormEvent::new(
+                    let event = crate::plugin::api::events::block::entity_block_form::EntityBlockFormEvent::new(
                         golem, snow_pos, world.clone(), new_state,
                     );
-                    server.plugin_manager.fire_blocking(&server, &mut event);
+                    let event = server.plugin_manager.fire_blocking(&server, event);
                     if event.cancelled {
                         continue;
                     }
@@ -278,13 +278,6 @@ impl Mob for SnowGolemEntity {
             pumpkin_data::tracked_data::snow_golem::DATA_PUMPKIN_ID,
             flags,
         );
-    }
-
-    fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
-        if item_stack.get_item() == &Item::SHEARS && self.ready_for_shearing() {
-            return shear_by_player(self, player, item_stack);
-        }
-        false
     }
 
     fn mob_interact_with_hand(

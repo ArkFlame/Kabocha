@@ -4,9 +4,9 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering},
 };
 
+use pumpkin_data::BlockId;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::world::WorldEvent;
-use pumpkin_data::{BlockDirection, BlockId};
 use pumpkin_util::Difficulty;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
@@ -15,7 +15,6 @@ use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
 
 use crate::block::blocks::fire::FireBlockBase;
-use crate::block::blocks::fire::fire::FireBlock;
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase};
 use crate::server::Server;
@@ -106,19 +105,12 @@ impl LightningBoltEntity {
             return;
         }
 
-        // Vanilla LightningBolt.spawnFire gates both the main and the additional
-        // placements on the same radius check the fire tick uses.
         let pos = self.entity.block_pos.load();
-        if !FireBlock::can_spread_fire_around(world, &pos) {
-            return;
-        }
 
         let try_place = |p: BlockPos| {
-            if world.get_block_state(&p).is_air()
-                && FireBlockBase::can_place_at(world, &p, BlockDirection::Up)
-            {
-                let state = FireBlock.get_placement_state(world, &p, 0);
-                world.set_block_state(&p, state, BlockFlags::NOTIFY_ALL);
+            if world.get_block_state(&p).is_air() && FireBlockBase::can_place_at(world, &p) {
+                let fire_block = FireBlockBase::get_fire_type(world, &p);
+                world.set_block_state(&p, fire_block.default_state.id, BlockFlags::NOTIFY_ALL);
                 self.blocks_set_on_fire.fetch_add(1, Ordering::Relaxed);
             }
         };
@@ -192,78 +184,6 @@ impl LightningBoltEntity {
         }
         None
     }
-
-    fn strike_entities(&self, entity: &Entity) {
-        let current_life = self.life.load(Ordering::Relaxed);
-        if current_life < 0 || self.visual_only.load(Ordering::Relaxed) {
-            return;
-        }
-        let world = entity.world.load();
-        let pos = entity.pos.load();
-        let damage_box = BoundingBox::new(
-            Vector3::new(pos.x - 3.0, pos.y - 3.0, pos.z - 3.0),
-            Vector3::new(pos.x + 3.0, pos.y + 9.0, pos.z + 3.0),
-        );
-
-        let bolt_pos = self.entity.pos.load();
-        let entities = world.get_all_at_box(&damage_box);
-        if let Ok(mut hit_guard) = self.hit_entities.lock() {
-            let mut struck_entities = Vec::new();
-            for hit_entity in entities {
-                if hit_entity.get_entity().entity_id == entity.entity_id {
-                    continue;
-                }
-                let hit_id = hit_entity.get_entity().entity_id;
-                if hit_guard.insert(hit_id) {
-                    hit_entity.on_lightning_strike(hit_entity.as_ref(), self);
-                    if let Some(player) = self.get_cause() {
-                        let type_name = format!(
-                            "minecraft:{}",
-                            hit_entity.get_entity().entity_type.resource_name
-                        );
-                        player.trigger_advancement(
-                            crate::entity::player::advancement::trigger::AdvancementTrigger::ChanneledLightning {
-                                victim_type: type_name.clone(),
-                            },
-                        );
-                        let hit_pos = hit_entity.get_entity().pos.load();
-                        struck_entities.push(
-                            crate::entity::player::advancement::trigger::LightningStruckEntity {
-                                entity_type: type_name,
-                                distance: Some(
-                                    crate::entity::player::advancement::predicate::EntityDistance::from_delta(
-                                        hit_pos.x - bolt_pos.x,
-                                        hit_pos.y - bolt_pos.y,
-                                        hit_pos.z - bolt_pos.z,
-                                    ),
-                                ),
-                                is_baby: None,
-                            },
-                        );
-                    }
-                }
-            }
-            // Vanilla fires this once so bystander and entity_struck predicates
-            // are tested against the struck entities independently.
-            if let Some(player) = self.get_cause()
-                && !struck_entities.is_empty()
-            {
-                let distance = player.position().squared_distance_to_vec(&bolt_pos).sqrt();
-                let bystander_types = struck_entities
-                    .iter()
-                    .map(|e| e.entity_type.clone())
-                    .collect();
-                player.trigger_advancement(
-                    crate::entity::player::advancement::trigger::AdvancementTrigger::LightningStrike {
-                        bystander_types,
-                        struck_entities,
-                        blocks_set_on_fire: self.blocks_set_on_fire.load(Ordering::Relaxed),
-                        distance,
-                    },
-                );
-            }
-        }
-    }
 }
 
 impl EntityBase for LightningBoltEntity {
@@ -318,7 +238,51 @@ impl EntityBase for LightningBoltEntity {
             }
         }
 
-        self.strike_entities(entity);
+        let current_life = self.life.load(Ordering::Relaxed);
+        if current_life >= 0 && !self.visual_only.load(Ordering::Relaxed) {
+            let world = entity.world.load();
+            let pos = entity.pos.load();
+
+            let damage_box = BoundingBox::new(
+                Vector3::new(pos.x - 3.0, pos.y - 3.0, pos.z - 3.0),
+                Vector3::new(pos.x + 3.0, pos.y + 9.0, pos.z + 3.0),
+            );
+
+            let entities = world.get_all_at_box(&damage_box);
+            if let Ok(mut hit_guard) = self.hit_entities.lock() {
+                for hit_entity in entities {
+                    if hit_entity.get_entity().entity_id == entity.entity_id {
+                        continue;
+                    }
+                    let hit_id = hit_entity.get_entity().entity_id;
+                    if hit_guard.insert(hit_id) {
+                        hit_entity.on_lightning_strike(hit_entity.as_ref(), self);
+                        if let Some(player) = self.get_cause() {
+                            let type_name = format!(
+                                "minecraft:{}",
+                                hit_entity.get_entity().entity_type.resource_name
+                            );
+                            player.trigger_advancement(
+                                crate::entity::player::advancement::trigger::AdvancementTrigger::ChanneledLightning {
+                                    victim_type: type_name.clone(),
+                                },
+                            );
+                            let distance = (player
+                                .position()
+                                .squared_distance_to_vec(&self.entity.pos.load()))
+                            .sqrt();
+                            player.trigger_advancement(
+                                crate::entity::player::advancement::trigger::AdvancementTrigger::LightningStrike {
+                                    bystander_type: Some(type_name),
+                                    blocks_set_on_fire: self.blocks_set_on_fire.load(Ordering::Relaxed),
+                                    distance,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn init_data_tracker(&self) {}

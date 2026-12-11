@@ -31,11 +31,9 @@ impl EntityReference {
 
     #[must_use]
     pub fn new(entity: Option<&Entity>) -> Self {
-        let uuid = entity.map(|entity| entity.entity_uuid);
-        let resolved = entity.and_then(Entity::self_weak);
         Self {
-            uuid: AtomicCell::new(uuid),
-            resolved: Mutex::new(resolved),
+            uuid: AtomicCell::new(entity.map(|entity| entity.entity_uuid)),
+            resolved: Mutex::new(None),
         }
     }
 
@@ -106,18 +104,6 @@ impl EntityReference {
         self.uuid.store(uuid);
         *self.resolved.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
-
-    /// Vanilla `Projectile.restoreFrom` copies the owner reference itself, not just the
-    /// persisted id, so a replacement keeps an owner still live in another dimension.
-    pub fn restore_from(&self, other: &Self) {
-        let resolved = other
-            .resolved
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        self.set_uuid(other.uuid());
-        *self.resolved.lock().unwrap_or_else(PoisonError::into_inner) = resolved;
-    }
 }
 
 /// State every projectile shares: who shot it, whether it has cleared them and whether the
@@ -150,16 +136,6 @@ impl ProjectileOwner {
             has_been_shot: AtomicBool::new(false),
             last_deflected_by: AtomicCell::new(None),
         }
-    }
-
-    /// Vanilla `Entity.restoreFrom` carries over the saved projectile flags and
-    /// `Projectile.restoreFrom` also carries over the live owner reference.
-    pub fn restore_from(&self, other: &Self) {
-        self.owner.restore_from(&other.owner);
-        self.left_owner
-            .store(other.left_owner.load(Relaxed), Relaxed);
-        self.has_been_shot
-            .store(other.has_been_shot.load(Relaxed), Relaxed);
     }
 
     /// Start of every projectile tick: announces the shot once, then checks the owner.
@@ -208,10 +184,10 @@ impl ProjectileOwner {
             .expand_towards(velocity.x, velocity.y, velocity.z)
             .expand_all(1.0);
         let root = owner.get_entity().get_root_vehicle();
-        // Vanilla filters getSelfAndPassengers by CAN_BE_PICKED = Entity::isPickable.
-        // Paper's setCollidable (LivingEntity.collides) still has no Pumpkin equivalent.
         !Self::any_self_or_passenger(root.as_deref().unwrap_or(owner), &|entity| {
-            entity.is_pickable() && entity.get_entity().bounding_box.load().intersects(&area)
+            !entity.is_spectator()
+                && entity.can_hit()
+                && entity.get_entity().bounding_box.load().intersects(&area)
         })
     }
 
@@ -232,12 +208,6 @@ impl ProjectileOwner {
     /// Vanilla `canHitEntity` owner rule: the owner's vehicle group only once it has left.
     #[must_use]
     pub fn can_hit(&self, world: &World, entity: &Entity) -> bool {
-        // Paper: a shooting player cannot hit a target it cannot see (vanish).
-        if let Some(shooter) = self.owner.get_player(world)
-            && !shooter.can_see(&entity.entity_uuid)
-        {
-            return false;
-        }
         self.left_owner.load(Relaxed)
             || self
                 .owner
@@ -284,103 +254,5 @@ impl std::ops::Deref for ProjectileOwner {
 
     fn deref(&self) -> &EntityReference {
         &self.owner
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pumpkin_data::entity::EntityType;
-    use pumpkin_util::math::vector3::Vector3;
-
-    #[test]
-    fn projectile_owner_nbt_round_trip_matches_vanilla_keys() {
-        let uuid = Uuid::from_u128(0x12345678_1234_1234_1234_1234567890ab);
-        let owner = ProjectileOwner::none();
-        owner.set_uuid(Some(uuid));
-        owner.left_owner.store(true, Relaxed);
-        owner.has_been_shot.store(true, Relaxed);
-
-        let mut nbt = NbtCompound::new();
-        owner.write_nbt(&mut nbt);
-        assert_eq!(nbt.get_uuid("Owner"), Some(uuid));
-        assert_eq!(nbt.get_bool("LeftOwner"), Some(true));
-        assert_eq!(nbt.get_bool("HasBeenShot"), Some(true));
-
-        let loaded = ProjectileOwner::none();
-        loaded.read_nbt(&nbt);
-        assert_eq!(loaded.owner.uuid(), Some(uuid));
-        assert!(loaded.left_owner.load(Relaxed));
-        assert!(loaded.has_been_shot.load(Relaxed));
-    }
-
-    #[test]
-    fn projectile_owner_nbt_writes_and_defaults_match_vanilla() {
-        let owner = ProjectileOwner::none();
-        let mut nbt = NbtCompound::new();
-        owner.write_nbt(&mut nbt);
-        // Vanilla always writes HasBeenShot, but only writes LeftOwner when true.
-        assert_eq!(nbt.get_bool("HasBeenShot"), Some(false));
-        assert_eq!(nbt.get_bool("LeftOwner"), None);
-        assert_eq!(nbt.get_uuid("Owner"), None);
-
-        // Vanilla reads missing LeftOwner/HasBeenShot as false.
-        let loaded = ProjectileOwner::none();
-        loaded.read_nbt(&NbtCompound::new());
-        assert!(!loaded.left_owner.load(Relaxed));
-        assert!(!loaded.has_been_shot.load(Relaxed));
-        assert_eq!(loaded.owner.uuid(), None);
-
-        // data remove resets each key to vanilla's default.
-        let uuid = Uuid::from_u128(1);
-        owner.set_uuid(Some(uuid));
-        owner.left_owner.store(true, Relaxed);
-        owner.has_been_shot.store(true, Relaxed);
-        owner.remove_nbt(&["Owner".into(), "LeftOwner".into(), "HasBeenShot".into()]);
-        assert_eq!(owner.owner.uuid(), None);
-        assert!(!owner.left_owner.load(Relaxed));
-        assert!(!owner.has_been_shot.load(Relaxed));
-    }
-
-    #[test]
-    fn projectile_owner_restore_from_copies_owner_and_flags() {
-        let uuid = Uuid::from_u128(0xfeed_beef_1234_5678_9abc_def0_1234_5678);
-        let original = ProjectileOwner::none();
-        original.set_uuid(Some(uuid));
-        original.left_owner.store(true, Relaxed);
-        original.has_been_shot.store(true, Relaxed);
-
-        let restored = ProjectileOwner::none();
-        restored.restore_from(&original);
-
-        assert_eq!(restored.owner.uuid(), Some(uuid));
-        assert!(restored.left_owner.load(Relaxed));
-        assert!(restored.has_been_shot.load(Relaxed));
-    }
-
-    #[test]
-    fn reference_resolves_owner_before_world_registration() -> Result<(), Box<dyn std::error::Error>>
-    {
-        // World::load spawns chunk-system tasks via TaskTracker, which needs a runtime context.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let _guard = runtime.enter();
-        let folder = tempfile::tempdir()?;
-        let world = crate::entity::ai::test_support::world(&folder);
-        let shooter: Arc<dyn EntityBase> = Arc::new(Entity::new(
-            world.clone(),
-            Vector3::new(0.0, 64.0, 0.0),
-            &EntityType::ARROW,
-        ));
-        let uuid = shooter.get_entity().entity_uuid;
-        // Simulate spawn registration recording the owning Arc as a weak handle.
-        shooter.get_entity().set_self_weak(&shooter);
-        let reference = EntityReference::new(Some(shooter.get_entity()));
-        assert_eq!(reference.uuid(), Some(uuid));
-        // The shooter is absent from the world list, so UUID lookup alone would fail.
-        assert!(world.get_entity_by_uuid(uuid).is_none());
-        assert!(reference.get(&world).is_some());
-        Ok(())
     }
 }

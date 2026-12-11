@@ -225,7 +225,19 @@ fn decode_item_name(component_data: &[u8]) -> Result<Box<dyn DataComponentImpl>,
     let mut nbt_reader = pumpkin_nbt::deserializer::NbtReadHelperJava::new(&mut cursor);
     let tag = NbtTag::deserialize(&mut nbt_reader)
         .map_err(|err| ReadingError::Message(format!("Failed to decode ItemName NBT: {err}")))?;
-    Ok(ItemNameImpl::from_component_tag(&tag).to_dyn())
+    let name = match tag {
+        NbtTag::String(name) => name.to_string(),
+        NbtTag::Compound(compound) => compound
+            .get_string("translate")
+            .or_else(|| compound.get_string("text"))
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    };
+    Ok(ItemNameImpl {
+        name: Cow::Owned(name),
+    }
+    .to_dyn())
 }
 
 fn decode_custom_data(component_data: &[u8]) -> Result<Box<dyn DataComponentImpl>, ReadingError> {
@@ -289,9 +301,10 @@ impl ItemStackSerializer<'_> {
         if item_count.0 == 0 {
             return Ok(ItemStackSerializer(Cow::Borrowed(ItemStack::EMPTY)));
         }
-        if u8::try_from(item_count.0).is_err() {
-            return Err(ReadingError::Message("Invalid item count!".into()));
-        }
+        let item_count_u8: u8 = item_count
+            .0
+            .try_into()
+            .map_err(|_| ReadingError::Message("Invalid item count!".into()))?;
 
         let item_id = read.get_var_int()?;
         let num_to_add = read.get_var_int()?.0;
@@ -328,10 +341,6 @@ impl ItemStackSerializer<'_> {
             patch.push(read_component_id(read)?, None);
         }
 
-        let item_count_u8: u8 = item_count
-            .0
-            .try_into()
-            .map_err(|_| ReadingError::Message("Invalid item count!".into()))?;
         let item_id_u16: u16 = item_id
             .0
             .try_into()
@@ -1334,77 +1343,5 @@ mod tests {
             .unwrap()
             .to_stack();
         assert_eq!(stack.patch.len(), 1);
-    }
-}
-
-#[cfg(test)]
-mod dynamic_item_tests {
-    use super::*;
-    use pumpkin_data::data_component_impl::{DamageImpl, MaxDamageImpl, Rarity, RarityImpl};
-    use pumpkin_data::item_registry::ItemRegistration;
-
-    /// Encodes a component the way a plugin passes it to the item registry.
-    fn component_bytes(id: DataComponent, component: &dyn DataComponentImpl) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        serialize(id, component, &mut bytes).unwrap();
-        bytes
-    }
-
-    #[test]
-    fn dynamic_item_stack_round_trips_over_the_wire() {
-        let max_damage = MaxDamageImpl { max_damage: 2031 };
-        let decoded = deserialize(
-            DataComponent::MaxDamage,
-            &mut Cursor::new(component_bytes(DataComponent::MaxDamage, &max_damage)),
-        )
-        .unwrap();
-        let item = Item::register_dynamic(ItemRegistration {
-            key: "test_wire:ruby_sword".to_string(),
-            components: vec![(DataComponent::MaxDamage, decoded)],
-            max_stack_size: None,
-        })
-        .unwrap();
-        assert_eq!(
-            item.id,
-            Item::vanilla_count() + Item::dynamic_items().len() as u16 - 1
-        );
-
-        let mut stack = ItemStack::new(1, item);
-        stack.set_data_component(DamageImpl { damage: 12 });
-        stack.set_data_component(RarityImpl {
-            rarity: Rarity::Epic,
-        });
-        assert_eq!(stack.get_max_damage(), Some(2031));
-
-        let mut bytes = Vec::new();
-        ItemStackSerializer::from(stack.clone())
-            .write(&mut bytes)
-            .unwrap();
-        let read = ItemStackSerializer::read(&mut bytes.as_slice())
-            .unwrap()
-            .0
-            .into_owned();
-
-        assert_eq!(read.item, item);
-        assert_eq!(read.item_count, 1);
-        assert_eq!(read.get_max_damage(), Some(2031));
-        assert_eq!(read.get_data_component::<DamageImpl>().unwrap().damage, 12);
-        assert_eq!(
-            read.get_data_component::<RarityImpl>().unwrap().rarity,
-            Rarity::Epic
-        );
-    }
-
-    #[test]
-    fn unknown_item_id_reads_as_air() {
-        let mut bytes = Vec::new();
-        for value in [1, 60_000, 0, 0] {
-            bytes.write_var_int(&VarInt(value)).unwrap();
-        }
-        let read = ItemStackSerializer::read(&mut bytes.as_slice())
-            .unwrap()
-            .0
-            .into_owned();
-        assert_eq!(read.item, &Item::AIR);
     }
 }

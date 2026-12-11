@@ -1,6 +1,7 @@
+use std::sync::Arc;
+
 use pumpkin_macros::{Event, cancellable};
 use pumpkin_util::math::position::BlockPos;
-use std::sync::Arc;
 
 use crate::world::World;
 
@@ -8,18 +9,25 @@ use crate::world::World;
 #[cancellable]
 #[derive(Event, Clone)]
 pub struct BlockPistonExtendEvent {
+    pub world: Arc<World>,
     pub block_pos: BlockPos,
     pub direction: String,
-    pub world: Arc<World>,
+    pub blocks: Vec<BlockPos>,
 }
 
 impl BlockPistonExtendEvent {
     #[must_use]
-    pub const fn new(block_pos: BlockPos, direction: String, world: Arc<World>) -> Self {
+    pub const fn new(
+        world: Arc<World>,
+        block_pos: BlockPos,
+        direction: String,
+        blocks: Vec<BlockPos>,
+    ) -> Self {
         Self {
+            world,
             block_pos,
             direction,
-            world,
+            blocks,
             cancelled: false,
         }
     }
@@ -29,18 +37,25 @@ impl BlockPistonExtendEvent {
 #[cancellable]
 #[derive(Event, Clone)]
 pub struct BlockPistonRetractEvent {
+    pub world: Arc<World>,
     pub block_pos: BlockPos,
     pub direction: String,
-    pub world: Arc<World>,
+    pub blocks: Vec<BlockPos>,
 }
 
 impl BlockPistonRetractEvent {
     #[must_use]
-    pub const fn new(block_pos: BlockPos, direction: String, world: Arc<World>) -> Self {
+    pub const fn new(
+        world: Arc<World>,
+        block_pos: BlockPos,
+        direction: String,
+        blocks: Vec<BlockPos>,
+    ) -> Self {
         Self {
+            world,
             block_pos,
             direction,
-            world,
+            blocks,
             cancelled: false,
         }
     }

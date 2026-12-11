@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
 use crate::block::entities::daylight_detector::DaylightDetectorBlockEntity;
-use pumpkin_data::Block;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::{cos, position::BlockPos};
 use pumpkin_world::world::BlockFlags;
 
 use crate::block::{
-    BlockActionResult, BlockBehaviour, BrokenArgs, EmitsRedstonePowerArgs, GetComparatorOutputArgs,
-    GetRedstonePowerArgs, NormalUseArgs, PlacedArgs,
+    BlockActionResult, BlockBehaviour, BrokenArgs, EmitsRedstonePowerArgs, GetRedstonePowerArgs,
+    NormalUseArgs, PlacedArgs,
 };
 use crate::world::World;
 
@@ -29,9 +28,12 @@ impl BlockBehaviour for DaylightDetectorBlock {
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
-        // Vanilla `useWithoutItem` returns PASS when `!player.mayBuild()`: `GameType`
-        // clears mayBuild for adventure and spectator.
-        if !args.player.may_build() {
+        let player_abilities = args
+            .player
+            .abilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !player_abilities.allow_modify_world {
             return BlockActionResult::Pass;
         }
 
@@ -42,12 +44,9 @@ impl BlockBehaviour for DaylightDetectorBlock {
         let new_state = props.to_state_id(args.block);
         args.world
             .set_block_state(args.position, new_state, BlockFlags::NOTIFY_LISTENERS);
-        // Vanilla `GameEvent.Context.of(player, newState)` records the player as the
-        // vibration source; dropping it loses the source entity for listeners and plugins.
-        args.world.emit_game_event_with_source(
+        args.world.emit_game_event(
             GameEvent::BlockChange.name(),
             args.position.to_centered_f64(),
-            Some(args.player.clone()),
         );
 
         Self::update_signal_strength(args.world, args.position);
@@ -58,11 +57,6 @@ impl BlockBehaviour for DaylightDetectorBlock {
     fn get_weak_redstone_power(&self, args: GetRedstonePowerArgs<'_>) -> u8 {
         let props = DaylightDetectorProperties::from_state_id(args.state.id);
         props.power
-    }
-
-    /// Vanilla getAnalogOutputSignal: comparators read the stored power.
-    fn get_comparator_output(&self, args: GetComparatorOutputArgs<'_>) -> Option<u8> {
-        Some(DaylightDetectorProperties::from_state_id(args.state.id).power)
     }
 
     fn emits_redstone_power(&self, _args: EmitsRedstonePowerArgs<'_>) -> bool {
@@ -96,11 +90,6 @@ impl DaylightDetectorBlock {
 
     pub fn update_signal_strength(world: &Arc<World>, block_pos: &BlockPos) {
         let (block, state) = world.get_block_and_state(block_pos);
-        // Vanilla only ticks a detector whose block entity exists; a stale BE next to another
-        // block must not decode that block's state as detector properties.
-        if block != &Block::DAYLIGHT_DETECTOR {
-            return;
-        }
         let mut props = DaylightDetectorProperties::from_state_id(state.id);
 
         let target = Self::calculate_signal_strength(
@@ -110,24 +99,8 @@ impl DaylightDetectorBlock {
         );
 
         if props.power != target {
-            // Paper fires BlockRedstoneEvent and uses the (possibly plugin-modified) new current.
-            let mut event = crate::plugin::block::block_redstone::BlockRedstoneEvent::new(
-                world.clone(),
-                state.id,
-                *block_pos,
-                i32::from(props.power),
-                i32::from(target),
-            );
-            if !world.fire_block_event(block_pos, block, &mut event) {
-                return;
-            }
-            let power = event.new_current.clamp(0, 15) as u8;
-            props.power = power;
+            props.power = target;
             let new_state = props.to_state_id(block);
-            // Vanilla setBlockAndUpdate is a no-op on an unchanged state (LevelChunk returns
-            // null, Level.setBlock returns false before physics/client updates), so plain
-            // NOTIFY_ALL's unchanged-state early return matches it; FORCE_STATE would wrongly
-            // notify neighbours when a plugin restores the old power.
             world.set_block_state(block_pos, new_state, BlockFlags::NOTIFY_ALL);
         }
     }

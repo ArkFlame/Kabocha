@@ -24,7 +24,7 @@ impl BlockMetadata for ChainBlock {
 impl BlockBehaviour for ChainBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = IronChainLikeProperties::default(args.block);
-        props.r#waterlogged = args.replacing.is_water();
+        props.r#waterlogged = args.replacing.water_source();
         props.r#axis = match args.direction {
             BlockDirection::East | BlockDirection::West => Axis::X,
             BlockDirection::Up | BlockDirection::Down => Axis::Y,
@@ -43,7 +43,7 @@ impl BlockBehaviour for ChainBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

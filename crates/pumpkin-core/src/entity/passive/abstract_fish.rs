@@ -296,13 +296,8 @@ macro_rules! fish_mob_hooks {
             );
         }
 
-        fn base_tick(&self, caller: &dyn $crate::entity::EntityBase) {
-            $crate::entity::passive::abstract_fish::AbstractFish::fish_base_tick(self, caller);
-        }
-
-        /// Vanilla `WaterAnimal` refills air to 300 ticks (`Entity.TOTAL_AIR_SUPPLY`).
-        fn mob_max_air_supply(&self) -> i32 {
-            $crate::entity::passive::water_animal::WATER_ANIMAL_MAX_AIR_SUPPLY
+        fn base_tick(&self) {
+            $crate::entity::passive::abstract_fish::AbstractFish::fish_base_tick(self, self);
         }
 
         fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
@@ -315,9 +310,12 @@ macro_rules! fish_mob_hooks {
             )
         }
 
-        fn check_spawn_obstruction(&self, world: &$crate::world::World) -> bool {
+        fn check_spawn_obstruction(
+            &self,
+            level: &dyn $crate::entity::mob::spawn::SpawnRuleLevel,
+        ) -> bool {
             $crate::entity::passive::water_animal::WaterAnimal::water_animal_spawn_obstruction(
-                self, world,
+                self, level,
             )
         }
 

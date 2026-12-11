@@ -47,66 +47,37 @@ impl BlockBehaviour for ChiseledBookshelfBlock {
         let state = args.world.get_block_state(args.position);
         let properties = ChiseledBookshelfLikeProperties::from_state_id(state.id);
 
-        let Some(slot) = args
+        if let Some(slot) = args
             .hit
             .get_hit_slot(properties.facing, Self::ROWS, Self::COLUMNS)
-        else {
-            return BlockActionResult::Pass;
-        };
-        // Vanilla reads occupancy from the block-entity stack; the blockstate slot
-        // flags are only render hints and can disagree after /setblock.
-        let Some(block_entity) = args.world.get_block_entity(args.position) else {
-            return BlockActionResult::Pass;
-        };
-        let Some(block_entity) = block_entity
-            .as_any()
-            .downcast_ref::<ChiseledBookshelfBlockEntity>()
-        else {
-            return BlockActionResult::Pass;
-        };
-        if Self::try_remove_book(
-            args.world,
-            args.player,
-            args.position,
-            block_entity,
-            properties,
-            slot,
-        ) {
-            return BlockActionResult::Success;
+        {
+            if Self::is_slot_used(properties, slot) {
+                if let Some(block_entity) = args.world.get_block_entity(args.position)
+                    && let Some(block_entity) = block_entity
+                        .as_any()
+                        .downcast_ref::<ChiseledBookshelfBlockEntity>()
+                {
+                    Self::try_remove_book(
+                        args.world,
+                        args.player,
+                        args.position,
+                        block_entity,
+                        properties,
+                        slot,
+                    );
+                    return BlockActionResult::Success;
+                }
+            } else {
+                return BlockActionResult::Consume;
+            }
         }
-        // Vanilla useWithoutItem returns CONSUME for an empty slot, so the click
-        // is swallowed instead of falling through to item use / block placement.
-        BlockActionResult::Consume
+        BlockActionResult::Pass
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         let state = args.world.get_block_state(args.position);
         let properties = ChiseledBookshelfLikeProperties::from_state_id(state.id);
 
-        let Some(slot) = args
-            .hit
-            .get_hit_slot(properties.facing, Self::ROWS, Self::COLUMNS)
-        else {
-            return BlockActionResult::Pass;
-        };
-        let Some(block_entity) = args.world.get_block_entity(args.position) else {
-            return BlockActionResult::Pass;
-        };
-        let Some(block_entity) = block_entity
-            .as_any()
-            .downcast_ref::<ChiseledBookshelfBlockEntity>()
-        else {
-            return BlockActionResult::Pass;
-        };
-
-        // An occupied slot is TRY_WITH_EMPTY_HAND in vanilla, which redispatches
-        // to `normal_use` and removes the book there.
-        if block_entity.has_book(slot) {
-            return BlockActionResult::PassToDefaultBlockAction;
-        }
-        // Vanilla useItemOn returns TRY_WITH_EMPTY_HAND for any non-book item,
-        // which redispatches to useWithoutItem (CONSUME on an empty slot, book
-        // removal on an occupied one) before any block placement can happen.
         if !args
             .item_stack
             .get_item()
@@ -114,17 +85,31 @@ impl BlockBehaviour for ChiseledBookshelfBlock {
         {
             return BlockActionResult::PassToDefaultBlockAction;
         }
+        if let Some(slot) = args
+            .hit
+            .get_hit_slot(properties.facing, Self::ROWS, Self::COLUMNS)
+        {
+            if Self::is_slot_used(properties, slot) {
+                return BlockActionResult::PassToDefaultBlockAction;
+            } else if let Some(block_entity) = args.world.get_block_entity(args.position)
+                && let Some(block_entity) = block_entity
+                    .as_any()
+                    .downcast_ref::<ChiseledBookshelfBlockEntity>()
+            {
+                Self::try_add_book(
+                    args.world,
+                    args.player,
+                    args.position,
+                    block_entity,
+                    properties,
+                    slot,
+                    args.item_stack,
+                );
+                return BlockActionResult::Success;
+            }
+        }
 
-        Self::try_add_book(
-            args.world,
-            args.player,
-            args.position,
-            block_entity,
-            properties,
-            slot,
-            args.item_stack,
-        );
-        BlockActionResult::Success
+        BlockActionResult::Pass
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
@@ -176,11 +161,8 @@ impl ChiseledBookshelfBlock {
         entity: &ChiseledBookshelfBlockEntity,
         properties: ChiseledBookshelfLikeProperties,
         slot: usize,
-    ) -> bool {
+    ) {
         let mut stack = entity.remove_book(slot, 1);
-        if stack.is_empty() {
-            return false;
-        }
 
         let sound = if stack.get_item() == &Item::ENCHANTED_BOOK {
             Sound::BlockChiseledBookshelfPickupEnchanted
@@ -188,8 +170,6 @@ impl ChiseledBookshelfBlock {
             Sound::BlockChiseledBookshelfPickup
         };
 
-        // Vanilla removeBook calls Inventory.add for every player, including
-        // creative; only a stack the inventory cannot hold is dropped.
         if player.get_inventory().insert_stack_anywhere(&mut stack) {
             player.sync_inventory_to_client();
         }
@@ -198,14 +178,19 @@ impl ChiseledBookshelfBlock {
         }
         entity.update_state(properties, world, slot);
 
-        // Vanilla `removeBook` emits BLOCK_CHANGE with the player as the source.
-        world.emit_game_event_with_source(
-            GameEvent::BlockChange.name(),
-            position.to_centered_f64(),
-            Some(player.clone() as Arc<dyn EntityBase>),
-        );
-
         world.play_sound(sound, SoundCategory::Blocks, &position.to_centered_f64());
-        true
+        world.emit_game_event(GameEvent::BlockChange.name(), position.to_centered_f64());
+    }
+
+    const fn is_slot_used(properties: ChiseledBookshelfLikeProperties, slot: usize) -> bool {
+        match slot {
+            0 => properties.slot_0_occupied,
+            1 => properties.slot_1_occupied,
+            2 => properties.slot_2_occupied,
+            3 => properties.slot_3_occupied,
+            4 => properties.slot_4_occupied,
+            5 => properties.slot_5_occupied,
+            _ => false,
+        }
     }
 }

@@ -1,5 +1,6 @@
 use std::{
     net::SocketAddr,
+    num::NonZero,
     sync::{Arc, Weak},
 };
 
@@ -15,7 +16,7 @@ use pumpkin_protocol::{
         client::login::CLoginDisconnect,
         client::play::CPlayDisconnect,
         packet_decoder::TCPNetworkDecoder,
-        packet_encoder::{SerializedPacket, TCPNetworkEncoder},
+        packet_encoder::TCPNetworkEncoder,
         server::config::{
             SAcceptCodeOfConduct, SAcknowledgeFinishConfig, SClientInformationConfig,
             SConfigCookieResponse, SConfigPong, SConfigResourcePack, SKeepAlive, SKnownPacks,
@@ -59,7 +60,6 @@ const HANDSHAKE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 
 pub struct PendingConnection {
     pub id: u64,
-    pub(crate) latency: Option<super::latency::TcpLatency>,
     pub address: SocketAddr,
     pub server_address: String,
     pub version: AtomicCell<JavaMinecraftVersion>,
@@ -93,18 +93,15 @@ impl PendingConnection {
         packet_limiter: PacketRateLimiter,
         server: Weak<Server>,
     ) -> Self {
-        let latency = super::latency::TcpLatency::new(&tcp_stream);
         let (read, write) = tcp_stream.into_split();
-        let mut connection = Self::from_transport(
+        Self::from_transport(
             Box::new(read),
             Box::new(write),
             address,
             id,
             packet_limiter,
             server,
-        );
-        connection.latency = latency;
-        connection
+        )
     }
 
     /// A connection over any byte stream, such as the in-memory pipe of an integrated server.
@@ -119,7 +116,6 @@ impl PendingConnection {
     ) -> Self {
         Self {
             id,
-            latency: None,
             address,
             server_address: String::new(),
             version: AtomicCell::new(CURRENT_MC_VERSION),
@@ -234,29 +230,15 @@ impl PendingConnection {
             return;
         }
         let (payload, extras) = self.translate_outgoing(Bytes::from(packet_buf)).await;
-        let payload = payload.and_then(|payload| match SerializedPacket::try_from_bytes(payload) {
-            Ok(payload) => Some(payload),
-            Err(err) => {
-                warn!(
-                    "Failed to serialize packet for client {}: {:?}",
-                    self.id, err
-                );
-                None
-            }
-        });
         if let Some(payload) = payload
-            && let Err(err) = self.network_writer.write_packet(payload.into_bytes()).await
+            && let Err(err) = self.network_writer.write_packet(payload).await
         {
             warn!("Failed to send packet to client {}: {}", self.id, err);
             self.close();
             return;
         }
         for extra in extras {
-            let Ok(extra) = SerializedPacket::try_from_bytes(extra) else {
-                warn!("Failed to validate extra packet for client {}", self.id);
-                continue;
-            };
-            if let Err(err) = self.network_writer.write_packet(extra.into_bytes()).await {
+            if let Err(err) = self.network_writer.write_packet(extra).await {
                 warn!("Failed to send extra packet to client {}: {}", self.id, err);
                 self.close();
                 return;
@@ -280,23 +262,6 @@ impl PendingConnection {
         let Some(server) = self.translating_server() else {
             return (Some(packet_data), Vec::new());
         };
-        if server.advanced_config.multiversion.enabled {
-            let mut reader = &packet_data[..];
-            let Ok(packet_id) = reader.get_var_int() else {
-                return (Some(packet_data), Vec::new());
-            };
-            let state = native_state(self.connection_state.load());
-            return (
-                pumpkin_multiversion::outgoing_connection(
-                    state,
-                    self.version.load(),
-                    packet_id.0,
-                    reader,
-                )
-                .and_then(|(id, payload)| Self::frame_raw_packet(id, &payload)),
-                Vec::new(),
-            );
-        }
         if !server
             .plugin_manager
             .has_handlers::<JavaConnectionPacketSentEvent>()
@@ -316,7 +281,7 @@ impl PendingConnection {
             packet_id.0,
             payload,
         );
-        server.plugin_manager.fire(&server, &mut event).await;
+        event = server.plugin_manager.fire(&server, event).await;
         let extras = event
             .extra_packets
             .iter()
@@ -342,19 +307,6 @@ impl PendingConnection {
         let Some(server) = self.translating_server() else {
             return Some(unchanged());
         };
-        if server.advanced_config.multiversion.enabled {
-            let state = native_state(self.connection_state.load());
-            return pumpkin_multiversion::incoming_connection(
-                state,
-                self.version.load(),
-                packet.id,
-                &packet.payload,
-            )
-            .map(|(id, payload)| RawPacket {
-                id,
-                payload: payload.into(),
-            });
-        }
         if !server
             .plugin_manager
             .has_handlers::<JavaConnectionPacketReceivedEvent>()
@@ -369,7 +321,7 @@ impl PendingConnection {
             packet.id,
             packet.payload.clone(),
         );
-        server.plugin_manager.fire(&server, &mut event).await;
+        event = server.plugin_manager.fire(&server, event).await;
         (!event.cancelled).then(|| RawPacket {
             id: event.packet_id,
             payload: event.payload,
@@ -385,7 +337,8 @@ impl PendingConnection {
                 .await;
             }
             ConnectionState::Config => {
-                self.send_packet_now(&CConfigDisconnect::new(&reason)).await;
+                self.send_packet_now(&CConfigDisconnect::new(&reason.get_text()))
+                    .await;
             }
             ConnectionState::Play => {
                 self.send_packet_now(&CPlayDisconnect::new(&reason)).await;
@@ -510,19 +463,14 @@ impl PendingConnection {
         let mut payload = &packet.payload[..];
         match packet.id {
             0 => {
-                let handshake = pumpkin_protocol::java::server::handshake::SHandShake::read(
-                    &mut payload,
-                    &CURRENT_MC_VERSION,
-                )?;
-                // A rate-limited intent is closed silently, before any response is written.
-                if self.handshake_rate_limited(server, handshake.next_state) {
-                    debug!(
-                        "Rate limited {:?} handshake from {}",
-                        handshake.next_state, self.id
-                    );
-                    return Ok(Some(PacketHandlerResult::Stop));
-                }
-                self.handle_handshake(server, handshake).await;
+                self.handle_handshake(
+                    server,
+                    pumpkin_protocol::java::server::handshake::SHandShake::read(
+                        &mut payload,
+                        &CURRENT_MC_VERSION,
+                    )?,
+                )
+                .await;
                 Ok(None)
             }
             _ => Err(ReadingError::Message(format!(
@@ -662,10 +610,7 @@ impl PendingConnection {
                 let Some(profile) = self.gameprofile.clone() else {
                     return Ok(Some(PacketHandlerResult::Stop));
                 };
-                let config = self
-                    .config
-                    .clone()
-                    .unwrap_or_else(|| PlayerConfig::for_server(server));
+                let config = self.config.clone().unwrap_or_default();
                 self.connection_state.store(ConnectionState::Play);
                 if let Some(reason) = can_not_join(&profile, &self.address, server).await {
                     self.kick(reason).await;
@@ -723,7 +668,8 @@ impl PendingConnection {
         ) {
             self.config = Some(PlayerConfig {
                 locale: client_information.locale.to_string(),
-                view_distance: crate::net::client_view_distance(client_information.view_distance),
+                view_distance: NonZero::new(client_information.view_distance as u8)
+                    .unwrap_or(NonZero::<u8>::MIN),
                 chat_mode,
                 chat_colors: client_information.chat_colors,
                 skin_parts: client_information.skin_parts,
@@ -754,7 +700,7 @@ impl PendingConnection {
         server: &Server,
         packet: SConfigResourcePack,
     ) {
-        let resource_config = server.resource_pack.java();
+        let resource_config = &server.advanced_config.resource_pack.java;
         if resource_config.enabled {
             use pumpkin_protocol::java::server::config::ResourcePackResponseResult;
             match packet.response_result() {
@@ -799,17 +745,5 @@ impl PendingConnection {
             packet.key,
             packet.payload.as_ref().map(|p| p.len())
         );
-    }
-}
-
-/// Maps the connection state to the translator's.
-const fn native_state(state: ConnectionState) -> pumpkin_multiversion::JavaConnectionState {
-    use pumpkin_multiversion::JavaConnectionState as State;
-    match state {
-        ConnectionState::HandShake => State::Handshake,
-        ConnectionState::Status => State::Status,
-        ConnectionState::Login | ConnectionState::Transfer => State::Login,
-        ConnectionState::Config => State::Config,
-        ConnectionState::Play => State::Play,
     }
 }

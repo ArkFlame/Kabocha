@@ -2,10 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use pumpkin_data::attributes::Attributes;
-use pumpkin_data::biome::Biome;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::Sound;
-use pumpkin_data::tag::Taggable;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::Difficulty;
 use pumpkin_util::math::boundingbox::EntityDimensions;
@@ -15,6 +13,7 @@ use pumpkin_util::math::vector3::Vector3;
 use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::custom_sound::CustomSound;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
     ai::goal::Goal,
@@ -27,7 +26,6 @@ use crate::entity::{
         spawn::EntitySpawnReason,
     },
 };
-use crate::world::World;
 use pumpkin_util::random::RandomImpl;
 use rand::RngExt;
 
@@ -43,21 +41,6 @@ pub struct SlimeEntity {
     entity: Arc<MobEntity>,
     cube: CubeMobData,
     has_split: AtomicBool,
-}
-
-#[must_use]
-fn surface_slime_spawn_succeeds(
-    biome: &Biome,
-    y: i32,
-    spawn_chance: f32,
-    brightness: u8,
-    spawn_roll: f32,
-    brightness_roll: u8,
-) -> bool {
-    biome.has_tag(&pumpkin_data::tag::WorldgenBiome::MINECRAFT_ALLOWS_SURFACE_SLIME_SPAWNS)
-        && (51..=69).contains(&y)
-        && spawn_roll < spawn_chance
-        && brightness <= brightness_roll
 }
 
 impl SlimeEntity {
@@ -178,33 +161,38 @@ impl SlimeEntity {
 
     pub fn check_slime_spawn_rules(
         entity_type: &'static EntityType,
-        world: &World,
+        world: &dyn SpawnRuleLevel,
         pos: &BlockPos,
         reason: EntitySpawnReason,
     ) -> bool {
-        if world.level_info.load().difficulty == Difficulty::Peaceful {
+        if world.world().level_info.load().difficulty == Difficulty::Peaceful {
             return false;
         }
         if reason.is_spawner() {
             return MobEntity::check_mob_spawn_rules(entity_type, world, pos, reason);
         }
 
-        let mut rng = rand::rng();
-        let biome = world.get_biome(pos);
-        if surface_slime_spawn_succeeds(
-            biome,
-            pos.0.y,
-            world.surface_slime_spawn_chance(pos),
-            world.get_max_local_raw_brightness(pos),
-            rng.random(),
-            rng.random_range(0..8),
-        ) {
-            return true;
-        }
+        // Swamp/Surface Spawning
+        // TODO: fix
+        // let biome = world.get_biome(pos);
+        // if biome.has_tag(&pumpkin_data::tag::WorldgenBiome::MINECRAFT_ALLOWS_SURFACE_SLIME_SPAWNS)
+        //     && pos.0.y > 50
+        //     && pos.0.y < 70
+        // {
+        //     let time = world.level_time.lock().await.time_of_day;
+        //     let moon_phase = (time / 24000) % 8;
+        //     let surface_slime_spawn_chance = Self::get_spawn_chance(moon_phase);
+        //     let mut rng = rand::rng();
+        //     if rng.random::<f32>() < surface_slime_spawn_chance
+        //         && world.get_max_local_raw_brightness(pos) <= rng.random_range(0..8)
+        //     {
+        //         return true;
+        //     }
+        // }
 
         // Slime Chunk Spawning
         let chunk_pos = pos.chunk_position();
-        let world_seed = world.level.seed.0;
+        let world_seed = world.world().level.seed.0;
         let slime_seed = pumpkin_util::random::seed_slime_chunk(
             chunk_pos.x,
             chunk_pos.y,
@@ -213,6 +201,7 @@ impl SlimeEntity {
         );
         let mut slime_rand = pumpkin_util::random::legacy_rand::LegacyRand::from_seed(slime_seed);
 
+        let mut rng = rand::rng();
         if rng.random_range(0..10) == 0 && slime_rand.next_bounded_i32(10) == 0 && pos.0.y < 40 {
             return MobEntity::check_mob_spawn_rules(entity_type, world, pos, reason);
         }
@@ -273,6 +262,10 @@ impl CustomSound for SlimeEntity {
 }
 
 impl Mob for SlimeEntity {
+    fn is_monster_class(&self) -> bool {
+        false
+    }
+
     fn xp_reward(&self) -> u32 {
         u32::try_from(self.get_size()).unwrap_or(0)
     }
@@ -355,7 +348,7 @@ impl Mob for SlimeEntity {
                 .entity_dimension
                 .load()
                 .width;
-            let xz_offset = width / 2.0;
+            let xz_offset = width / 4.0;
 
             for i in 0..count {
                 let xd = ((i % 2) as f32 - 0.5) * xz_offset;
@@ -445,74 +438,6 @@ impl Goal for SlimeAttackGoal {
 mod tests {
     use super::*;
     use crate::entity::ai::test_support::world;
-
-    #[test]
-    fn surface_slime_spawn_rules_cover_biomes_height_light_and_moon_roll() {
-        assert!(surface_slime_spawn_succeeds(
-            &pumpkin_data::biome::Biome::SWAMP,
-            51,
-            0.5,
-            0,
-            0.49,
-            0,
-        ));
-        assert!(surface_slime_spawn_succeeds(
-            &pumpkin_data::biome::Biome::MANGROVE_SWAMP,
-            69,
-            0.5,
-            7,
-            0.49,
-            7,
-        ));
-        assert!(!surface_slime_spawn_succeeds(
-            &pumpkin_data::biome::Biome::SWAMP,
-            50,
-            0.5,
-            0,
-            0.0,
-            0,
-        ));
-        assert!(!surface_slime_spawn_succeeds(
-            &pumpkin_data::biome::Biome::SWAMP,
-            70,
-            0.5,
-            0,
-            0.0,
-            0,
-        ));
-        assert!(!surface_slime_spawn_succeeds(
-            &pumpkin_data::biome::Biome::PLAINS,
-            60,
-            0.5,
-            0,
-            0.0,
-            0,
-        ));
-        assert!(!surface_slime_spawn_succeeds(
-            &pumpkin_data::biome::Biome::SWAMP,
-            60,
-            0.5,
-            0,
-            0.5,
-            0,
-        ));
-        assert!(!surface_slime_spawn_succeeds(
-            &pumpkin_data::biome::Biome::SWAMP,
-            60,
-            0.5,
-            8,
-            0.0,
-            7,
-        ));
-        assert!(!surface_slime_spawn_succeeds(
-            &pumpkin_data::biome::Biome::SWAMP,
-            60,
-            0.0,
-            0,
-            0.0,
-            0,
-        ));
-    }
 
     #[tokio::test]
     async fn zero_speed_requests_are_consumed_as_movement_operations()

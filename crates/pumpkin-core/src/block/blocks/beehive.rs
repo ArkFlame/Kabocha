@@ -4,7 +4,7 @@ use crate::block::blocks::campfire::CampfireBlock;
 use crate::block::entities::beehive::BeehiveBlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, BrokenArgs, ExplodeArgs, GetComparatorOutputArgs,
+    BlockBehaviour, BlockMetadata, ExplodeArgs, GetComparatorOutputArgs,
     GetStateForNeighborUpdateArgs, OnPlaceArgs, PlacedArgs, UseWithItemArgs,
 };
 use crate::entity::item::ItemEntity;
@@ -22,7 +22,6 @@ use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::statistic::StatisticCategory;
 use pumpkin_data::{Block, BlockId, BlockState, BlockStateId};
 use pumpkin_inventory::screen_handler::InventoryPlayer;
-use pumpkin_util::GameMode;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::BlockFlags;
@@ -60,24 +59,10 @@ impl BeehiveBlock {
                 let anger_target = players[rng.random_range(0..players.len())].clone();
                 mob.set_mob_target(
                     Some(anger_target as Arc<dyn EntityBase>),
-                    TargetReason::ClosestPlayer,
+                    TargetReason::Angry,
                 );
             }
         }
-    }
-
-    fn hive_bee_count(world: &World, pos: &BlockPos) -> i32 {
-        let Some(entity) = world.get_block_entity(pos) else {
-            return 0;
-        };
-        let Some(beehive) = entity.as_any().downcast_ref::<BeehiveBlockEntity>() else {
-            return 0;
-        };
-        let bees = beehive
-            .bees
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        i32::try_from(bees.as_ref().map_or(0, Vec::len)).unwrap_or(i32::MAX)
     }
 
     fn shear_honeycomb(args: &UseWithItemArgs<'_>, state_id: BlockStateId) -> bool {
@@ -107,7 +92,7 @@ impl BeehiveBlock {
             cancelled: false,
         };
         if let Some(server) = args.world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
         }
         if event.cancelled {
             return false;
@@ -141,14 +126,14 @@ impl BeehiveBlock {
             cancelled: false,
         };
         if let Some(server) = args.world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
         }
         if event.cancelled {
             return false;
         }
 
-        // Vanilla `BeehiveBlock.useItemOn` calls `itemStack.shrink(1)` with no creative check.
-        args.item_stack.decrement(1);
+        args.item_stack
+            .decrement_unless_creative(args.player.gamemode.load(), 1);
         args.world.play_sound(
             Sound::ItemBottleFill,
             SoundCategory::Blocks,
@@ -206,8 +191,10 @@ impl BlockBehaviour for BeehiveBlock {
         let used_item_id = args.item_stack.item.id;
         let hive_emptied = if used_item_id == Item::SHEARS.id {
             Self::shear_honeycomb(&args, state_id)
+        } else if used_item_id == Item::GLASS_BOTTLE.id {
+            Self::collect_honey_bottle(&mut args)
         } else {
-            used_item_id == Item::GLASS_BOTTLE.id && Self::collect_honey_bottle(&mut args)
+            false
         };
 
         if !hive_emptied {
@@ -234,20 +221,6 @@ impl BlockBehaviour for BeehiveBlock {
         );
 
         BlockActionResult::Success
-    }
-
-    fn broken(&self, args: BrokenArgs<'_>) {
-        // Vanilla only runs playerDestroy for survival breaks.
-        if args.player.gamemode.load() == GameMode::Creative {
-            return;
-        }
-        // Vanilla BeehiveBlock.playerDestroy fires BEE_NEST_DESTROYED.
-        args.player.trigger_advancement(
-            crate::entity::player::advancement::trigger::AdvancementTrigger::BeeNestDestroyed {
-                block_id: format!("minecraft:{}", args.block.name),
-                num_bees_inside: Self::hive_bee_count(args.world, args.position),
-            },
-        );
     }
 
     fn explode(&self, args: ExplodeArgs<'_>) {

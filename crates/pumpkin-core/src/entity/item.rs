@@ -40,8 +40,6 @@ pub struct ItemEntity {
     /// Vanilla `ItemEntity.age`, NBT `Age` as a short.
     item_age: AtomicI32,
     thrower: crossbeam::atomic::AtomicCell<Option<uuid::Uuid>>,
-    // Vanilla ItemEntity.target ("Owner" NBT): the player allowed to pick this item up.
-    target: crossbeam::atomic::AtomicCell<Option<uuid::Uuid>>,
     // These cannot be atomic values because we mutate their state based on what they are; we run
     // into the ABA problem
     item_stack: Mutex<ItemStack>,
@@ -120,7 +118,6 @@ impl ItemEntity {
             item_stack: Mutex::new(item_stack),
             item_age: AtomicI32::new(0),
             thrower: crossbeam::atomic::AtomicCell::new(None),
-            target: crossbeam::atomic::AtomicCell::new(None),
             pickup_delay: AtomicI32::new(i32::from(Self::DEFAULT_PICKUP_DELAY)),
             health: AtomicF32::new(5.0),
             merge_reserved: AtomicBool::new(false),
@@ -143,7 +140,6 @@ impl ItemEntity {
             item_stack: Mutex::new(item_stack),
             item_age: AtomicI32::new(0),
             thrower: crossbeam::atomic::AtomicCell::new(None),
-            target: crossbeam::atomic::AtomicCell::new(None),
             pickup_delay: AtomicI32::new(i32::from(pickup_delay)),
             health: AtomicF32::new(5.0),
             merge_reserved: AtomicBool::new(false),
@@ -158,7 +154,6 @@ impl ItemEntity {
             item_stack: Mutex::new(ItemStack::new(1, &pumpkin_data::item::Item::AIR)),
             item_age: AtomicI32::new(0),
             thrower: crossbeam::atomic::AtomicCell::new(None),
-            target: crossbeam::atomic::AtomicCell::new(None),
             pickup_delay: AtomicI32::new(0),
             health: AtomicF32::new(5.0),
             merge_reserved: AtomicBool::new(false),
@@ -177,20 +172,6 @@ impl ItemEntity {
         self.thrower.load()
     }
 
-    /// Vanilla `ItemEntity.setTarget`: `Owner` NBT restricts pickup to this player.
-    pub fn set_target(&self, uuid: uuid::Uuid) {
-        self.target.store(Some(uuid));
-    }
-
-    pub fn get_target(&self) -> Option<uuid::Uuid> {
-        self.target.load()
-    }
-
-    /// Vanilla `ItemEntity.playerTouch`: an `Owner` target may only pick up its own items.
-    fn target_allows_pickup(target: Option<uuid::Uuid>, player: uuid::Uuid) -> bool {
-        target.is_none_or(|owner| owner == player)
-    }
-
     pub fn get_pickup_delay(&self) -> u8 {
         self.pickup_delay
             .load(Ordering::Relaxed)
@@ -200,14 +181,6 @@ impl ItemEntity {
     pub fn set_pickup_delay(&self, pickup_delay: u8) {
         self.pickup_delay
             .store(i32::from(pickup_delay), Ordering::Relaxed);
-    }
-
-    /// Vanilla `ItemEntity.makeFakeItem`: `setNeverPickUp` plus `age = despawnRate - 1`.
-    /// The one-tick, never-pickable entity exists only so the client animates a pickup.
-    pub fn make_fake_item(&self) {
-        self.pickup_delay
-            .store(INFINITE_PICKUP_DELAY, Ordering::Relaxed);
-        self.item_age.store(LIFETIME - 1, Ordering::Relaxed);
     }
 
     pub const fn get_entity(&self) -> &Entity {
@@ -323,11 +296,6 @@ impl ItemEntity {
         let Some(_reservation) = ItemMergeReservation::acquire(low, high) else {
             return;
         };
-
-        // Vanilla `ItemEntity.tryToMerge`: only items with the same `Owner` target merge.
-        if self.target.load() != other.target.load() {
-            return;
-        }
 
         let (expected_low, expected_high, target_is_self) = {
             let low_stack = low
@@ -463,8 +431,7 @@ impl ItemEntity {
             contents
         };
 
-        // Vanilla spills via ItemUtils.onContainerDestroyed / Containers.dropItemStack, which
-        // spawn a plain ItemEntity with no default pickup delay, so contents are pickupable at once.
+        // no pickup delay.
         let pos = self.entity.pos.load();
         for item in contents.into_iter().filter(|item| !item.is_empty()) {
             let spilled = Self::new(Entity::new(world.clone(), pos, &EntityType::ITEM), item);
@@ -630,7 +597,7 @@ impl ItemEntity {
 
         // Vanilla runs `updateFluidInteraction` again here, but the fluid damage only
         // comes from the block effects, so it must not be applied a second time.
-        let in_fluid = !entity.update_fluid_interaction(caller, true).is_empty();
+        let in_fluid = !entity.update_fluid_interaction(caller).is_empty();
 
         if in_fluid || entity.velocity.load().sub(&original_velo).length_squared() > 0.01 {
             entity.velocity_dirty.store(true, Ordering::SeqCst);
@@ -733,9 +700,14 @@ impl EntityBase for ItemEntity {
         pitch: Option<f32>,
         world: Arc<World>,
     ) {
-        self.entity.teleport(position, yaw, pitch, &world);
-        // Vanilla `ItemEntity.teleport`: merge at the destination, if the item lives in that world.
-        if Arc::ptr_eq(&self.entity.world.load(), &world) {
+        if let Some(transferred) = self
+            .entity
+            .teleport_and_return(position, yaw, pitch, &world)
+        {
+            if let Some(new_item) = transferred.cast_any().downcast_ref::<Self>() {
+                new_item.merge_with_neighbours();
+            }
+        } else if Arc::ptr_eq(&self.entity.world.load(), &world) {
             self.merge_with_neighbours();
         }
     }
@@ -784,6 +756,7 @@ impl EntityBase for ItemEntity {
 
         let damage = match world.plugin_event(|| {
             crate::plugin::api::events::entity::entity_damage::EntityDamageEvent::new(
+                world.clone(),
                 entity.entity_id,
                 damage_type,
                 amount,
@@ -823,11 +796,8 @@ impl EntityBase for ItemEntity {
     }
 
     fn on_player_collision(&self, player: &Arc<Player>) {
-        // Vanilla `ItemEntity.playerTouch`: pickup needs `pickupDelay == 0`, and a `target` (the `Owner`
-        // NBT) admits only that player. The thrower is no gate, only the advancement uses it.
-        if self.pickup_delay.load(Ordering::Relaxed) != 0
-            || !Self::target_allows_pickup(self.target.load(), player.gameprofile.id)
-        {
+        // Vanilla `playerTouch`: pickup only when `pickupDelay == 0`.
+        if self.pickup_delay.load(Ordering::Relaxed) != 0 {
             return;
         }
 
@@ -908,15 +878,6 @@ impl EntityBase for ItemEntity {
                 );
             }
 
-            // Vanilla `Player.take`: pickup sound only when something was actually taken.
-            if amount_picked_up > 0 {
-                player.play_entity_sound(
-                    pumpkin_data::sound::Sound::EntityItemPickup,
-                    0.2,
-                    (rand::random::<f32>() - rand::random::<f32>()).mul_add(0.7, 1.0) * 2.0,
-                );
-            }
-
             player
                 .living_entity
                 .send_pickup_animation(&self.entity, amount_picked_up.into());
@@ -976,14 +937,10 @@ impl EntityBase for ItemEntity {
         if let Some(thrower) = self.thrower.load() {
             nbt.put_uuid("Thrower", thrower);
         }
-        if let Some(target) = self.target.load() {
-            nbt.put_uuid("Owner", target);
-        }
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
         self.thrower.store(nbt.get_uuid("Thrower"));
-        self.target.store(nbt.get_uuid("Owner"));
         // Restore the item stack from the "Item" compound
         if let Some(item_compound) = nbt.get_compound("Item")
             && let Some(stack) = ItemStack::read_item_stack(item_compound)
@@ -1121,15 +1078,6 @@ mod tests {
         let mut tagged = plain.clone();
         tagged.set_data_component(CustomDataImpl::new(data));
         assert!(!ItemEntity::are_mergeable(&plain, &tagged));
-    }
-
-    #[test]
-    fn target_gate_matches_vanilla_player_touch() {
-        let owner = uuid::Uuid::from_u128(1);
-        let other = uuid::Uuid::from_u128(2);
-        assert!(ItemEntity::target_allows_pickup(None, other));
-        assert!(ItemEntity::target_allows_pickup(Some(owner), owner));
-        assert!(!ItemEntity::target_allows_pickup(Some(owner), other));
     }
 
     #[test]

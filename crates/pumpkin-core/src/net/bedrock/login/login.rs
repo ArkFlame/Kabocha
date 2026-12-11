@@ -80,6 +80,7 @@ impl BedrockClient {
 
         let bedrock_config = &server.advanced_config.networking.bedrock;
         let name = build_username(
+            // Can happen in self-signed / logged out clients
             if player_data.display_name.is_empty() {
                 &client_data.third_party_name
             } else {
@@ -130,7 +131,7 @@ impl BedrockClient {
         }
 
         self.enqueue_client_packet(&CPlayStatus::LoginSuccess).await;
-        let br_config = server.resource_pack.bedrock();
+        let br_config = &server.advanced_config.resource_pack.bedrock;
 
         let mut entries = Vec::new();
         if br_config.enabled {
@@ -259,10 +260,7 @@ impl BedrockClient {
                 kick_message: TextComponent::text("Disconnected"),
                 cancelled: false,
             };
-        server
-            .plugin_manager
-            .fire(server, &mut pre_login_event)
-            .await;
+        pre_login_event = server.plugin_manager.fire(server, pre_login_event).await;
         if pre_login_event.cancelled {
             self.kick(
                 DisconnectReason::Kicked,

@@ -38,7 +38,7 @@ impl BlockBehaviour for AmethystBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = AmethystClusterLikeProperties::from_state_id(args.block.default_state.id);
         props.facing = args.direction.opposite().to_facing();
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
 
@@ -60,7 +60,7 @@ impl BlockBehaviour for AmethystBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

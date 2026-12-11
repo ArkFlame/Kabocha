@@ -1,19 +1,28 @@
 use std::sync::Arc;
 
 use pumpkin_data::{
-    Block, BlockDirection, BlockId, BlockStateId, block_properties::WallTorchLikeProperties,
-    entity::EntityType, world::WorldEvent,
+    Block, BlockDirection, BlockId, BlockStateId,
+    block_properties::WallTorchLikeProperties,
+    block_transformer::get_unwaxed,
+    entity::EntityType,
+    tag::{self, Taggable},
+    world::WorldEvent,
 };
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 use pumpkin_world::world::BlockFlags;
 
 use crate::{
-    block::{BlockBehaviour, BlockMetadata, OnPlaceArgs, PlacedArgs},
+    block::{
+        BlockBehaviour, BlockMetadata, OnPlaceArgs, PlacedArgs,
+        blocks::{
+            chests::CopperChestBlock,
+            weathering_copper::{self, WeatherState},
+        },
+    },
     entity::{
         Entity, EntityBase,
         passive::{
-            copper_golem::{CopperGolemEntity, WeatherState},
-            iron_golem::IronGolemEntity,
+            copper_golem::CopperGolemEntity, iron_golem::IronGolemEntity,
             snow_golem::SnowGolemEntity,
         },
     },
@@ -24,6 +33,8 @@ const SNOW_GOLEM_BASE: [&str; 3] = [" ", "#", "#"];
 const SNOW_GOLEM_FULL: [&str; 3] = ["^", "#", "#"];
 const IRON_GOLEM_BASE: [&str; 3] = ["~ ~", "###", "~#~"];
 const IRON_GOLEM_FULL: [&str; 3] = ["~^~", "###", "~#~"];
+const COPPER_GOLEM_BASE: [&str; 2] = [" ", "#"];
+const COPPER_GOLEM_FULL: [&str; 2] = ["^", "#"];
 
 pub struct GolemPattern {
     entity_type: &'static EntityType,
@@ -54,6 +65,9 @@ fn cell_matches(cell: u8, world: &World, pos: &BlockPos, entity_type: &EntityTyp
         }
         b'#' if entity_type == &EntityType::SNOW_GOLEM => {
             world.get_block(pos) == &Block::SNOW_BLOCK
+        }
+        b'#' if entity_type == &EntityType::COPPER_GOLEM => {
+            world.get_block(pos).has_tag(&tag::Block::MINECRAFT_COPPER)
         }
         b'#' => world.get_block(pos) == &Block::IRON_BLOCK,
         b'~' => world.get_block_state(pos).is_air(),
@@ -105,97 +119,25 @@ fn find_pattern(
     None
 }
 
-struct CopperGolemPattern {
-    pumpkin: BlockPos,
-    copper: BlockPos,
-}
-
-fn find_copper_golem_pattern(world: &World, origin: &BlockPos) -> Option<CopperGolemPattern> {
-    let requires_pumpkin = is_pumpkin(world.get_block(origin));
-    // BlockPattern.find scans a 2x2x2 cube, X first, then forward/up orientations.
-    for z in 0..=1 {
-        for y in 0..=1 {
-            for x in 0..=1 {
-                let pumpkin = origin.offset(Vector3::new(x, y, z));
-                if requires_pumpkin && !is_pumpkin(world.get_block(&pumpkin)) {
-                    continue;
-                }
-                for direction in [
-                    BlockDirection::South,
-                    BlockDirection::North,
-                    BlockDirection::East,
-                    BlockDirection::West,
-                    BlockDirection::Up,
-                    BlockDirection::Down,
-                ] {
-                    let copper = pumpkin.offset(direction.to_offset());
-                    let body = world.get_block(&copper);
-                    if body.id.has_tag(pumpkin_data::tag::Block::MINECRAFT_COPPER) {
-                        return Some(CopperGolemPattern { pumpkin, copper });
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_pumpkin(block: &Block) -> bool {
-    block == &Block::CARVED_PUMPKIN || block == &Block::JACK_O_LANTERN
-}
-
-fn spawn_copper_golem(world: &Arc<World>, pattern: &CopperGolemPattern) {
-    let (pumpkin, copper) = (&pattern.pumpkin, &pattern.copper);
-    let (pumpkin_block, pumpkin_state) = world.get_block_and_state(pumpkin);
-    if !is_pumpkin(pumpkin_block) {
-        return;
-    }
-    let (body, copper_state) = world.get_block_and_state_id(copper);
-    let facing = WallTorchLikeProperties::from_state_id(pumpkin_state.id).facing;
-    let position = pumpkin.to_f64().add_raw(0.0, 0.05, 0.0);
-    let golem = CopperGolemEntity::new(Entity::new(
-        world.clone(),
-        position,
-        &EntityType::COPPER_GOLEM,
-    ));
-    let weather_state = match body.id {
-        BlockId::EXPOSED_COPPER | BlockId::WAXED_EXPOSED_COPPER => WeatherState::Exposed,
-        BlockId::WEATHERED_COPPER | BlockId::WAXED_WEATHERED_COPPER => WeatherState::Weathered,
-        BlockId::OXIDIZED_COPPER | BlockId::WAXED_OXIDIZED_COPPER => WeatherState::Oxidized,
-        _ => WeatherState::Unaffected,
-    };
-    golem.set_weather_state(weather_state);
-    if !world.spawn_entity(golem.clone()) {
-        return;
-    }
-    for (position, state) in [(pumpkin, pumpkin_state.id), (copper, copper_state)] {
-        world.set_block_state(
-            position,
-            Block::AIR.default_state.id,
-            BlockFlags::NOTIFY_LISTENERS,
-        );
-        world.sync_world_event(
-            WorldEvent::ParticlesDestroyBlock,
-            *position,
-            i32::from(state.as_u16()),
-        );
-    }
-    for position in [pumpkin, copper] {
-        world.update_neighbors_at(position, &Block::AIR, None);
-    }
-    let chest_state =
-        super::chests::CopperChestBlock::get_from_copper_block(body, facing, world, copper);
-    world.set_block_state(copper, chest_state, BlockFlags::NOTIFY_LISTENERS);
-    golem.play_spawn_sound();
-}
-
 #[must_use]
 pub fn can_spawn_golem(world: &World, top_pos: &BlockPos) -> bool {
     find_pattern(world, top_pos, &EntityType::SNOW_GOLEM, &SNOW_GOLEM_BASE).is_some()
         || find_pattern(world, top_pos, &EntityType::IRON_GOLEM, &IRON_GOLEM_BASE).is_some()
+        || find_pattern(
+            world,
+            top_pos,
+            &EntityType::COPPER_GOLEM,
+            &COPPER_GOLEM_BASE,
+        )
+        .is_some()
 }
 
-fn try_spawn_golem(world: &Arc<World>, top_pos: &BlockPos) -> bool {
+fn weather_state_from_copper_block(block: &'static Block) -> WeatherState {
+    let unwaxed = get_unwaxed(block.id).map_or(block, BlockId::to_block);
+    weathering_copper::get_weather_state(unwaxed).unwrap_or(WeatherState::Unaffected)
+}
+
+fn try_spawn_golem(world: &Arc<World>, top_pos: &BlockPos) {
     if let Some(pattern) = find_pattern(world, top_pos, &EntityType::SNOW_GOLEM, &SNOW_GOLEM_FULL) {
         let spawn_pos = pattern.block_pos(0, 2);
         let golem = SnowGolemEntity::new(Entity::new(
@@ -204,7 +146,7 @@ fn try_spawn_golem(world: &Arc<World>, top_pos: &BlockPos) -> bool {
             &EntityType::SNOW_GOLEM,
         ));
         spawn_golem_in_world(world, &pattern, &(golem as Arc<dyn EntityBase>), spawn_pos);
-        return true;
+        return;
     }
     if let Some(pattern) = find_pattern(world, top_pos, &EntityType::IRON_GOLEM, &IRON_GOLEM_FULL) {
         let spawn_pos = pattern.block_pos(1, 2);
@@ -215,58 +157,83 @@ fn try_spawn_golem(world: &Arc<World>, top_pos: &BlockPos) -> bool {
         ));
         golem.set_player_created(true);
         spawn_golem_in_world(world, &pattern, &(golem as Arc<dyn EntityBase>), spawn_pos);
-        return true;
+        return;
     }
-    false
+    if let Some(pattern) = find_pattern(
+        world,
+        top_pos,
+        &EntityType::COPPER_GOLEM,
+        &COPPER_GOLEM_FULL,
+    ) {
+        let pumpkin_pos = pattern.block_pos(0, 0);
+        let copper_pos = pattern.block_pos(0, 1);
+        let pumpkin_state_id = world.get_block_state_id(&pumpkin_pos);
+        let copper_block = world.get_block(&copper_pos);
+        let facing = WallTorchLikeProperties::from_state_id(pumpkin_state_id).facing;
+        let weather_state = weather_state_from_copper_block(copper_block);
+
+        let golem = CopperGolemEntity::new(Entity::new(
+            world.clone(),
+            Vector3::default(),
+            &EntityType::COPPER_GOLEM,
+        ));
+        let golem_entity: Arc<dyn EntityBase> = golem.clone();
+        if spawn_golem_in_world(world, &pattern, &golem_entity, pumpkin_pos) {
+            CopperChestBlock::place_from_copper_block(world, &copper_pos, copper_block, facing);
+            golem.spawn(weather_state);
+        }
+    }
 }
 
+/// Clears the pattern and spawns `golem`, `false` when a plugin cancels the spawn.
 fn spawn_golem_in_world(
     world: &Arc<World>,
     pattern: &GolemPattern,
     golem: &Arc<dyn EntityBase>,
     spawn_pos: BlockPos,
-) {
-    for pos in pattern.cells() {
-        let state_id = world.get_block_state_id(&pos);
+) -> bool {
+    let cells: Vec<(BlockPos, BlockStateId)> = pattern
+        .cells()
+        .map(|pos| (pos, world.get_block_state_id(&pos)))
+        .collect();
+    for (pos, _) in &cells {
         world.set_block_state(
-            &pos,
+            pos,
             Block::AIR.default_state.id,
             BlockFlags::NOTIFY_LISTENERS,
-        );
-        world.sync_world_event(
-            WorldEvent::ParticlesDestroyBlock,
-            pos,
-            i32::from(state_id.as_u16()),
         );
     }
 
     let entity = golem.get_entity();
-    let spawn_center = Vector3::new(
+    entity.set_pos(Vector3::new(
         f64::from(spawn_pos.0.x) + 0.5,
         f64::from(spawn_pos.0.y) + 0.05,
         f64::from(spawn_pos.0.z) + 0.5,
-    );
-    entity.set_pos(spawn_center);
-    world.spawn_entity(golem.clone());
+    ));
+    if !world.spawn_entity(golem.clone()) {
+        return false;
+    }
+    for (pos, state_id) in &cells {
+        world.sync_world_event(
+            WorldEvent::ParticlesDestroyBlock,
+            *pos,
+            i32::from(state_id.as_u16()),
+        );
+    }
 
     let entity_type = format!("minecraft:{}", pattern.entity_type.resource_name);
     for player in world.get_players_at_box(&entity.bounding_box.load().expand_all(5.0)) {
         player.trigger_advancement(
             crate::entity::player::advancement::trigger::AdvancementTrigger::SummonedEntity {
                 entity_type: entity_type.clone(),
-                distance: Some(
-                    crate::entity::player::advancement::predicate::EntityDistance::between(
-                        player.position(),
-                        spawn_center,
-                    ),
-                ),
             },
         );
     }
 
-    for pos in pattern.cells() {
-        world.update_neighbors(&pos, None);
+    for (pos, _) in &cells {
+        world.update_neighbors(pos, None);
     }
+    true
 }
 
 pub struct CarvedPumpkinBlock;
@@ -293,10 +260,6 @@ impl BlockBehaviour for CarvedPumpkinBlock {
         if Block::from_state_id(args.old_state_id) == args.block {
             return;
         }
-        if !try_spawn_golem(args.world, args.position)
-            && let Some(pattern) = find_copper_golem_pattern(args.world, args.position)
-        {
-            spawn_copper_golem(args.world, &pattern);
-        }
+        try_spawn_golem(args.world, args.position);
     }
 }

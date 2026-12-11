@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::block::blocks::carved_pumpkin::can_spawn_golem;
 use crate::block::blocks::redstone::block_receives_redstone_power;
+use crate::block::blocks::redstone::rails::rails_tag_shape;
 use crate::block::blocks::tnt::TNTBlock;
 use crate::block::blocks::wither_skull::find_wither_pattern;
 use crate::block::registry::BlockActionResult;
@@ -18,7 +19,7 @@ use crate::entity::item::ItemEntity;
 use crate::entity::mob::Mob;
 use crate::entity::mob::sulfur_cube::{SulfurCubeEntity, is_swallowable_item};
 use crate::entity::passive::abstract_horse::try_equip_dispenser_chest;
-use crate::entity::passive::armadillo::ArmadilloEntity;
+use crate::entity::passive::armadillo::{ArmadilloEntity, BRUSH_DURABILITY_COST};
 use crate::entity::projectile::ThrownItemEntity;
 use crate::entity::projectile::arrow::{ArrowEntity, ArrowPickup};
 use crate::entity::projectile::egg::EggEntity;
@@ -32,27 +33,24 @@ use crate::entity::projectile::wind_charge::{WIND_CHARGE_GRAVITY, WindChargeEnti
 use crate::entity::tnt::TNTEntity;
 use crate::entity::r#type::from_type;
 use crate::entity::vehicle::boat::BoatEntity;
-use crate::entity::vehicle::minecart::MinecartEntity;
+use crate::entity::vehicle::minecart::{AbstractMinecart, MinecartType};
 use crate::entity::{Entity, EntityBase};
 use crate::item::ItemMetadata;
 use crate::item::items::boat::BoatItem;
 use crate::item::items::bone_meal::BoneMealItem;
 use crate::item::items::bucket::{
-    FilledBucketItem, dispense_filled_bucket_at, should_evaporate_in_nether, try_pickup_fluid_at,
+    FilledBucketItem, dispense_filled_bucket_at, try_pickup_fluid_at,
 };
 use crate::item::items::honeycomb::try_wax_block;
 use crate::item::items::ignite::ignition::Ignition;
-use crate::item::items::minecart::MinecartItem;
 use crate::item::items::spawn_egg::prepare_egg_mob;
 use crate::plugin::api::events::block::block_shear_entity::BlockShearEntityEvent;
 use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason;
 use crate::world::World;
-use pumpkin_util::math::boundingbox::BoundingBox;
 
 use crate::block::entities::dispenser::DispenserBlockEntity;
 use pumpkin_data::block_properties::{
-    BeeNestLikeProperties, BlockProperties, EndRodLikeProperties, Facing,
-    PoweredRailLikeProperties, RailLikeProperties, RespawnAnchorLikeProperties,
+    BeeNestLikeProperties, EndRodLikeProperties, Facing, RespawnAnchorLikeProperties,
     SkeletonSkullLikeProperties,
 };
 use pumpkin_data::data_component::DataComponent;
@@ -76,7 +74,7 @@ use pumpkin_inventory::screen_handler::{
     InventoryPlayer, ScreenHandlerFactory, SharedScreenHandler,
 };
 use pumpkin_macros::pumpkin_block;
-use pumpkin_util::math::boundingbox::EntityDimensions;
+use pumpkin_util::math::boundingbox::{BoundingBox, EntityDimensions};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::math::wrap_degrees;
@@ -233,24 +231,44 @@ impl BlockBehaviour for DispenserBlock {
         let powered = block_receives_redstone_power(args.world, args.position)
             || block_receives_redstone_power(args.world, &args.position.up());
 
-        let mut props =
-            DispenserLikeProperties::from_state_id(args.world.get_block_state(args.position).id);
+        let state_id = args.world.get_block_state(args.position).id;
+        let mut props = DispenserLikeProperties::from_state_id(state_id);
+
+        if powered == props.triggered {
+            return;
+        }
+        let Some(powered) = crate::block::blocks::redstone::fire_block_redstone_event(
+            args.world,
+            *args.position,
+            state_id,
+            props.triggered,
+            powered,
+        ) else {
+            return;
+        };
 
         if powered && !props.triggered {
-            args.world
-                .schedule_block_tick(args.block, *args.position, 4, TickPriority::Normal);
             props.triggered = true;
-            args.world.set_block_state(
-                args.position,
-                props.to_state_id(args.block),
-                BlockFlags::NOTIFY_LISTENERS,
-            );
+            if args
+                .world
+                .set_block_state_if(
+                    args.position,
+                    props.to_state_id(args.block),
+                    BlockFlags::NOTIFY_LISTENERS,
+                    |current| current == state_id,
+                )
+                .is_some()
+            {
+                args.world
+                    .schedule_block_tick(args.block, *args.position, 4, TickPriority::Normal);
+            }
         } else if !powered && props.triggered {
             props.triggered = false;
-            args.world.set_block_state(
+            args.world.set_block_state_if(
                 args.position,
                 props.to_state_id(args.block),
                 BlockFlags::NOTIFY_LISTENERS,
+                |current| current == state_id,
             );
         }
     }
@@ -306,7 +324,7 @@ impl DispenserBlock {
             item.item.registry_key.to_string(),
         );
         if let Some(server) = ctx.world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
         }
         if event.cancelled {
             ctx.world
@@ -326,9 +344,9 @@ impl DispenserBlock {
             if !Self::dispense_boat(ctx, item) {
                 Self::drop_item(ctx, item);
             }
-        } else if MinecartItem::ids().contains(&item.item.id) {
+        } else if let Some(kind) = MinecartType::from_item(item.item) {
             // Minecarts
-            if !Self::dispense_minecart(ctx, item) {
+            if !Self::dispense_minecart(ctx, item, kind) {
                 Self::drop_item(ctx, item);
             }
         } else if item.item.id == Item::ARMOR_STAND.id {
@@ -525,19 +543,14 @@ impl DispenserBlock {
 
     fn dispense_boat(ctx: &DispenseContext<'_>, item: &mut ItemStack) -> bool {
         let target = Self::target_position(ctx);
-        // Vanilla `BoatDispenseItemBehavior` tests `getFluidState(pos).is(FluidTags.WATER)`.
-        // The tag is on the fluid, so flowing water passes just like a source block.
-        let is_water = |pos: &BlockPos| {
-            let (fluid, _state) = ctx.world.get_fluid_and_fluid_state(pos);
-            fluid.has_tag(&tag::Fluid::MINECRAFT_WATER)
-        };
+        let is_water = |id: u16| Fluid::same_fluid_type(id, Fluid::WATER.id);
 
-        // Vanilla `BoatDispenseItemBehavior`: spawn just outside the dispenser,
-        // one block higher when the block in front is water.
-        let y_offset = if is_water(&target) {
-            1.0
-        } else if ctx.world.get_block_state(&target).is_air() && is_water(&target.down()) {
-            0.0
+        let spawn_pos = if is_water(ctx.world.get_fluid(&target).id) {
+            target.to_f64()
+        } else if ctx.world.get_block_state(&target).is_air()
+            && is_water(ctx.world.get_fluid(&target.down()).id)
+        {
+            target.down().to_f64()
         } else {
             return false;
         };
@@ -548,15 +561,12 @@ impl DispenserBlock {
             entity_type.dimension[1],
             entity_type.eye_height,
         );
-        let center = ctx.position.to_centered_f64();
-        let facing = to_normal(ctx.facing);
-        let just_outside = 0.5625 + f64::from(dimensions.width) / 2.0;
-        let spawn_pos = Vector3::new(
-            facing.x.mul_add(just_outside, center.x),
-            facing.y.mul_add(1.125, center.y) + y_offset,
-            facing.z.mul_add(just_outside, center.z),
-        );
+        if !Self::has_room_for(ctx, spawn_pos, &dimensions) {
+            return false;
+        }
+
         let dispensed = item.split(1);
+        let facing = to_normal(ctx.facing);
         let entity = Entity::new(ctx.world.clone(), spawn_pos, entity_type);
         entity.set_rotation(facing.x.atan2(facing.z) as f32 * 57.295_776, 0.0);
         let boat = Arc::new(BoatEntity::new(entity));
@@ -646,26 +656,9 @@ impl DispenserBlock {
             return;
         };
 
-        let target = Self::target_position(ctx);
-        // Vanilla `EntityType.create` centres the entity in the target block and,
-        // unless the dispenser faces up, places it one block above it.
-        let y = if ctx.facing == Facing::Up {
-            f64::from(target.0.y)
-        } else {
-            f64::from(target.0.y) + 1.0
-        };
-        let spawn_pos = Vector3::new(f64::from(target.0.x) + 0.5, y, f64::from(target.0.z) + 0.5);
+        let spawn_pos = Self::target_position(ctx).to_f64();
 
         let mob = from_type(entity_type, spawn_pos, ctx.world, Uuid::new_v4());
-        // Vanilla `EntityType.getYOffset` lowers the mob out of block collision overhead.
-        let entity = mob.get_entity();
-        let bounds = entity.bounding_box.load();
-        let (overhead, _) = ctx.world.get_block_collisions(bounds, mob.as_ref());
-        let drop = ceiling_clearance_offset(&bounds, &overhead);
-        if drop > 0.0 {
-            entity.move_pos(Vector3::new(0.0, -drop, 0.0));
-        }
-        let spawn_pos = entity.pos.load();
         let yaw = wrap_degrees(rng().random::<f32>() * 360.0) % 360.0;
         mob.get_entity().set_rotation(yaw, 0.0);
         // A dispenser has no acting player, matching vanilla's null `user` for this source.
@@ -677,22 +670,16 @@ impl DispenserBlock {
             None,
         );
 
-        // Vanilla SpawnEggItemBehavior keeps the egg when nothing spawned, and the
-        // dispenser plays the fail click instead of the dispense sound.
+        // Vanilla SpawnEggItemBehavior keeps the egg when nothing spawned.
         if ctx
             .world
             .spawn_creature(mob, CreatureSpawnReason::DispenseEgg, None)
         {
             item.decrement(1);
-            // Vanilla `EntityType.spawn` emits ENTITY_PLACE at the spawned entity's position.
-            ctx.world
-                .emit_game_event(GameEvent::EntityPlace.name(), spawn_pos);
-            ctx.world
-                .sync_world_event(WorldEvent::SoundDispenserDispense, *ctx.position, 0);
-        } else {
-            ctx.world
-                .sync_world_event(WorldEvent::SoundDispenserFail, *ctx.position, 0);
         }
+
+        ctx.world
+            .sync_world_event(WorldEvent::SoundDispenserDispense, *ctx.position, 0);
     }
 
     fn dispense_snowball(ctx: &DispenseContext<'_>, item: &mut ItemStack) {
@@ -869,7 +856,7 @@ impl DispenserBlock {
         item: &mut ItemStack,
     ) {
         let front = Self::target_position(ctx);
-        let Some(filled) = try_pickup_fluid_at(ctx.world, front, |_, _| true) else {
+        let Some(filled) = try_pickup_fluid_at(ctx.world, front) else {
             Self::drop_item(ctx, item);
             return;
         };
@@ -878,8 +865,7 @@ impl DispenserBlock {
         Self::play_dispense_effects(ctx, WorldEvent::SoundDispenserDispense);
     }
 
-    /// Inserts `stack` like vanilla `DispenserBlockEntity.insertItem`: merge into matching
-    /// stacks with room, then fill empty slots. Returns the part that did not fit.
+    /// Places `stack` into the first empty slot, returning it back if every slot is occupied.
     /// The slot currently being dispensed from still holds its pre-dispense stack, so it is
     /// never considered free.
     fn add_to_first_free_slot(
@@ -890,24 +876,11 @@ impl DispenserBlock {
             .items
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stack = stack;
         for slot in items.iter_mut() {
             if slot.is_empty() {
                 *slot = stack;
                 dispenser.mark_dirty();
                 return None;
-            }
-            if slot.are_items_and_components_equal(&stack) {
-                let room = slot.get_max_stack_size().saturating_sub(slot.item_count);
-                if room > 0 {
-                    let moved = room.min(stack.item_count);
-                    slot.item_count += moved;
-                    stack.item_count -= moved;
-                    dispenser.mark_dirty();
-                    if stack.is_empty() {
-                        return None;
-                    }
-                }
             }
         }
         Some(stack)
@@ -918,25 +891,6 @@ impl DispenserBlock {
         dispenser: &DispenserBlockEntity,
         item: &mut ItemStack,
     ) {
-        let front = Self::target_position(ctx);
-        if !should_evaporate_in_nether(item.item, ctx.world) {
-            let front_state = ctx.world.get_block_state(&front);
-            if front_state.replaceable() {
-                if !front_state.is_air()
-                    && ctx
-                        .world
-                        .break_block(&front, None, BlockFlags::NOTIFY_ALL)
-                        .is_none()
-                {
-                    return;
-                }
-                ctx.world.set_block_state(
-                    &front,
-                    Block::AIR.default_state.id,
-                    BlockFlags::NOTIFY_ALL,
-                );
-            }
-        }
         if dispense_filled_bucket_at(
             ctx.world,
             *ctx.position,
@@ -981,7 +935,6 @@ impl DispenserBlock {
                 front,
                 front,
                 front_block,
-                ctx.facing.to_block_direction(),
             )
         };
 
@@ -1017,7 +970,7 @@ impl DispenserBlock {
                 continue;
             };
             if armadillo.brush_off_scute(None, item) {
-                let _ = item.damage_item(16);
+                let _ = item.damage_item(BRUSH_DURABILITY_COST);
                 Self::play_dispense_effects(ctx, WorldEvent::SoundDispenserDispense);
                 return;
             }
@@ -1041,40 +994,32 @@ impl DispenserBlock {
         let front = Self::target_position(ctx);
         let front_block = ctx.world.get_block(&front);
 
-        if try_wax_block(ctx.world, front, front_block) {
+        if try_wax_block(ctx.world, None, front, front_block) {
             item.decrement(1);
-            ctx.world
-                .sync_world_event(WorldEvent::ParticlesWaxOn, front, 0);
             Self::play_dispense_effects(ctx, WorldEvent::SoundDispenserDispense);
         } else {
             Self::drop_item(ctx, item);
         }
     }
 
-    fn dispense_minecart(ctx: &DispenseContext<'_>, item: &mut ItemStack) -> bool {
-        fn rail_is_ascending(world: &Arc<World>, pos: &BlockPos) -> Option<bool> {
-            let (block, state_id) = world.get_block_and_state_id(pos);
-            if !block.has_tag(&tag::Block::MINECRAFT_RAILS) {
-                return None;
-            }
-            Some(if PoweredRailLikeProperties::handles_block_id(block.id) {
-                PoweredRailLikeProperties::from_state_id(state_id)
-                    .shape
-                    .is_ascending()
-            } else {
-                RailLikeProperties::from_state_id(state_id)
-                    .shape
-                    .is_ascending()
-            })
-        }
+    /// Vanilla `MinecartDispenseItemBehavior.execute`.
+    fn dispense_minecart(
+        ctx: &DispenseContext<'_>,
+        item: &mut ItemStack,
+        kind: MinecartType,
+    ) -> bool {
+        let shape_at = |pos: &BlockPos| {
+            let (block, state_id) = ctx.world.get_block_and_state_id(pos);
+            rails_tag_shape(block, state_id)
+        };
 
         let target = Self::target_position(ctx);
-        let height = if let Some(ascending) = rail_is_ascending(ctx.world, &target) {
-            if ascending { 0.6 } else { 0.1 }
+        let height = if let Some(shape) = shape_at(&target) {
+            if shape.is_ascending() { 0.6 } else { 0.1 }
         } else if ctx.world.get_block_state(&target).is_air()
-            && let Some(ascending) = rail_is_ascending(ctx.world, &target.down())
+            && let Some(shape) = shape_at(&target.down())
         {
-            if ascending && ctx.facing != Facing::Down {
+            if shape.is_ascending() && ctx.facing != Facing::Down {
                 -0.4
             } else {
                 -0.9
@@ -1083,9 +1028,7 @@ impl DispenserBlock {
             return false;
         };
 
-        let entity_type = MinecartItem::item_to_entity(item.item);
         let dispensed = item.split(1);
-
         let normal = to_normal(ctx.facing);
         let center = ctx.position.to_centered_f64();
         let spawn_pos = Vector3::new(
@@ -1094,13 +1037,16 @@ impl DispenserBlock {
             normal.z.mul_add(1.125, center.z),
         );
 
-        let entity = Entity::new(ctx.world.clone(), spawn_pos, entity_type);
-        let minecart = Arc::new(MinecartEntity::new(entity));
-        crate::item::items::spawn_egg::apply_entity_variant(&dispensed, minecart.as_ref(), None);
+        let minecart = Arc::new(AbstractMinecart::create(
+            ctx.world.clone(),
+            spawn_pos,
+            kind,
+            &dispensed,
+            None,
+        ));
         ctx.world.spawn_entity(minecart);
 
-        ctx.world
-            .sync_world_event(WorldEvent::SoundDispenserDispense, *ctx.position, 0);
+        Self::play_dispense_effects(ctx, WorldEvent::SoundDispenserDispense);
         true
     }
 
@@ -1178,7 +1124,6 @@ impl DispenserBlock {
             {
                 continue;
             }
-
             let Some(shearable) = entity.get_mob().and_then(Mob::as_shearable) else {
                 continue;
             };
@@ -1187,13 +1132,13 @@ impl DispenserBlock {
             }
 
             if let Some(server) = ctx.world.server.upgrade() {
-                let mut event = BlockShearEntityEvent::new(
+                let event = BlockShearEntityEvent::new(
                     *ctx.position,
                     ctx.world.clone(),
                     entity.clone(),
                     tool.clone(),
                 );
-                server.plugin_manager.fire_blocking(&server, &mut event);
+                let event = server.plugin_manager.fire_blocking(&server, event);
                 if event.cancelled {
                     continue;
                 }
@@ -1226,13 +1171,6 @@ impl DispenserBlock {
                 return false;
             }
 
-            // Vanilla `BeehiveBlock` honey bottle harvest: fill sound and a
-            // `FLUID_PICKUP` event at the hive, then the honey level reset.
-            ctx.world
-                .play_block_sound(Sound::ItemBottleFill, SoundCategory::Blocks, target);
-            ctx.world
-                .emit_game_event(GameEvent::FluidPickup.name(), target.to_centered_f64());
-
             props.honey_level = 0;
             ctx.world
                 .set_block_state(&target, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
@@ -1247,13 +1185,7 @@ impl DispenserBlock {
         }
 
         let fluid = ctx.world.get_fluid(&target);
-        if fluid.id == Fluid::WATER.id || fluid.id == Fluid::FLOWING_WATER.id {
-            // Vanilla `BottleDispenseItemBehavior` plays the fill sound and the
-            // `FLUID_PICKUP` event at the water block, not at the dispenser.
-            ctx.world
-                .play_block_sound(Sound::ItemBottleFill, SoundCategory::Blocks, target);
-            ctx.world
-                .emit_game_event(GameEvent::FluidPickup.name(), target.to_centered_f64());
+        if fluid.matches_type(&Fluid::WATER) {
             Self::consume_with_remainder(ctx, dispenser, item, water_bottle());
             Self::play_dispense_effects(ctx, WorldEvent::SoundDispenserDispense);
             return true;
@@ -1276,21 +1208,13 @@ impl DispenserBlock {
             return false;
         }
 
-        // Vanilla sends five single splash particles just above the dispenser.
-        for _ in 0..5 {
-            let mut random = rng();
-            ctx.world.spawn_particle(
-                Vector3::new(
-                    f64::from(ctx.position.0.x) + random.random::<f64>(),
-                    f64::from(ctx.position.0.y) + 1.0,
-                    f64::from(ctx.position.0.z) + random.random::<f64>(),
-                ),
-                Vector3::new(0.0, 0.0, 0.0),
-                1.06,
-                1,
-                Particle::Splash,
-            );
-        }
+        ctx.world.spawn_particle(
+            target.to_centered_f64(),
+            Vector3::new(0.5, 0.5, 0.5),
+            1.0,
+            5,
+            Particle::Splash,
+        );
         ctx.world
             .play_block_sound(Sound::ItemBottleEmpty, SoundCategory::Blocks, *ctx.position);
         ctx.world
@@ -1541,57 +1465,12 @@ impl DispenserBlock {
     }
 }
 
-/// Largest downward shift vanilla `getYOffset` applies to a spawned mob: one block.
-const MAX_DISPENSED_MOB_DROP: f64 = 1.0;
-
-/// How far `bounds` must drop to clear the collision shapes overhead that it intersects
-/// horizontally, capped at one block. Shapes at or below the box's bottom are ignored.
-fn ceiling_clearance_offset(bounds: &BoundingBox, shapes: &[BoundingBox]) -> f64 {
-    shapes
-        .iter()
-        .filter(|shape| {
-            shape.min.y >= bounds.min.y
-                && shape.min.y < bounds.max.y
-                && shape.min.x < bounds.max.x
-                && shape.max.x > bounds.min.x
-                && shape.min.z < bounds.max.z
-                && shape.max.z > bounds.min.z
-        })
-        .map(|shape| (bounds.max.y - shape.min.y).min(MAX_DISPENSED_MOB_DROP))
-        .fold(0.0, f64::max)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::entity::ageable::AgeableMob;
     use crate::entity::ai::test_support::world;
     use crate::entity::mob::skeleton::bogged::BoggedSkeletonEntity;
-    #[test]
-    fn dispensed_mob_drops_only_under_overhead_collision() {
-        let bounds = BoundingBox {
-            min: Vector3::new(0.0, 10.0, 0.0),
-            max: Vector3::new(1.0, 12.0, 1.0),
-        };
-        let overhead = |min_y: f64, min_x: f64| BoundingBox {
-            min: Vector3::new(min_x, min_y, 0.0),
-            max: Vector3::new(min_x + 1.0, min_y + 1.0, 1.0),
-        };
-        // Ceiling 0.5 blocks into the box drops it by 0.5.
-        assert!((ceiling_clearance_offset(&bounds, &[overhead(11.5, 0.0)]) - 0.5).abs() < 1e-9);
-        // Shapes clear of the box's column or below its bottom do not move it.
-        assert_eq!(
-            ceiling_clearance_offset(&bounds, &[overhead(11.5, 2.0)]),
-            0.0
-        );
-        assert_eq!(
-            ceiling_clearance_offset(&bounds, &[overhead(9.0, 0.0)]),
-            0.0
-        );
-        // A ceiling inside the box is capped at one block.
-        assert!((ceiling_clearance_offset(&bounds, &[overhead(10.5, 0.0)]) - 1.0).abs() < 1e-9);
-    }
-
     use crate::entity::passive::abstract_horse::AbstractHorse;
     use crate::entity::passive::copper_golem::CopperGolemEntity;
     use crate::entity::passive::copper_golem::EQUIPMENT_SLOT_ANTENNA;

@@ -267,19 +267,6 @@ impl BedrockClient {
                             &server,
                         );
 
-                        if matches!(item_result, BlockActionResult::Fail) {
-                            for position in [
-                                data.block_position,
-                                data.block_position.offset(face.to_offset()),
-                            ] {
-                                let state = world.get_block_state(&position);
-                                self.try_enqueue_client_packet(&CUpdateBlock::new(
-                                    position,
-                                    pumpkin_data::BlockState::to_be_network_id(state.id),
-                                ));
-                            }
-                        }
-
                         if should_try_block_placement(&item_result) {
                             let item_id = stack.item.id;
                             if let Some(placed_block) = pumpkin_data::Block::from_item_id(item_id) {
@@ -301,8 +288,9 @@ impl BedrockClient {
                                     &dummy_use_item_on,
                                     data.block_position,
                                     face,
-                                ) {
-                                    server.item_registry.on_placed_as_block(&mut stack, player);
+                                ) && player.gamemode.load() != GameMode::Creative
+                                {
+                                    stack.decrement(1);
                                 }
                             }
                         }
@@ -335,14 +323,21 @@ impl BedrockClient {
                         held = client_stack;
                         player.inventory().set_stack_in_hand(hand, held.clone());
                     }
-                    // Vanilla awards ITEM_USED inside each item's own use path, not in the
-                    // use-item packet handler, so no generic award belongs here.
+                    if !held.is_empty() {
+                        player.increment_stat(
+                            pumpkin_data::statistic::StatisticCategory::Used,
+                            held.item.id as i32,
+                            1,
+                        );
+                    }
 
                     let event = PlayerInteractEvent::new(
                         player,
                         InteractAction::RightClickAir,
                         &pumpkin_data::Block::AIR,
                         None,
+                        None,
+                        hand,
                     );
 
                     let stack_for_use = held.clone();
@@ -391,12 +386,7 @@ impl BedrockClient {
                                     self.correct_rejected_food_use(player);
                                 }
                             }
-                            if let Some(equippable) = held
-                                .get_data_component::<EquippableImpl>()
-                                .filter(|equippable| {
-                                    equippable.can_be_equipped_by(player.get_entity().entity_type)
-                                })
-                            {
+                            if let Some(equippable) = held.get_data_component::<EquippableImpl>() {
                                 let should_change = {
                                     let inventory = player.inventory();
                                     let equipment_guard = inventory
@@ -407,12 +397,6 @@ impl BedrockClient {
                                     !current_equipped.are_items_and_components_equal(&held)
                                 };
                                 if should_change {
-                                    // Vanilla `Equippable.swapAndEquip` awards ITEM_USED to the newly equipped item.
-                                    player.increment_stat(
-                                        pumpkin_data::statistic::StatisticCategory::Used,
-                                        i32::from(held.item.id),
-                                        1,
-                                    );
                                     player.enqueue_equipment_change(equippable.slot, &held);
 
                                     let inventory = player.inventory();
@@ -450,8 +434,9 @@ impl BedrockClient {
             }
             TransactionData::UseItemOnEntity(data) => {
                 let action = match data.action_type.0 {
-                    0 => ActionType::Interact,
-                    2 => ActionType::InteractAt,
+                    // Bedrock does not distinguish an entity hit position here. ItemInteract is
+                    // therefore exposed as the general Interact action rather than InteractAt.
+                    0 | 2 => ActionType::Interact,
                     1 => ActionType::Attack,
                     action => {
                         tracing::warn!("invalid UseItemOnEntity action type {action}");
@@ -476,18 +461,15 @@ impl BedrockClient {
                 let Some(server) = world.server.upgrade() else {
                     return;
                 };
-                if player.is_spectator() {
-                    return;
-                }
 
                 let mut event = PlayerInteractEntityEvent::new(
                     player,
                     target.clone(),
                     action,
-                    (action == ActionType::InteractAt).then(|| data.click_position.to_f64()),
+                    None,
                     player.get_entity().is_sneaking(),
                 );
-                server.plugin_manager.fire_blocking(&server, &mut event);
+                event = server.plugin_manager.fire_blocking(&server, event);
                 if event.cancelled {
                     return;
                 }
@@ -502,14 +484,9 @@ impl BedrockClient {
                             &mut stack,
                             pumpkin_util::Hand::Right,
                         );
-                        let interacted =
-                            native_interaction.unwrap_or_else(|| match event.target_position {
-                                Some(position) if event.action == ActionType::InteractAt => {
-                                    event.target.interact_at(player, &mut stack, position)
-                                }
-                                _ => event.target.interact(player, &mut stack),
-                            });
-                        if !interacted {
+                        if !native_interaction
+                            .unwrap_or_else(|| event.target.interact(player, &mut stack))
+                        {
                             server
                                 .item_registry
                                 .use_on_entity(&mut stack, player, event.target);
@@ -521,6 +498,11 @@ impl BedrockClient {
                                 1,
                             );
                             if before.is_damageable() && stack.is_empty() {
+                                player.increment_stat(
+                                    pumpkin_data::statistic::StatisticCategory::Broken,
+                                    item_id as i32,
+                                    1,
+                                );
                                 player.world().send_entity_status(
                                     player.get_entity(),
                                     crate::entity::equipment_break_status(
@@ -548,8 +530,7 @@ impl BedrockClient {
                     };
                     server.item_registry.on_stopped_using(&stack, player);
                 }
-                // Match the Java path: a release ends item use as well as the active hand.
-                player.stop_using_item();
+                player.living_entity.clear_active_hand();
             }
         }
 

@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct RecipeConfig {
-    /// Whether the recipe book packets are sent when a player joins. The stonecutter recipes are
-    /// always sent, because the stonecutter does not work without them.
+    /// Whether recipes are sent to clients, enabling the recipe book.
     #[toml(default = Self::default().send_recipes)]
     pub send_recipes: bool,
 }

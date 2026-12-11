@@ -1,4 +1,6 @@
-use crate::block::{BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs};
+use crate::block::{
+    BlockBehaviour, BlockIsReplacing, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
+};
 use crate::entity::EntityBase;
 use pumpkin_data::BlockStateId;
 use pumpkin_data::block_properties::{Facing, LadderLikeProperties};
@@ -15,7 +17,9 @@ pub struct LadderBlock;
 
 impl BlockBehaviour for LadderBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        if *args.position != args.use_item_on.position {
+        if args.replacing == BlockIsReplacing::None
+            || matches!(args.replacing, BlockIsReplacing::Water(_))
+        {
             let behind_pos = args.position.offset(args.direction.to_offset());
             let (behind_block, behind_state_id) = args.world.get_block_and_state_id(&behind_pos);
             if behind_block == &Block::LADDER {
@@ -26,12 +30,12 @@ impl BlockBehaviour for LadderBlock {
             }
         }
         let mut props = LadderLikeProperties::default(args.block);
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
 
         let mut directions = args.player.get_entity().get_entity_facing_order();
-        // Vanilla `BlockPlaceContext.getNearestLookingDirections` reorders only when the
-        // clicked block does not give way, i.e. the block lands at the relative position.
-        if *args.position != args.use_item_on.position {
+        if args.replacing == BlockIsReplacing::None
+            || matches!(args.replacing, BlockIsReplacing::Water(_))
+        {
             let face = args.direction.to_facing();
             if let Some(i) = directions.iter().position(|&d| d == face)
                 && i > 0
@@ -101,7 +105,7 @@ impl BlockBehaviour for LadderBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

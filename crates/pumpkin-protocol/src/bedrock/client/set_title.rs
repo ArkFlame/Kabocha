@@ -72,31 +72,3 @@ impl CSetTitle {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{CSetTitle, TitleType};
-    use crate::serial::PacketWrite;
-
-    #[test]
-    fn title_type_wire_ids_match_bedrock() {
-        // Bedrock `varint` fields are zigzag-encoded, so the wire byte is twice the id.
-        let cases = [
-            (TitleType::Clear, 0u8),
-            (TitleType::Reset, 2),
-            (TitleType::Title, 4),
-            (TitleType::Subtitle, 6),
-            (TitleType::Actionbar, 8),
-            (TitleType::Times, 10),
-            (TitleType::TitleTextObject, 12),
-            (TitleType::SubtitleTextObject, 14),
-            (TitleType::ActionbarTextObject, 16),
-        ];
-        for (title_type, wire_id) in cases {
-            let packet = CSetTitle::new(title_type, String::new(), 0, 0, 0);
-            let mut buf = Vec::new();
-            packet.write(&mut buf).unwrap();
-            assert_eq!(buf[0], wire_id);
-        }
-    }
-}

@@ -21,6 +21,7 @@ use pumpkin_util::math::wrap_degrees;
 use rand::seq::SliceRandom;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 /// Represents a structure that can target entities.
@@ -160,10 +161,10 @@ impl EntitySelector {
         source: &CommandSource,
     ) -> Result<Arc<Player>, CommandSyntaxError> {
         let mut list = self.find_players(source)?;
-        match list.pop() {
-            None => Err(entity::NO_PLAYERS_ERROR_TYPE.create_without_context()),
-            Some(player) if list.is_empty() => Ok(player),
-            Some(_) => Err(entity::NOT_SINGLE_PLAYER_ERROR_TYPE.create_without_context()),
+        match list.len() {
+            0 => Err(entity::NO_PLAYERS_ERROR_TYPE.create_without_context()),
+            1 => Ok(list.pop().unwrap()),
+            _ => Err(entity::NOT_SINGLE_PLAYER_ERROR_TYPE.create_without_context()),
         }
     }
 
@@ -484,7 +485,7 @@ impl EntitySelectorPredicate {
                 .is_some_and(|p| (p.gamemode.load() == *mode) ^ invert),
             Self::ExperienceLevel(bounds) => entity
                 .get_player()
-                .is_some_and(|p| bounds.matches(p.get_experience_level())),
+                .is_some_and(|p| bounds.matches(p.experience_level.load(Ordering::Relaxed))),
             Self::Rotation(bounds, f) => {
                 let min = wrap_degrees(bounds.min().unwrap_or(0.0f32));
                 let max = wrap_degrees(bounds.max().unwrap_or(360.0f32));
@@ -539,12 +540,12 @@ impl EntitySelectorPredicate {
                     .scoreboard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Vanilla fails the selector when the holder has no score in the objective.
+                let entity_scores = scoreboard.get_scores().get(&actual_name);
                 for (objective, bounds) in scores_map {
-                    let has_score = scoreboard
-                        .get_score(&actual_name, objective)
-                        .is_some_and(|score| bounds.matches(score.value.0));
-                    if !has_score {
+                    let score_val = entity_scores
+                        .and_then(|obj_map| obj_map.get(objective))
+                        .map_or(0, |score| score.value.0);
+                    if !bounds.matches(score_val) {
                         return false;
                     }
                 }
@@ -567,8 +568,8 @@ impl EntitySelectorPredicate {
                 true
             }
             Self::Nbt(expected_nbt, invert) => {
-                let actual_nbt =
-                    crate::command::commands::data::entity_nbt_with_selected_item(entity);
+                let mut actual_nbt = NbtCompound::default();
+                entity.write_nbt(&mut actual_nbt);
                 matches_nbt_compound(expected_nbt, &actual_nbt) ^ invert
             }
             Self::Predicate(predicate_id, invert) => {

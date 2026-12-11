@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
-use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::environment_attribute::EnvironmentAttribute;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::chunk::ChunkHeightmapType;
@@ -10,38 +10,20 @@ use rand::RngExt;
 use uuid::Uuid;
 
 use crate::entity::EntityBase;
-use crate::entity::mob::MobEntity;
-use crate::entity::mob::raider::create_ominous_banner;
+use crate::entity::mob::equipment::RegionalDifficulty;
 use crate::entity::mob::spawn::{EntitySpawnReason, finalize_spawn};
-use crate::entity::r#type::from_type;
+use crate::entity::r#type::{check_spawn_rules, from_type};
 use crate::world::World;
+use crate::world::natural_spawner::is_valid_empty_spawn_block;
 
-const PATROL_INTERVAL: i32 = 12_000;
-const PATROL_INTERVAL_JITTER: i32 = 1_200;
-const PATROL_CHANCE_ONE_IN: i32 = 5;
-const MIN_PATROL_DAY: i64 = 5;
-const DAY_TICKS: i64 = 24_000;
-const PATROL_MIN_DISTANCE: i32 = 24;
-const PATROL_DISTANCE_SPREAD: i32 = 24;
-const PATROL_MIN_SIZE: i32 = 1;
-/// UNVERIFIED against decompiled vanilla: the exact patrol size roll is not confirmed.
-const PATROL_MAX_SIZE: i32 = 4;
-const RAID_SEARCH_DIST_SQR: f64 = 96.0 * 96.0;
+const BASE_COOLDOWN_TICKS: i32 = 12_000;
+const EXTRA_COOLDOWN_TICKS: i32 = 1_200;
+const VILLAGE_EXCLUSION_SECTIONS: i32 = 2;
+const SPAWN_OFFSET_MIN: i32 = 24;
+const SPAWN_OFFSET_RANGE: i32 = 24;
+const CHUNK_CHECK_RADIUS: i32 = 10;
 
-/// Advances the patrol countdown by one tick.
-///
-/// Returns the new countdown and whether the patrol roll runs this tick. When the countdown
-/// reaches zero it is re-armed with `PATROL_INTERVAL + jitter` (vanilla `nextTick += 12000 + nextInt(1200)`).
-fn advance_countdown(remaining: i32, jitter: impl FnOnce() -> i32) -> (i32, bool) {
-    let next = remaining - 1;
-    if next > 0 {
-        (next, false)
-    } else {
-        (next + PATROL_INTERVAL + jitter(), true)
-    }
-}
-
-/// Spawns pillager patrols near players during the day, one roll in a few intervals.
+/// Vanilla `net.minecraft.world.level.levelgen.PatrolSpawner`.
 #[derive(Default)]
 pub struct PatrolSpawner {
     next_tick: AtomicI32,
@@ -53,98 +35,129 @@ impl PatrolSpawner {
             return;
         }
         let mut rng = rand::rng();
-        let (next, roll) = advance_countdown(self.next_tick.load(Relaxed), || {
-            rng.random_range(0..PATROL_INTERVAL_JITTER)
-        });
-        self.next_tick.store(next, Relaxed);
-        if !roll
-            || world.get_time_of_day().div_euclid(DAY_TICKS) < MIN_PATROL_DAY
-            || !world.is_bright_outside()
-            || rng.random_range(0..PATROL_CHANCE_ONE_IN) != 0
-        {
+        if self.next_tick.fetch_sub(1, Relaxed) - 1 > 0 {
             return;
         }
-        let players = world.players.load();
-        let Some(player) = players.get(rng.random_range(0..players.len().max(1))) else {
+        self.next_tick.fetch_add(
+            BASE_COOLDOWN_TICKS + rng.random_range(0..EXTRA_COOLDOWN_TICKS),
+            Relaxed,
+        );
+
+        let day = world
+            .level_time
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .query_day();
+        if day < 5 || !world.is_bright_outside() {
             return;
-        };
+        }
+        if rng.random_range(0..5) != 0 {
+            return;
+        }
+
+        let players = world.players.load();
+        if players.is_empty() {
+            return;
+        }
+        let player = &players[rng.random_range(0..players.len())];
         if player.is_spectator() {
             return;
         }
-        let center = player.get_entity().block_pos.load();
-        if world.is_village(&center) {
+        let player_pos = player.get_entity().block_pos.load();
+        if world.is_close_to_village(&player_pos, VILLAGE_EXCLUSION_SECTIONS) {
             return;
         }
-        let raided = world
-            .raids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_nearby_raid(&center, RAID_SEARCH_DIST_SQR)
-            .is_some();
-        if raided {
-            return;
-        }
-        let offset_x = (PATROL_MIN_DISTANCE + rng.random_range(0..PATROL_DISTANCE_SPREAD))
-            * if rng.random_range(0..2) == 0 { 1 } else { -1 };
-        let offset_z = (PATROL_MIN_DISTANCE + rng.random_range(0..PATROL_DISTANCE_SPREAD))
-            * if rng.random_range(0..2) == 0 { 1 } else { -1 };
-        let x = center.0.x + offset_x;
-        let z = center.0.z + offset_z;
-        if !world.is_loaded(&BlockPos::new(x, center.0.y, z)) {
-            return;
-        }
-        let y = world.get_heightmap_height(ChunkHeightmapType::WorldSurface, x, z);
-        let pos = BlockPos::new(x, y, z);
-        if !MobEntity::check_monster_spawn_rules(
-            &EntityType::PILLAGER,
-            world,
-            &pos,
-            world.is_thundering(),
-            EntitySpawnReason::Patrol,
+
+        let dx = (SPAWN_OFFSET_MIN + rng.random_range(0..SPAWN_OFFSET_RANGE))
+            * if rng.random::<bool>() { -1 } else { 1 };
+        let dz = (SPAWN_OFFSET_MIN + rng.random_range(0..SPAWN_OFFSET_RANGE))
+            * if rng.random::<bool>() { -1 } else { 1 };
+        let mut x = player_pos.0.x.saturating_add(dx);
+        let mut z = player_pos.0.z.saturating_add(dz);
+
+        if !world.has_chunks_at(
+            x - CHUNK_CHECK_RADIUS,
+            z - CHUNK_CHECK_RADIUS,
+            x + CHUNK_CHECK_RADIUS,
+            z + CHUNK_CHECK_RADIUS,
         ) {
             return;
         }
-        let size = rng.random_range(PATROL_MIN_SIZE..=PATROL_MAX_SIZE);
-        let spawn_pos = Vector3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5);
-        for index in 0..size {
-            let pillager = from_type(&EntityType::PILLAGER, spawn_pos, world, Uuid::new_v4());
-            if let Some(mob) = pillager.get_mob()
-                && let Some(raider) = mob.as_raider()
-            {
-                raider.set_patrol_leader(index == 0);
-                if index == 0 {
-                    let banner = create_ominous_banner();
-                    let living = &mob.get_mob_entity().living_entity;
-                    if let Ok(mut equipment) = living.entity_equipment.try_lock() {
-                        equipment.put(&EquipmentSlot::HEAD, banner.clone());
-                    }
-                    living.send_equipment_changes(&[(EquipmentSlot::HEAD, banner)]);
+
+        let initial_pos = BlockPos::new(x, player_pos.0.y, z);
+        if !world.environment_attributes().get_value_bool(
+            EnvironmentAttribute::GameplayCanPillagerPatrolSpawn,
+            &initial_pos,
+        ) {
+            return;
+        }
+
+        let difficulty = RegionalDifficulty::at(world, initial_pos.to_f64());
+        let group_size = difficulty.effective_difficulty.ceil() as i32 + 1;
+
+        let mut leader_target = None;
+        for i in 0..group_size {
+            let y =
+                world.get_heightmap_height(ChunkHeightmapType::MotionBlockingNoLeaves, x, z) + 1;
+            let spawn_block = BlockPos::new(x, y, z);
+            if i == 0 {
+                if !Self::spawn_patrol_member(world, spawn_block, true, &mut leader_target) {
+                    break;
                 }
+            } else {
+                Self::spawn_patrol_member(world, spawn_block, false, &mut leader_target);
             }
-            finalize_spawn(&pillager, world, EntitySpawnReason::Patrol, None);
-            world.spawn_entity(pillager);
+            x += rng.random_range(0..5) - rng.random_range(0..5);
+            z += rng.random_range(0..5) - rng.random_range(0..5);
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::{PATROL_INTERVAL, advance_countdown};
+    fn spawn_patrol_member(
+        world: &Arc<World>,
+        pos: BlockPos,
+        is_leader: bool,
+        leader_target: &mut Option<BlockPos>,
+    ) -> bool {
+        if !world.has_chunks_at(pos.0.x, pos.0.z, pos.0.x, pos.0.z) {
+            return false;
+        }
+        let state = world.get_block_state(&pos);
+        if !is_valid_empty_spawn_block(world.as_ref(), state, &EntityType::PILLAGER) {
+            return false;
+        }
+        let is_thundering = world
+            .weather
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .thundering;
+        if !check_spawn_rules(
+            &EntityType::PILLAGER,
+            world.as_ref(),
+            &pos,
+            is_thundering,
+            EntitySpawnReason::Patrol,
+        ) {
+            return false;
+        }
 
-    #[test]
-    fn countdown_rolls_only_when_reaching_zero_and_rearms_with_jitter() {
-        assert_eq!(advance_countdown(3, || 7), (2, false));
-        assert_eq!(advance_countdown(1, || 7), (PATROL_INTERVAL + 7, true));
-        assert_eq!(advance_countdown(0, || 0), (PATROL_INTERVAL - 1, true));
-    }
-
-    #[test]
-    fn jitter_is_not_drawn_while_counting_down() {
-        let mut drawn = false;
-        let (next, roll) = advance_countdown(5, || {
-            drawn = true;
-            0
-        });
-        assert_eq!((next, roll, drawn), (4, false, false));
+        let spawn_pos = Vector3::new(
+            f64::from(pos.0.x) + 0.5,
+            f64::from(pos.0.y),
+            f64::from(pos.0.z) + 0.5,
+        );
+        let pillager = from_type(&EntityType::PILLAGER, spawn_pos, world, Uuid::new_v4());
+        if let Some(mob) = pillager.get_mob()
+            && let Some(patrol) = mob.as_patrolling_monster()
+        {
+            if is_leader {
+                patrol.set_patrol_leader(true);
+                patrol.find_patrol_target();
+                *leader_target = patrol.get_patrol_target();
+            } else if let Some(target) = *leader_target {
+                patrol.set_patrol_target(target);
+            }
+        }
+        finalize_spawn(&pillager, world, EntitySpawnReason::Patrol, None);
+        world.spawn_entity(pillager)
     }
 }

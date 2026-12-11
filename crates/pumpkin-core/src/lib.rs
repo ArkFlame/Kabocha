@@ -18,7 +18,6 @@ use crate::net::bedrock::{
 };
 use crate::net::java::JavaClient;
 use crate::net::java::pending::PendingConnection;
-use crate::net::rate_limit::{Kind, Verdict, check_shared};
 use crate::net::{ClientPlatform, DisconnectReason, PacketHandlerResult, PacketRateLimiter};
 use crate::net::{lan_broadcast::LANBroadcast, management::ManagementServer, query};
 use crate::plugin::loader::PluginLoader;
@@ -26,8 +25,6 @@ use crate::plugin::server::server_command::ServerCommandEvent;
 use crate::server::{Server, ticker::Ticker};
 use plugin::server::server_load::{LoadType, ServerLoadEvent};
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
-use pumpkin_data::translation;
-use pumpkin_protocol::ConnectionState;
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::{Color, NamedColor};
 use pumpkin_world::world_info::WorldInfoError;
@@ -40,7 +37,7 @@ use std::process::exit;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{net::SocketAddr, sync::LazyLock};
 use tokio::net::TcpListener;
 use tokio::select;
@@ -240,25 +237,6 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
 
     match login_result {
         PacketHandlerResult::Stop => {
-            // Vanilla `Connection` disconnects a client still in login or configuration with
-            // `multiplayer.disconnect.server_shutdown` instead of silently dropping the socket
-            // when the server stops. A login handler that already rejected the player has sent
-            // its own disconnect and closed the connection; a second one would overwrite that
-            // reason with the generic shutdown message, so leave an already-closed pending alone.
-            if !pending.is_closed()
-                && server.stop_token.is_cancelled()
-                && matches!(
-                    pending.connection_state.load(),
-                    ConnectionState::Login | ConnectionState::Config
-                )
-            {
-                pending
-                    .kick(TextComponent::translate(
-                        translation::java::MULTIPLAYER_DISCONNECT_SERVER_SHUTDOWN,
-                        [],
-                    ))
-                    .await;
-            }
             pending.close();
         }
         PacketHandlerResult::ReadyToPlay(profile, config) => {
@@ -266,39 +244,35 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
                 JavaClient::from_pending(pending, profile.clone(), config.clone());
             java_client.start_outgoing_packet_task();
 
-            let client = Arc::new(ClientPlatform::Java(java_client));
-            if let Some((player, world)) =
-                Box::pin(server.add_player(client.clone(), profile, Some(config))).await
-            {
+            if let Some((player, world)) = server.add_player(
+                Arc::new(ClientPlatform::Java(java_client)),
+                profile,
+                Some(config),
+            ) {
+                if let ClientPlatform::Java(client) = player.client.as_ref() {
+                    client.set_player(player.clone());
+                }
                 world
                     .spawn_java_player(&server.basic_config, &player, &server)
                     .await;
 
                 if let ClientPlatform::Java(client) = player.client.as_ref() {
                     client.progress_player_packets(&player, &server).await;
+
+                    // Close when done
                     client.close();
+                    client.await_tasks().await;
                 }
-                deregister_before_flush(
-                    async {
-                        player.remove().await;
-                        server.remove_player(&player);
-                        if let Err(e) = server.player_data_storage.handle_player_leave(&player) {
-                            error!("Failed to save player data on disconnect: {e}");
-                        }
-                        if let Err(e) = server.advancement_manager.save_player(&player).await {
-                            error!("Failed to save player advancement on disconnect: {e}");
-                        }
-                    },
-                    async {
-                        if let ClientPlatform::Java(client) = player.client.as_ref() {
-                            client.await_tasks().await;
-                        }
-                    },
-                )
-                .await;
-            } else if let ClientPlatform::Java(client) = client.as_ref() {
-                client.close();
-                client.await_tasks().await;
+                player.remove().await;
+                if let Err(e) = server.player_data_storage.handle_player_leave(&player) {
+                    error!("Failed to save player data on disconnect: {e}");
+                }
+                if let Err(e) = server.advancement_manager.save_player(&player).await {
+                    error!("Failed to save player advancement on disconnect: {e}");
+                }
+                // Unregister last: a login that waits for this player to disappear (see
+                // `receive_velocity_plugin_response`) must then read the final saved data.
+                server.remove_player(&player);
             }
         }
     }
@@ -313,13 +287,6 @@ fn resolve_some<T: Future, D, F: FnOnce(D) -> T>(
         || Either::Right(std::future::pending()),
         |val| Either::Left(func(val)),
     )
-}
-
-/// Runs disconnect deregistration before the packet flush, so a fast reconnect cannot find
-/// the dead session still registered while the writer spends up to five seconds flushing.
-async fn deregister_before_flush<D: Future, F: Future>(deregister: D, flush: F) {
-    deregister.await;
-    flush.await;
 }
 
 /// Why [`PumpkinServer::new`] failed, returned to the caller instead of exiting the process.
@@ -577,12 +544,8 @@ impl PumpkinServer {
 
         self.server
             .plugin_manager
-            .fire(&self.server, &mut ServerLoadEvent::new(LoadType::Startup))
+            .fire(&self.server, ServerLoadEvent::new(LoadType::Startup))
             .await;
-
-        // Close registration before players can connect.
-        pumpkin_data::item::Item::freeze_dynamic_registry();
-        pumpkin_data::Block::freeze_dynamic_registry();
 
         self.server.start_telemetry();
         self.server.start_update_checker();
@@ -636,10 +599,8 @@ impl PumpkinServer {
     /// Saves every player, kicks them, waits for their connection `tasks` to end, then unloads
     /// plugins and saves the worlds.
     pub async fn shutdown(&self, tasks: &TaskTracker) {
-        info!("Stopping server");
         self.server.close_admission();
 
-        info!("Saving players");
         if let Err(e) = self
             .server
             .player_data_storage
@@ -657,12 +618,7 @@ impl PumpkinServer {
             error!("Error saving all players advancements during shutdown: {e}");
         }
 
-        // Vanilla disconnects every player with the translatable server-shutdown message
-        let kick_message = TextComponent::translate_cross(
-            translation::java::MULTIPLAYER_DISCONNECT_SERVER_SHUTDOWN,
-            translation::java::MULTIPLAYER_DISCONNECT_SERVER_SHUTDOWN,
-            [],
-        );
+        let kick_message = TextComponent::text("Server stopped");
         for player in self.server.get_all_players() {
             player.kick(DisconnectReason::Shutdown, &kick_message);
         }
@@ -674,7 +630,7 @@ impl PumpkinServer {
 
         self.unload_plugins().await;
 
-        info!("Saving worlds");
+        info!("Starting save.");
 
         self.server.shutdown().await;
 
@@ -686,32 +642,13 @@ impl PumpkinServer {
         &self,
         master_client_id_counter: &mut u64,
         tasks: &Arc<TaskTracker>,
-        bedrock_clients: &Arc<Mutex<HashMap<u64, Arc<BedrockClient>>>>,
+        bedrock_clients: &Arc<Mutex<HashMap<SocketAddr, Arc<BedrockClient>>>>,
     ) -> bool {
         select! {
             // Branch for TCP connections (Java Edition)
             tcp_result = resolve_some(self.tcp_listener.as_ref(), tokio::net::TcpListener::accept) => {
                 match tcp_result {
                     Ok((connection, client_addr)) => {
-                        let formatted_address = if self.server.basic_config.scrub_ips {
-                            scrub_address(&format!("{client_addr}"))
-                        } else {
-                            format!("{client_addr}")
-                        };
-
-                        // Rate limit before any other work, so a flooding IP costs one accept.
-                        if check_shared(
-                            &self.server.rate_limiter,
-                            client_addr.ip(),
-                            Kind::Connection,
-                            Instant::now(),
-                        ) == Verdict::Drop
-                        {
-                            debug!("Rate limited connection from Java Edition: {formatted_address}");
-                            drop(connection);
-                            return true;
-                        }
-
                         if let Err(e) = connection.set_nodelay(true) {
                             warn!("Failed to set TCP_NODELAY: {e}");
                         }
@@ -719,6 +656,11 @@ impl PumpkinServer {
                         let client_id = *master_client_id_counter;
                         *master_client_id_counter += 1;
 
+                        let formatted_address = if self.server.basic_config.scrub_ips {
+                            scrub_address(&format!("{client_addr}"))
+                        } else {
+                            format!("{client_addr}")
+                        };
                         debug!("Accepted connection from Java Edition: {formatted_address} (id {client_id})");
                         let server_clone = self.server.clone();
 
@@ -770,7 +712,7 @@ impl PumpkinServer {
                         Arc::downgrade(&self.server),
                     ));
                     client.start_outgoing_packet_task();
-                    bedrock_clients.lock().await.insert(client_id, client.clone());
+                    bedrock_clients.lock().await.insert(client_addr, client.clone());
 
                     let packet_client = client.clone();
                     let packet_server = self.server.clone();
@@ -808,36 +750,20 @@ impl PumpkinServer {
                     client.await_tasks().await;
                 }
                 PacketHandlerResult::ReadyToPlay(profile, config) => {
-                    if let Some((player, _world)) = Box::pin(server.add_player(
+                    if let Some((player, _world)) = server.add_player(
                         Arc::new(ClientPlatform::Bedrock(client.clone())),
                         profile,
                         Some(config),
-                    ))
-                    .await
-                    {
+                    ) {
                         client.progress_player_packets(&player).await;
                         client.close().await;
-                        deregister_before_flush(
-                            async {
-                                player.remove().await;
-                                server.remove_player(&player);
-                                if let Err(error) =
-                                    server.player_data_storage.handle_player_leave(&player)
-                                {
-                                    error!("Failed to save player data on disconnect: {error}");
-                                }
-                                if let Err(e) =
-                                    server.advancement_manager.save_player(&player).await
-                                {
-                                    error!("Failed to save player advancement on disconnect: {e}");
-                                }
-                            },
-                            client.await_tasks(),
-                        )
-                        .await;
-                    } else {
-                        client.close().await;
                         client.await_tasks().await;
+                        player.remove().await;
+                        if let Err(error) = server.player_data_storage.handle_player_leave(&player)
+                        {
+                            error!("Failed to save player data on disconnect: {error}");
+                        }
+                        server.remove_player(&player);
                     }
                 }
             }
@@ -858,9 +784,11 @@ fn setup_stdin_console(server: &Arc<Server>) {
             } else {
                 break;
             }
-            // Vanilla's BufferedReader accepts a final line without a newline as a valid
-            // command, so a short read here is EOF, not a malformed command.
+            if line.is_empty() || line.as_bytes()[line.len() - 1] != b'\n' {
+                warn!("Console command was not terminated with a newline");
+            }
             let command = line.trim();
+            // Vanilla ignores empty console input instead of answering with an unknown-command error.
             if command.is_empty() {
                 continue;
             }
@@ -871,33 +799,22 @@ fn setup_stdin_console(server: &Arc<Server>) {
     });
     let server_clone = server.clone();
     server.spawn_task(async move {
-        // The stop command cancels this server's token only, so watch that instead of the
-        // process-wide one; the per-server token is also cancelled when the process stops.
-        let stop = server_clone.stop_token.clone();
         while !SHOULD_STOP.load(Ordering::Relaxed) {
             // stdin may never reach EOF (a pipe), so stopping must wake this up too
             let command = select! {
                 command = rx.recv() => command,
-                () = stop.cancelled() => None,
+                () = STOP_INTERRUPT.cancelled() => None,
             };
             let Some(command) = command else {
                 break;
             };
-            if command.is_empty() {
-                continue;
-            }
             let mut event = ServerCommandEvent::new(command.clone());
-            server_clone
-                .plugin_manager
-                .fire(&server_clone, &mut event)
-                .await;
-            if !event.cancelled
-                && let Some(source) = command::CommandSender::Console.into_source(&server_clone)
-            {
-                server_clone
-                    .command_dispatcher
-                    .load()
-                    .handle_command(&source, command.as_str());
+            event = server_clone.plugin_manager.fire(&server_clone, event).await;
+            if !event.cancelled {
+                server_clone.command_dispatcher.load().handle_command(
+                    &command::CommandSender::Console.into_source(&server_clone),
+                    command.as_str(),
+                );
             }
         }
     });
@@ -916,9 +833,10 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
 
     std::thread::spawn(move || {
         while !SHOULD_STOP.load(Ordering::Relaxed) {
-            let readline = rl.readline("");
+            let readline = rl.readline("$ ");
             match readline {
                 Ok(line) => {
+                    // Vanilla ignores an empty console line instead of answering with an unknown-command error.
                     if line.trim().is_empty() {
                         continue;
                     }
@@ -954,8 +872,7 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
     server.clone().spawn_task(async move {
         while !SHOULD_STOP.load(Ordering::Relaxed) {
             let t1 = rx.recv();
-            // Watches the per-server token: stop cancels that one, not the process-wide one.
-            let t2 = server.stop_token.cancelled();
+            let t2 = STOP_INTERRUPT.cancelled();
 
             let result = select! {
                 line = t1 => line,
@@ -964,14 +881,12 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
 
             if let Some(line) = result {
                 let mut event = ServerCommandEvent::new(line.clone());
-                server.plugin_manager.fire(&server, &mut event).await;
-                if !event.cancelled
-                    && let Some(source) = command::CommandSender::Console.into_source(&server)
-                {
-                    server
-                        .command_dispatcher
-                        .load()
-                        .handle_command(&source, &line);
+                event = server.plugin_manager.fire(&server, event).await;
+                if !event.cancelled {
+                    server.command_dispatcher.load().handle_command(
+                        &command::CommandSender::Console.into_source(&server),
+                        &line,
+                    );
                 }
                 let _ = tx_reply.send(1).await;
             } else {
@@ -984,10 +899,8 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
 }
 
 fn scrub_address(ip: &str) -> String {
-    // Paper's scrub-ips keeps the separators and masks the rest, so the shape of an
-    // address (IPv4 vs IPv6, port) stays readable.
     ip.chars()
-        .map(|ch| if ch == '.' || ch == ':' { ch } else { '#' })
+        .map(|ch| if ch == '.' || ch == ':' { ch } else { 'x' })
         .collect()
 }
 
@@ -1043,39 +956,5 @@ fn adjust_file_descriptor_limit() {
             Consider increasing the limit with `ulimit -n 65535` or setting `LimitNOFILE=65535` in systemd.",
             current_rlim.rlim_cur
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{deregister_before_flush, scrub_address};
-
-    #[test]
-    fn scrub_address_keeps_separators() {
-        assert_eq!(scrub_address("192.168.0.1:25565"), "###.###.#.#:#####");
-        assert_eq!(scrub_address("[::1]:25565"), "#::##:#####");
-    }
-
-    #[tokio::test]
-    async fn disconnect_deregisters_before_flushing() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
-        let flushed_early = Arc::new(AtomicBool::new(false));
-        let observed = flushed_early.clone();
-        deregister_before_flush(
-            async move {
-                assert!(
-                    !observed.load(Ordering::SeqCst),
-                    "packet flush started before the player was deregistered"
-                );
-            },
-            async move {
-                flushed_early.store(true, Ordering::SeqCst);
-            },
-        )
-        .await;
     }
 }

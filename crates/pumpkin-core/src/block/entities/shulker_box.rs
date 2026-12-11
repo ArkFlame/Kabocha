@@ -4,8 +4,6 @@ use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::Taggable;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::random::xoroshiro128::Xoroshiro;
-use pumpkin_util::random::{RandomImpl, get_seed};
 use std::any::Any;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +19,6 @@ pub struct ShulkerBoxBlockEntity {
     pub items: RwLock<[ItemStack; Self::INVENTORY_SIZE]>,
     pub dirty: AtomicBool,
     pub comparator_dirty: AtomicBool,
-    pub animation: std::sync::Mutex<AnimationState>,
 
     // Viewer
     pub viewers: ViewerCountTracker,
@@ -46,7 +43,6 @@ impl BlockEntity for ShulkerBoxBlockEntity {
             items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
             dirty: AtomicBool::new(false),
             comparator_dirty: AtomicBool::new(false),
-            animation: std::sync::Mutex::new(AnimationState::default()),
             viewers: ViewerCountTracker::new(),
             metadata: super::ContainerMetadata::from_nbt(nbt),
         };
@@ -68,13 +64,6 @@ impl BlockEntity for ShulkerBoxBlockEntity {
     }
 
     fn tick(&self, world: &Arc<World>) {
-        let neighbour_update_due = self
-            .animation
-            .lock()
-            .is_ok_and(|mut animation| animation.step());
-        if neighbour_update_due {
-            world.update_neighbors(&self.position, None);
-        }
         self.viewers
             .update_viewer_count::<Self>(self, world, &self.position);
     }
@@ -158,10 +147,6 @@ impl BlockEntity for ShulkerBoxBlockEntity {
         Some(nbt)
     }
 
-    fn client_update_tag(&self, _saved: NbtCompound) -> NbtCompound {
-        NbtCompound::new()
-    }
-
     fn bedrock_block_actor_data(
         &self,
         state_id: pumpkin_data::BlockStateId,
@@ -188,95 +173,16 @@ impl BlockEntity for ShulkerBoxBlockEntity {
 impl ViewerCountListener for ShulkerBoxBlockEntity {
     fn on_container_open(&self, world: &Arc<World>, position: &BlockPos) {
         Self::play_sound(world, position, 1);
-        world.emit_game_event(
-            pumpkin_data::game_event::GameEvent::ContainerOpen.name(),
-            position.to_centered_f64(),
-        );
+        // TODO: this.world.emitGameEvent(player, GameEvent.CONTAINER_OPEN, this.pos);
     }
 
     fn on_container_close(&self, world: &Arc<World>, position: &BlockPos) {
         Self::play_sound(world, position, 0);
-        world.emit_game_event(
-            pumpkin_data::game_event::GameEvent::ContainerClose.name(),
-            position.to_centered_f64(),
-        );
+        // TODO: this.world.emitGameEvent(player, GameEvent.CONTAINER_CLOSE, this.pos);
     }
 
     fn on_viewer_count_update(&self, world: &Arc<World>, position: &BlockPos, _old: u16, new: u16) {
         world.add_synced_block_event(*position, Self::OPEN_ANIMATION_EVENT_TYPE, new as u8);
-    }
-}
-
-/// Lid animation state, mirroring vanilla `ShulkerBoxBlockEntity.AnimationStatus`
-/// with the progress kept as a fraction of the fully open lid.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct AnimationState {
-    pub status: AnimationStatus,
-    pub progress: f32,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AnimationStatus {
-    #[default]
-    Closed,
-    Opening,
-    Opened,
-    Closing,
-}
-
-impl AnimationState {
-    /// Progress added or removed per tick (vanilla `updateAnimation`).
-    pub const STEP: f32 = 0.1;
-
-    /// Applies the open-count block event (`data` = viewer count), mirroring vanilla
-    /// `ShulkerBoxBlockEntity.triggerEvent`: 0 closes, 1 opens and any higher viewer
-    /// count leaves the status unchanged. Vanilla never drops the event.
-    pub const fn on_open_count(&mut self, open_count: u8) {
-        match open_count {
-            0 => self.status = AnimationStatus::Closing,
-            1 => self.status = AnimationStatus::Opening,
-            _ => {}
-        }
-    }
-
-    /// Advances the lid by one tick.
-    ///
-    /// Returns true when vanilla `updateAnimation` calls `doNeighborUpdates`: the first
-    /// tick of an opening or closing lid, and the tick it reaches fully open or closed.
-    pub fn step(&mut self) -> bool {
-        match self.status {
-            AnimationStatus::Opening => {
-                let started = self.progress == 0.0;
-                self.progress = (self.progress + Self::STEP).min(1.0);
-                if self.progress >= 1.0 {
-                    self.status = AnimationStatus::Opened;
-                    return true;
-                }
-                started
-            }
-            AnimationStatus::Closing => {
-                let started = self.progress == 1.0;
-                self.progress = (self.progress - Self::STEP).max(0.0);
-                if self.progress <= 0.0 {
-                    self.status = AnimationStatus::Closed;
-                    return true;
-                }
-                started
-            }
-            AnimationStatus::Opened | AnimationStatus::Closed => false,
-        }
-    }
-
-    /// True once the lid is fully open (vanilla `getAnimationProgress(1.0F) >= 1.0F`).
-    #[must_use]
-    pub fn is_fully_open(&self) -> bool {
-        self.progress >= 1.0
-    }
-
-    /// True while the lid is fully closed (vanilla `getAnimationStatus() == CLOSED`).
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        self.status == AnimationStatus::Closed
     }
 }
 
@@ -292,10 +198,14 @@ impl ShulkerBoxBlockEntity {
             items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
             dirty: AtomicBool::new(false),
             comparator_dirty: AtomicBool::new(false),
-            animation: std::sync::Mutex::new(AnimationState::default()),
             viewers: ViewerCountTracker::new(),
             metadata: super::ContainerMetadata::default(),
         }
+    }
+
+    pub fn update_viewers(&self, world: &Arc<World>) {
+        let viewer_count = self.viewers.current.load(Ordering::Relaxed);
+        Self::play_sound(world, &self.position, i32::from(viewer_count));
     }
 
     fn play_sound(world: &World, position: &BlockPos, viewer_count: i32) {
@@ -305,16 +215,7 @@ impl ShulkerBoxBlockEntity {
             Sound::BlockShulkerBoxClose
         };
 
-        // Vanilla `ShulkerBoxBlockEntity.startOpen`/`stopOpen`: volume 0.5 and a
-        // random pitch in [0.9, 1.0) at the block centre.
-        let mut rng = Xoroshiro::from_seed(get_seed());
-        world.play_sound_fine(
-            sound,
-            SoundCategory::Blocks,
-            &position.to_centered_f64(),
-            0.5,
-            rng.next_f32() * 0.1 + 0.9,
-        );
+        world.play_sound(sound, SoundCategory::Blocks, &position.to_f64());
     }
 }
 
@@ -441,45 +342,6 @@ pub fn build_shulker_box_actor(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn opening_event_reverses_closing_and_extra_viewers_keep_status() {
-        let mut state = AnimationState::default();
-        assert!(state.is_closed());
-        state.on_open_count(1);
-        assert_eq!(state.status, AnimationStatus::Opening);
-        assert!(!state.is_closed());
-        state.on_open_count(0);
-        assert_eq!(state.status, AnimationStatus::Closing);
-        // Vanilla sets OPENING even while closing and ignores counts above 1.
-        state.on_open_count(1);
-        assert_eq!(state.status, AnimationStatus::Opening);
-        state.on_open_count(2);
-        assert_eq!(state.status, AnimationStatus::Opening);
-    }
-
-    #[test]
-    fn lid_updates_neighbours_on_open_start_and_end_only() {
-        let mut state = AnimationState::default();
-        state.on_open_count(1);
-        let updates: Vec<bool> = (0..10).map(|_| state.step()).collect();
-        assert_eq!(updates.first(), Some(&true));
-        assert_eq!(updates.last(), Some(&true));
-        assert!(updates[1..9].iter().all(|due| !due));
-    }
-
-    #[test]
-    fn lid_reaches_fully_open_after_ten_ticks() {
-        let mut state = AnimationState::default();
-        state.on_open_count(1);
-        for _ in 0..9 {
-            state.step();
-        }
-        assert!(!state.is_fully_open());
-        state.step();
-        assert!(state.is_fully_open());
-        assert_eq!(state.status, AnimationStatus::Opened);
-    }
 
     #[test]
     fn shulker_box_actor_builder() {

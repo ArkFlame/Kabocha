@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::block::entities::bed::BedBlockEntity;
+use crate::entity::passive::villager::VillagerEntity;
 use crate::world::{Explosion, ExplosionInteraction};
 use pumpkin_data::block_properties::BedPart;
 use pumpkin_data::damage::DamageType;
@@ -21,14 +22,9 @@ use crate::block::{
     OnPlaceArgs, OnStateReplacedArgs, PathComputationType, PlacedArgs,
 };
 use crate::entity::dismount_helper;
-use crate::entity::passive::villager::VillagerEntity;
 use crate::entity::{Entity, EntityBase, player::Player};
-use crate::plugin::api::events::player::player_bed::{
-    BedFailReason, PlayerBedFailEnterEvent, resolve_fail_message,
-};
 use crate::world::World;
 use pumpkin_data::HorizontalFacingExt;
-use pumpkin_util::text::TextComponent;
 
 type BedProperties = pumpkin_data::block_properties::WhiteBedLikeProperties;
 
@@ -77,20 +73,14 @@ impl BlockBehaviour for BedBlock {
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
         if let Some(player) = args.player {
             let facing = player.get_entity().get_horizontal_facing();
-            let head_pos = args.position.offset(facing.to_offset());
-            // AbstractBedBlock#getStateForPlacement requires the head position to
-            // be inside the world border.
-            let head_inside_border = args.world.is_none_or(|world| {
-                world.worldborder.lock().is_ok_and(|border| {
-                    border.is_within_bounds(f64::from(head_pos.0.x), f64::from(head_pos.0.z), 1.0)
-                })
-            });
-            return head_inside_border
+            return args
+                .block_accessor
+                .get_block_state(args.position)
+                .replaceable()
                 && args
                     .block_accessor
-                    .get_block_state(args.position)
-                    .replaceable()
-                && args.block_accessor.get_block_state(&head_pos).replaceable();
+                    .get_block_state(&args.position.offset(facing.to_offset()))
+                    .replaceable();
         }
         true
     }
@@ -211,23 +201,6 @@ impl BlockBehaviour for BedBlock {
     }
 }
 
-/// Fires the Paper-style bed fail event and returns the message to send.
-/// `None` means the event was cancelled and no failure handling should run.
-fn fire_bed_fail_event(
-    world: &Arc<World>,
-    player: &Arc<Player>,
-    bed_head_pos: BlockPos,
-    reason: BedFailReason,
-    default_message: TextComponent,
-) -> Option<TextComponent> {
-    let Some(server) = world.server.upgrade() else {
-        return Some(default_message);
-    };
-    let mut event = PlayerBedFailEnterEvent::new(player.clone(), bed_head_pos, reason);
-    server.plugin_manager.fire_blocking(&server, &mut event);
-    resolve_fail_message(event.cancelled, event.message, default_message)
-}
-
 impl BedBlock {
     #[expect(clippy::too_many_lines)]
     fn use_bed(
@@ -239,32 +212,17 @@ impl BedBlock {
         let state_id = world.get_block_state_id(position);
         let bed_props = BedProperties::from_state_id(state_id);
 
-        let (bed_head_pos, bed_foot_pos, other_half_pos) = if bed_props.part == BedPart::Head {
+        let (bed_head_pos, bed_foot_pos) = if bed_props.part == BedPart::Head {
             (
                 *position,
-                position.offset(bed_props.facing.opposite().to_offset()),
                 position.offset(bed_props.facing.opposite().to_offset()),
             )
         } else {
-            (
-                position.offset(bed_props.facing.to_offset()),
-                *position,
-                position.offset(bed_props.facing.to_offset()),
-            )
+            (position.offset(bed_props.facing.to_offset()), *position)
         };
 
-        // AbstractBedBlock#useWithoutItem ignores a half whose partner is not the
-        // same block with the opposite part (e.g. a lone half from /setblock).
-        let (other_block, other_state) = world.get_block_and_state(&other_half_pos);
-        if other_block != block
-            || BedProperties::from_state_id(other_state.id).part == bed_props.part
-        {
-            return BlockActionResult::Consume;
-        }
-
-        // Explode if bed rule explodes (EnvironmentAttributes.BED_RULE).
-        // Vanilla checks destroyOnUse before the occupied branch.
-        if world.dimension.bed_rule.explodes {
+        // BedRule.destroyOnUse: BedBlock explodes
+        if world.dimension.bed_rule.destroy_on_use {
             world.break_block(&bed_head_pos, None, BlockFlags::SKIP_DROPS);
             world.break_block(&bed_foot_pos, None, BlockFlags::SKIP_DROPS);
 
@@ -273,7 +231,6 @@ impl BedBlock {
                 bed_head_pos.to_centered_f64(),
                 world.get_block_interaction(ExplosionInteraction::Block),
             )
-            .with_fire()
             .with_damage_type(DamageType::BAD_RESPAWN_POINT);
             world.run_explosion(&explosion);
 
@@ -284,30 +241,48 @@ impl BedBlock {
         let can_sleep = world.dimension.bed_rule.can_sleep(is_dark);
         let can_set_spawn = world.dimension.bed_rule.can_set_spawn(is_dark);
 
-        // AbstractBedBlock#useWithoutItem handles an occupied bed before any
-        // range, obstruction or sleep rule check.
-        if bed_props.occupied {
-            // Mirrors AbstractBedBlock#kickVillagerOutOfBed: wake a sleeping villager
-            // occupying the bed instead of showing the occupied message to the player.
-            let bed_box = BoundingBox::from_block(&bed_head_pos);
-            let mut kicked_villager = false;
-            for entity in
-                world.get_entities_of_type_at_box(&bed_box, |t| t == &EntityType::VILLAGER)
-            {
-                let Some(villager) = entity.cast_any().downcast_ref::<VillagerEntity>() else {
-                    continue;
-                };
-                if villager.is_sleeping() {
-                    villager.wake_up();
-                    kicked_villager = true;
-                    break;
-                }
-            }
+        if !can_set_spawn && !can_sleep {
+            player.send_system_message_raw(
+                &pumpkin_macros::translate_cross!(
+                    translation::java::BLOCK_MINECRAFT_BED_NO_SLEEP,
+                    translation::bedrock::TILE_BED_NOSLEEP
+                ),
+                true,
+            );
+            return BlockActionResult::SuccessServer;
+        }
 
-            // Vanilla kicks the sleeping villager out and then returns
-            // (AbstractBedBlock#useWithoutItem); the player has to use the bed
-            // again to actually sleep.
-            if !kicked_villager {
+        // Make sure the bed is not obstructed
+        if world.get_block_state(&bed_head_pos.up()).is_solid()
+            || world.get_block_state(&bed_foot_pos.up()).is_solid()
+        {
+            player.send_system_message_raw(
+                &pumpkin_macros::translate_cross!(
+                    translation::java::BLOCK_MINECRAFT_BED_OBSTRUCTED,
+                    translation::bedrock::TILE_BED_OBSTRUCTED
+                ),
+                true,
+            );
+            return BlockActionResult::SuccessServer;
+        }
+
+        // Make sure the bed is not occupied
+        if bed_props.occupied {
+            // Mirror `AbstractBedBlock#kickVillagerOutOfBed()` by waking a sleeping
+            // villager from an occupied bed.
+            //
+            // PARITY BUG: wakes the first villager within the registry order inside
+            // the bounding box; even if that village is asleep in an adjacent bed.
+            let bed_box = BoundingBox::from_block(&bed_head_pos);
+            let entities =
+                world.get_entities_of_type_at_box(&bed_box, |e| e == &EntityType::VILLAGER);
+            let villager = entities
+                .iter()
+                .filter_map(|e| e.cast_any().downcast_ref::<VillagerEntity>())
+                .find(|v| v.is_sleeping());
+            if let Some(villager) = villager {
+                villager.wake_up();
+            } else {
                 player.send_system_message_raw(
                     &pumpkin_macros::translate_cross!(
                         translation::java::BLOCK_MINECRAFT_BED_OCCUPIED,
@@ -319,53 +294,21 @@ impl BedBlock {
             return BlockActionResult::SuccessServer;
         }
 
-        // ServerPlayer#getBedResult returns OTHER_PROBLEM (no message) for a
-        // player that is already sleeping or dead.
-        if player.is_sleeping() || !player.living_entity.is_alive() {
-            return BlockActionResult::SuccessServer;
-        }
-
-        // Make sure player is close enough (ServerPlayer#getBedResult checks the
-        // reachable range before the obstruction).
+        // Make sure player is close enough
         if !player
             .position()
-            .is_within_bounds(bed_head_pos.to_f64(), 3.0, 2.0, 3.0)
+            .is_within_bounds(bed_head_pos.to_f64(), 3.0, 3.0, 3.0)
             && !player
                 .position()
-                .is_within_bounds(bed_foot_pos.to_f64(), 3.0, 2.0, 3.0)
+                .is_within_bounds(bed_foot_pos.to_f64(), 3.0, 3.0, 3.0)
         {
-            if let Some(message) = fire_bed_fail_event(
-                world,
-                player,
-                bed_head_pos,
-                BedFailReason::TooFarAway,
-                pumpkin_macros::translate_cross!(
+            player.send_system_message_raw(
+                &pumpkin_macros::translate_cross!(
                     translation::java::BLOCK_MINECRAFT_BED_TOO_FAR_AWAY,
                     translation::bedrock::TILE_BED_TOOFAR
                 ),
-            ) {
-                player.send_system_message_raw(&message, true);
-            }
-            return BlockActionResult::SuccessServer;
-        }
-
-        // Make sure the bed is not obstructed. Vanilla ServerPlayer#bedBlocked
-        // uses Player#freeAt, i.e. `!isSuffocating`.
-        if world.get_block_state(&bed_head_pos.up()).is_suffocating()
-            || world.get_block_state(&bed_foot_pos.up()).is_suffocating()
-        {
-            if let Some(message) = fire_bed_fail_event(
-                world,
-                player,
-                bed_head_pos,
-                BedFailReason::Obstructed,
-                pumpkin_macros::translate_cross!(
-                    translation::java::BLOCK_MINECRAFT_BED_OBSTRUCTED,
-                    translation::bedrock::TILE_BED_OBSTRUCTED
-                ),
-            ) {
-                player.send_system_message_raw(&message, true);
-            }
+                true,
+            );
             return BlockActionResult::SuccessServer;
         }
 
@@ -387,26 +330,19 @@ impl BedBlock {
 
         // Make sure the time and weather allows sleep
         if !can_sleep {
-            if let Some(message) = fire_bed_fail_event(
-                world,
-                player,
-                bed_head_pos,
-                BedFailReason::NoSleep,
-                pumpkin_macros::translate_cross!(
+            player.send_system_message_raw(
+                &pumpkin_macros::translate_cross!(
                     translation::java::BLOCK_MINECRAFT_BED_NO_SLEEP,
                     translation::bedrock::TILE_BED_NOSLEEP
                 ),
-            ) {
-                player.send_system_message_raw(&message, true);
-            }
+                true,
+            );
             return BlockActionResult::SuccessServer;
         }
 
-        // Make sure there are no monsters nearby. Vanilla skips this in creative
-        // and only scans around the head (ServerPlayer#getBedResult).
+        // Make sure there are no monsters nearby
         for entity in world.entities.load().iter() {
-            if player.gamemode.load() == GameMode::Creative
-                || !entity_prevents_sleep(entity.get_entity())
+            if !entity_prevents_sleep(entity.get_entity())
                 || entity
                     .get_mob()
                     .is_some_and(|mob| !mob.is_preventing_player_rest(player.as_ref()))
@@ -415,19 +351,16 @@ impl BedBlock {
             }
 
             let pos = entity.get_entity().pos.load();
-            if pos.is_within_bounds(bed_head_pos.to_f64(), 8.0, 5.0, 8.0) {
-                if let Some(message) = fire_bed_fail_event(
-                    world,
-                    player,
-                    bed_head_pos,
-                    BedFailReason::NotSafe,
-                    pumpkin_macros::translate_cross!(
+            if pos.is_within_bounds(bed_head_pos.to_f64(), 8.0, 5.0, 8.0)
+                || pos.is_within_bounds(bed_foot_pos.to_f64(), 8.0, 5.0, 8.0)
+            {
+                player.send_system_message_raw(
+                    &pumpkin_macros::translate_cross!(
                         translation::java::BLOCK_MINECRAFT_BED_NOT_SAFE,
                         translation::bedrock::TILE_BED_NOTSAFE
                     ),
-                ) {
-                    player.send_system_message_raw(&message, true);
-                }
+                    true,
+                );
                 return BlockActionResult::SuccessServer;
             }
         }
@@ -438,19 +371,16 @@ impl BedBlock {
                     player.clone(),
                     bed_head_pos,
                 );
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return BlockActionResult::SuccessServer;
             }
         }
 
         player.sleep(bed_head_pos);
-        // ServerPlayer#startSleepInBed only fires SLEPT_IN_BED when canSetSpawn.
-        if can_set_spawn {
-            player.trigger_advancement(
-                crate::entity::player::advancement::trigger::AdvancementTrigger::SleptInBed,
-            );
-        }
+        player.trigger_advancement(
+            crate::entity::player::advancement::trigger::AdvancementTrigger::SleptInBed,
+        );
         player.increment_stat(
             pumpkin_data::statistic::StatisticCategory::Custom,
             pumpkin_data::statistic::CustomStatistic::SleepInBed as i32,
@@ -577,41 +507,6 @@ fn find_stand_up_position_at_offset(
     })
 }
 
-/// Added to the bed's sleep height by `LivingEntity#setPosToBed` (`adjustHeight`).
-pub const SLEEP_HEIGHT_OFFSET: f64 = 0.125;
-
-/// Vanilla `AbstractBedBlock#getSleepHeight`: the top of the bed's collision shape.
-pub fn sleep_height(state: &BlockState) -> Option<f64> {
-    state
-        .get_block_collision_shapes()
-        .map(|shape| shape.max.y)
-        .reduce(f64::max)
-}
-
-/// The position whose collision shape determines `getSleepHeight`. Vanilla
-/// `StrawBedBlock#getSleepHeight` redirects the head half to the connected foot
-/// (the straw surface), whose shape is lower than the head's pillow shape.
-fn sleep_shape_pos(head_pos: BlockPos, state: &BlockState) -> BlockPos {
-    if state.id.to_block() == &Block::STRAW_BED {
-        let props = BedProperties::from_state_id(state.id);
-        if props.part == BedPart::Head {
-            return head_pos.offset(props.facing.opposite().to_offset());
-        }
-    }
-    head_pos
-}
-
-/// Sleep height for the head position a player lies on, matching vanilla
-/// `AbstractBedBlock#getSleepHeight` including the straw bed override.
-pub fn player_sleep_height(world: &Arc<World>, head_pos: BlockPos, head_state: &BlockState) -> f64 {
-    if head_state.id.to_block() == &Block::STRAW_BED {
-        let shape_pos = sleep_shape_pos(head_pos, head_state);
-        sleep_height(world.get_block_state(&shape_pos)).unwrap_or(0.0)
-    } else {
-        sleep_height(head_state).unwrap_or(0.0)
-    }
-}
-
 fn is_bunk_bed(world: &World, pos: &BlockPos) -> bool {
     world
         .get_block(&pos.down())
@@ -668,38 +563,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sleep_height_plus_offset_is_the_bed_top() {
-        // Vanilla bed shape tops out at 9/16; setPosToBed then adds 0.125 (= 0.6875).
-        let height = sleep_height(&Block::WHITE_BED.states[0]).map(|h| h + SLEEP_HEIGHT_OFFSET);
-        assert_eq!(height, Some(0.6875));
-    }
-
-    #[test]
-    fn straw_bed_sleep_shape_is_the_lower_foot_surface() {
-        use pumpkin_data::block_properties::HorizontalFacing;
-
-        // Vanilla StrawBedBlock#getSleepHeight redirects the head to the foot's
-        // shape (4/16 = 0.25) instead of the head's pillow shape (5/16 = 0.3125).
-        let mut props = BedProperties::default(&Block::STRAW_BED);
-        props.part = BedPart::Head;
-        props.facing = HorizontalFacing::North;
-        let head_state = props.to_state_id(&Block::STRAW_BED).to_state();
-        assert_eq!(sleep_height(head_state), Some(0.3125));
-
-        let head_pos = BlockPos(Vector3::new(5, 64, 5));
-        let foot_pos = sleep_shape_pos(head_pos, head_state);
-        assert_eq!(
-            foot_pos,
-            head_pos.offset(props.facing.opposite().to_offset())
-        );
-
-        props.part = BedPart::Foot;
-        let foot_state = props.to_state_id(&Block::STRAW_BED).to_state();
-        assert_eq!(sleep_height(foot_state), Some(0.25));
-        assert!(sleep_height(foot_state) < sleep_height(head_state));
-    }
-
-    #[test]
     fn stand_up_offset_order_matches_vanilla() {
         assert_eq!(
             bed_stand_up_offsets(BlockDirection::North, BlockDirection::East),
@@ -718,124 +581,5 @@ mod tests {
                 (0, 1),
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn bed_break_foot_drops_bed() {
-        use pumpkin_data::block_properties::HorizontalFacing;
-        use pumpkin_util::math::vector2::Vector2;
-        use pumpkin_world::chunk::ChunkData;
-
-        let folder = tempfile::tempdir().unwrap();
-        let world = crate::entity::ai::test_support::world(&folder);
-        world
-            .level
-            .loaded_chunks
-            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
-
-        let foot_pos = BlockPos::new(0, 64, 0);
-        let mut foot_props = BedProperties::default(&Block::RED_BED);
-        foot_props.facing = HorizontalFacing::South;
-        foot_props.part = BedPart::Foot;
-        let foot_state = foot_props.to_state_id(&Block::RED_BED);
-        world.set_block_state(&foot_pos, foot_state, BlockFlags::NOTIFY_ALL);
-
-        BedBlock.placed(PlacedArgs {
-            world: &world,
-            block: &Block::RED_BED,
-            state_id: foot_state,
-            old_state_id: Block::AIR.default_state.id,
-            position: &foot_pos,
-            notify: true,
-        });
-
-        assert_eq!(world.entities.load().len(), 0);
-        world.break_block(&foot_pos, None, BlockFlags::NOTIFY_ALL);
-        let entities = world.entities.load();
-        assert_eq!(entities.len(), 1);
-        let item_entity = entities[0].get_item_entity().expect("expected item entity");
-        assert_eq!(
-            item_entity.get_item_stack().lock().unwrap().item,
-            &pumpkin_data::item::Item::RED_BED
-        );
-    }
-
-    #[tokio::test]
-    async fn bed_break_head_drops_bed() {
-        use pumpkin_data::block_properties::HorizontalFacing;
-        use pumpkin_util::math::vector2::Vector2;
-        use pumpkin_world::chunk::ChunkData;
-
-        let folder = tempfile::tempdir().unwrap();
-        let world = crate::entity::ai::test_support::world(&folder);
-        world
-            .level
-            .loaded_chunks
-            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
-
-        let foot_pos = BlockPos::new(0, 64, 0);
-        let mut foot_props = BedProperties::default(&Block::RED_BED);
-        foot_props.facing = HorizontalFacing::South;
-        foot_props.part = BedPart::Foot;
-        let foot_state = foot_props.to_state_id(&Block::RED_BED);
-        world.set_block_state(&foot_pos, foot_state, BlockFlags::NOTIFY_ALL);
-
-        BedBlock.placed(PlacedArgs {
-            world: &world,
-            block: &Block::RED_BED,
-            state_id: foot_state,
-            old_state_id: Block::AIR.default_state.id,
-            position: &foot_pos,
-            notify: true,
-        });
-
-        let head_pos = foot_pos.offset(foot_props.facing.to_offset());
-        assert_eq!(world.entities.load().len(), 0);
-        world.break_block(&head_pos, None, BlockFlags::NOTIFY_ALL);
-        let entities = world.entities.load();
-        assert_eq!(entities.len(), 1);
-        let item_entity = entities[0].get_item_entity().expect("expected item entity");
-        assert_eq!(
-            item_entity.get_item_stack().lock().unwrap().item,
-            &pumpkin_data::item::Item::RED_BED
-        );
-    }
-
-    #[tokio::test]
-    async fn bed_break_creative_drops_nothing() {
-        use pumpkin_data::block_properties::HorizontalFacing;
-        use pumpkin_util::math::vector2::Vector2;
-        use pumpkin_world::chunk::ChunkData;
-
-        let folder = tempfile::tempdir().unwrap();
-        let world = crate::entity::ai::test_support::world(&folder);
-        world
-            .level
-            .loaded_chunks
-            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
-
-        let foot_pos = BlockPos::new(0, 64, 0);
-        let mut foot_props = BedProperties::default(&Block::RED_BED);
-        foot_props.facing = HorizontalFacing::South;
-        foot_props.part = BedPart::Foot;
-        let foot_state = foot_props.to_state_id(&Block::RED_BED);
-        world.set_block_state(&foot_pos, foot_state, BlockFlags::NOTIFY_ALL);
-
-        BedBlock.placed(PlacedArgs {
-            world: &world,
-            block: &Block::RED_BED,
-            state_id: foot_state,
-            old_state_id: Block::AIR.default_state.id,
-            position: &foot_pos,
-            notify: true,
-        });
-
-        assert_eq!(world.entities.load().len(), 0);
-        world.break_block(
-            &foot_pos,
-            None,
-            BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS,
-        );
-        assert_eq!(world.entities.load().len(), 0);
     }
 }

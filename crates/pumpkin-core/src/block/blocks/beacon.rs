@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use pumpkin_data::translation;
+use pumpkin_inventory::Inventory;
 use pumpkin_inventory::beacon_screen_handler::create_beacon_handler;
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_inventory::screen_handler::{
@@ -10,11 +11,11 @@ use pumpkin_inventory::screen_handler::{
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::text::TextComponent;
 
-use crate::block::entities::PropertyDelegate;
 use crate::block::registry::BlockActionResult;
 use crate::block::{BlockBehaviour, GetScreenHandlerFactoryArgs, NormalUseArgs};
 
-struct BeaconScreenFactory(Arc<dyn PropertyDelegate>);
+// Create the factory just like ChestScreenFactory
+struct BeaconScreenFactory(Arc<dyn Inventory>);
 
 impl ScreenHandlerFactory for BeaconScreenFactory {
     fn create_screen_handler(
@@ -23,8 +24,10 @@ impl ScreenHandlerFactory for BeaconScreenFactory {
         player_inventory: &Arc<PlayerInventory>,
         _player: &dyn InventoryPlayer,
     ) -> Option<SharedScreenHandler> {
-        let handler = create_beacon_handler(sync_id, player_inventory, &self.0);
-        Some(Arc::new(Mutex::new(handler)) as SharedScreenHandler)
+        let concrete_handler = create_beacon_handler(sync_id, player_inventory, self.0.clone());
+        let concrete_arc = Arc::new(Mutex::new(concrete_handler));
+
+        Some(concrete_arc as SharedScreenHandler)
     }
 
     fn get_display_name(&self) -> TextComponent {
@@ -40,30 +43,26 @@ pub struct BeaconBlock;
 
 impl BlockBehaviour for BeaconBlock {
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
-        if let Some(factory) = self.get_screen_handler_factory(GetScreenHandlerFactoryArgs {
+        self.get_screen_handler_factory(GetScreenHandlerFactoryArgs {
             server: args.server,
             world: args.world,
             block: args.block,
             position: args.position,
             player: args.player,
-        }) {
-            // Vanilla awards INTERACT_WITH_BEACON only when openMenu(beacon).isPresent(), so a
-            // cancelled or failed menu open (InventoryOpenEvent, locked container) must not count.
-            if args
-                .player
-                .open_handled_screen(factory.as_ref(), Some(*args.position))
-                .is_some()
-            {
-                args.player.increment_stat(
-                    pumpkin_data::statistic::StatisticCategory::Custom,
-                    pumpkin_data::statistic::CustomStatistic::InteractWithBeacon as i32,
-                    1,
-                );
-            }
-        }
+        })
+        .map_or(BlockActionResult::Fail, |factory| {
+            args.player.increment_stat(
+                pumpkin_data::statistic::StatisticCategory::Custom,
+                pumpkin_data::statistic::CustomStatistic::InteractWithBeacon as i32,
+                1,
+            );
 
-        // useWithoutItem always returns SUCCESS, even with no beacon entity or a cancelled menu.
-        BlockActionResult::Success
+            // Open the screen using the factory
+            args.player
+                .open_handled_screen(factory.as_ref(), Some(*args.position));
+
+            BlockActionResult::Success
+        })
     }
 
     fn get_screen_handler_factory(
@@ -71,8 +70,7 @@ impl BlockBehaviour for BeaconBlock {
         args: GetScreenHandlerFactoryArgs<'_>,
     ) -> Option<Box<dyn ScreenHandlerFactory>> {
         let block_entity = args.world.get_block_entity(args.position)?;
-        Some(Box::new(BeaconScreenFactory(
-            block_entity.to_property_delegate()?,
-        )))
+        let inventory = block_entity.get_inventory()?;
+        Some(Box::new(BeaconScreenFactory(inventory)))
     }
 }

@@ -3,8 +3,8 @@ use std::sync::{Arc, Weak};
 
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::data_component_impl::food::ConsumableImpl;
+use pumpkin_data::data_component_impl::{EquipmentSlot, PotionDurationScaleImpl};
 use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::{EntityStatus, EntityType};
 use pumpkin_data::game_event::GameEvent;
@@ -14,18 +14,20 @@ use pumpkin_data::potion::Potion;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
+use pumpkin_protocol::bedrock::server::ActorEventID;
+use rand::RngExt;
 
-use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::target_match::TargetMatch;
-use crate::entity::attributes::{Modifier, ModifierOperation};
 use crate::entity::{
     Entity, EntityBase,
     ai::goal::{
-        look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
-        ranged_attack::RangedAttackGoal, revenge::RevengeGoal, swim::SwimGoal,
-        wander_around::WanderAroundGoal,
+        Controls, Goal, active_target::ActiveTargetGoal, look_around::RandomLookAroundGoal,
+        look_at_entity::LookAtEntityGoal, ranged_attack::RangedAttackGoal, revenge::RevengeGoal,
+        swim::SwimGoal, to_goal_ticks, wander_around::WanderAroundGoal,
     },
+    attributes::{Modifier, ModifierOperation},
     custom_sound::CustomSound,
+    living::LivingEntity,
     mob::{
         Mob, MobEntity, RangedAttackMob,
         patrol::{LongDistancePatrolGoal, PatrolData, PatrollingMonster},
@@ -33,20 +35,18 @@ use crate::entity::{
             ObtainRaidLeaderBannerGoal, PathfindToRaidGoal, Raider, RaiderCelebrationGoal,
             RaiderData, RaiderMoveThroughVillageGoal, is_raider,
         },
+        spawn::{EntitySpawnReason, SpawnGroupData},
     },
     projectile::splash_potion::SplashPotionEntity,
 };
 use crate::plugin::api::events::entity::entity_target::TargetReason;
+use crate::world::World;
 use crate::world::game_event::GameEventContext;
 
-/// Vanilla `Witch.SPEED_MODIFIER_DRINKING`: -0.25 `ADD_VALUE` while drinking.
 const SPEED_MODIFIER_DRINKING_ID: &str = "minecraft:drinking";
 const SPEED_MODIFIER_DRINKING_AMOUNT: f64 = -0.25;
-
-/// Vanilla `Witch.performRangedAttack`: 0.45 speed within 2 blocks, else 0.75.
-const fn potion_throw_speed(dist: f64) -> f64 {
-    if dist <= 2.0 { 0.45 } else { 0.75 }
-}
+/// `NearestHealableRaiderTargetGoal.DEFAULT_COOLDOWN`.
+const HEAL_RAIDERS_COOLDOWN: i32 = 200;
 
 fn create_potion_stack(item: &'static Item, potion: &'static Potion) -> ItemStack {
     use pumpkin_data::data_component::DataComponent;
@@ -70,36 +70,14 @@ fn create_potion_stack(item: &'static Item, potion: &'static Potion) -> ItemStac
 /// Represents a Witch, a hostile ranged mob that throws splash potions and drinks restorative potions.
 ///
 /// Wiki: <https://minecraft.wiki/w/Witch>
-const WITCH_HUNTS: &[Hunt] = &[
-    Hunt::new(3, TargetMatch::Type(&EntityType::PLAYER), true),
-    Hunt::new(3, TargetMatch::VILLAGER_LIKE, false),
-    Hunt::new(3, TargetMatch::Type(&EntityType::IRON_GOLEM), true),
-];
-
-/// Vanilla `Witch` healable-raider target goal: `Raider.class`, `mustSee=true`, during a raid.
-/// The `Witch.registerGoals` subselector is `hasActiveRaid() && !target.is(WITCH)`:
-/// any raider but another witch. The health check lives in `performRangedAttack`, which
-/// throws healing or regeneration at every targeted raider (`.vendor/.../Witch.java:64-66`).
-const WITCH_HEALABLE_RAIDERS: Hunt = Hunt::new(2, TargetMatch::Any, true)
-    .only_mobs(is_healable_raider)
-    .gated_by(witch_has_active_raid);
-
-/// Vanilla `NearestHealableRaiderTargetGoal.canUse`: healable raiders only exist during a raid.
-fn witch_has_active_raid(mob: &dyn Mob) -> bool {
-    mob.as_raider().is_some_and(Raider::has_active_raid)
-}
-
-/// Vanilla `Witch` healable-raider subselector: any raider except another witch.
-fn is_healable_raider(mob: &dyn Mob) -> bool {
-    let living = &mob.get_mob_entity().living_entity;
-    mob.as_raider().is_some() && living.entity.entity_type != &EntityType::WITCH
-}
-
 pub struct WitchEntity {
     pub mob_entity: MobEntity,
     pub raider_data: RaiderData,
     drinking_potion: AtomicBool,
     using_time: AtomicI32,
+    /// The cooldown of the heal raiders target goal; while it runs the witch does not target
+    /// players (vanilla `NearestAttackableWitchTargetGoal.canAttack`).
+    heal_cooldown: AtomicI32,
 }
 
 impl WitchEntity {
@@ -111,6 +89,7 @@ impl WitchEntity {
             raider_data: RaiderData::default(),
             drinking_potion: AtomicBool::new(false),
             using_time: AtomicI32::new(0),
+            heal_cooldown: AtomicI32::new(0),
         };
         let mob_arc = Arc::new(witch);
         let mob_weak: Weak<dyn Mob> = {
@@ -146,31 +125,28 @@ impl WitchEntity {
             goal_selector.add_goal(3, Box::new(RandomLookAroundGoal::default()));
 
             target_selector.add_goal(1, Box::new(RevengeGoal::new(true).ignoring(is_raider)));
-            hunting::apply(
-                target_selector,
-                &mob_arc.mob_entity,
-                &[WITCH_HEALABLE_RAIDERS],
+            target_selector.add_goal(
+                2,
+                Box::new(NearestHealableRaiderTargetGoal::new(&mob_arc.mob_entity)),
             );
-            hunting::apply(target_selector, &mob_arc.mob_entity, WITCH_HUNTS);
+            target_selector.add_goal(
+                3,
+                Box::new(ActiveTargetGoal::new(
+                    &mob_arc.mob_entity,
+                    &EntityType::PLAYER,
+                    10,
+                    true,
+                    false,
+                    None::<fn(&LivingEntity, &World) -> bool>,
+                ))
+                .gated_by(can_attack_players),
+            );
         };
 
         mob_arc
     }
 
     pub fn set_drinking_potion(&self, drinking: bool) {
-        // Vanilla `Witch.setDrinkingPotion` swaps the transient speed modifier.
-        self.mob_entity
-            .living_entity
-            .update_attribute(&Attributes::MOVEMENT_SPEED, |speed| {
-                speed.remove_modifier(SPEED_MODIFIER_DRINKING_ID);
-                if drinking {
-                    speed.add_or_replace_modifier(Modifier {
-                        id: SPEED_MODIFIER_DRINKING_ID.to_string(),
-                        amount: SPEED_MODIFIER_DRINKING_AMOUNT,
-                        operation: ModifierOperation::Add,
-                    });
-                }
-            });
         self.drinking_potion.store(drinking, Ordering::Relaxed);
         self.mob_entity
             .living_entity
@@ -230,29 +206,27 @@ impl WitchEntity {
         let mut potion = &Potion::HARMING;
 
         if let Some(target_living) = target.get_living_entity() {
-            if is_raider(target_entity.entity_type) {
-                // Vanilla `Witch.performRangedAttack`: heal low raiders, otherwise
-                // regenerate, then forget the target.
-                if target_living.health.load() <= 4.0 {
-                    potion = &Potion::HEALING;
+            let is_raider = target
+                .get_mob()
+                .is_some_and(|mob| mob.as_raider().is_some());
+            if is_raider {
+                potion = if target_living.health.load() <= 4.0 {
+                    &Potion::HEALING
                 } else {
-                    potion = &Potion::REGENERATION;
-                }
-                self.set_mob_target(None, TargetReason::Unknown);
-            } else {
-                let r: f32 = rand::random();
-                if dist >= 8.0 && !target_living.has_effect(&StatusEffect::SLOWNESS) {
-                    potion = &Potion::SLOWNESS;
-                } else if target_living.health.load() >= 8.0
-                    && !target_living.has_effect(&StatusEffect::POISON)
-                {
-                    potion = &Potion::POISON;
-                } else if dist <= 3.0
-                    && !target_living.has_effect(&StatusEffect::WEAKNESS)
-                    && r < 0.25
-                {
-                    potion = &Potion::WEAKNESS;
-                }
+                    &Potion::REGENERATION
+                };
+                self.set_mob_target(None, TargetReason::ForgotTarget);
+            } else if dist >= 8.0 && !target_living.has_effect(&StatusEffect::SLOWNESS) {
+                potion = &Potion::SLOWNESS;
+            } else if target_living.health.load() >= 8.0
+                && !target_living.has_effect(&StatusEffect::POISON)
+            {
+                potion = &Potion::POISON;
+            } else if dist <= 3.0
+                && !target_living.has_effect(&StatusEffect::WEAKNESS)
+                && rand::random::<f32>() < 0.25
+            {
+                potion = &Potion::WEAKNESS;
             }
         }
 
@@ -262,7 +236,7 @@ impl WitchEntity {
         let splash = SplashPotionEntity::new_shot(splash_entity, entity);
         splash.set_item_stack(potion_stack);
 
-        let speed = potion_throw_speed(dist);
+        let speed = if dist <= 2.0 { 0.45 } else { 0.75 };
         let yo = dist * 0.2;
 
         splash.thrown.set_velocity(xd, yd + yo, zd, speed, 8.0);
@@ -353,26 +327,20 @@ impl WitchEntity {
             .get(&EquipmentSlot::MAIN_HAND);
         self.set_main_hand(ItemStack::EMPTY.clone());
 
-        // Vanilla `Witch.aiStep`: drinking grants an eighth of the potion's duration,
-        // while instant effects keep their full strength.
+        // Only a drinkable potion takes effect, scaled like vanilla's `forEachEffect`.
         if stack.item == &Item::POTION {
-            for (effect_type, duration, amplifier, ambient, show_particles, show_icon) in
-                crate::item::potion::PotionContents::read_potion_effects(&stack)
-            {
-                if effect_type.instantaneous {
-                    living.apply_instant_effect(effect_type, amplifier, Some(1.0), None);
-                } else {
-                    living.add_effect(pumpkin_data::potion::Effect {
-                        effect_type,
-                        duration: duration / 8,
-                        amplifier,
-                        ambient,
-                        show_particles,
-                        show_icon,
-                        blend: false,
-                    });
-                }
-            }
+            let scale = stack
+                .get_data_component::<PotionDurationScaleImpl>()
+                .map_or(1.0, |scale| scale.scale);
+            let effects = crate::item::potion::PotionContents::read_potion_effects(&stack);
+            crate::item::potion::PotionContents::apply_effects_to(
+                living,
+                effects,
+                scale,
+                crate::item::potion::PotionApplicationSource::Normal,
+                None,
+                None,
+            );
         }
 
         let entity = &living.entity;
@@ -386,6 +354,74 @@ impl WitchEntity {
         living.update_attribute(&Attributes::MOVEMENT_SPEED, |speed| {
             speed.remove_modifier(SPEED_MODIFIER_DRINKING_ID);
         });
+    }
+}
+
+/// The gate of vanilla `NearestAttackableWitchTargetGoal`: no players while healing raiders.
+fn can_attack_players(mob: &dyn Mob) -> bool {
+    mob.cast_any()
+        .downcast_ref::<WitchEntity>()
+        .is_none_or(|witch| witch.heal_cooldown.load(Ordering::Relaxed) <= 0)
+}
+
+/// Vanilla `NearestHealableRaiderTargetGoal`: a raider of the witch's active raid (not another
+/// witch) on half of the attempts, then not again for the cooldown.
+struct NearestHealableRaiderTargetGoal {
+    target_goal: Box<ActiveTargetGoal>,
+}
+
+impl NearestHealableRaiderTargetGoal {
+    fn new(mob: &MobEntity) -> Self {
+        Self {
+            // `canUse` skips the random interval and searches right away.
+            target_goal: Box::new(ActiveTargetGoal::new(
+                mob,
+                TargetMatch::Any,
+                0,
+                true,
+                false,
+                None::<fn(&LivingEntity, &World) -> bool>,
+            ))
+            .only_mobs(|target| {
+                target.as_raider().is_some_and(Raider::has_active_raid)
+                    && target.get_entity().entity_type != &EntityType::WITCH
+            }),
+        }
+    }
+}
+
+impl Goal for NearestHealableRaiderTargetGoal {
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        let Some(witch) = mob.cast_any().downcast_ref::<WitchEntity>() else {
+            return false;
+        };
+        if witch.heal_cooldown.load(Ordering::Relaxed) > 0 || !mob.get_random().random::<bool>() {
+            return false;
+        }
+        witch.has_active_raid() && self.target_goal.can_start(mob)
+    }
+
+    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
+        self.target_goal.should_continue(mob)
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        self.target_goal.start(mob);
+        if mob.get_mob_entity().get_target().is_some()
+            && let Some(witch) = mob.cast_any().downcast_ref::<WitchEntity>()
+        {
+            witch
+                .heal_cooldown
+                .store(to_goal_ticks(HEAL_RAIDERS_COOLDOWN), Ordering::Relaxed);
+        }
+    }
+
+    fn stop(&mut self, mob: &dyn Mob) {
+        self.target_goal.stop(mob);
+    }
+
+    fn controls(&self) -> Controls {
+        self.target_goal.controls()
     }
 }
 
@@ -418,6 +454,17 @@ impl Mob for WitchEntity {
         self.read_raider_nbt(nbt);
     }
 
+    fn finalize_spawn(
+        &self,
+        world: &Arc<World>,
+        reason: EntitySpawnReason,
+        group_data: Option<SpawnGroupData>,
+    ) -> Option<SpawnGroupData> {
+        self.set_can_join_raid(reason != EntitySpawnReason::Natural);
+        self.finalize_patrol_spawn(reason);
+        self.default_finalize_spawn(world, group_data)
+    }
+
     fn pre_damage(&self, _damage_type: DamageType, source: Option<&dyn EntityBase>) -> bool {
         if let Some(src) = source
             && src.get_entity().entity_id == self.mob_entity.living_entity.entity.entity_id
@@ -427,13 +474,7 @@ impl Mob for WitchEntity {
         true
     }
 
-    fn modify_incoming_damage(
-        &self,
-        mut amount: f32,
-        damage_type: DamageType,
-        _source: Option<&dyn EntityBase>,
-        _cause: Option<&dyn EntityBase>,
-    ) -> f32 {
+    fn modify_incoming_damage(&self, mut amount: f32, damage_type: DamageType) -> f32 {
         // Vanilla `Witch.getDamageAfterMagicAbsorb`.
         if damage_type.has_tag(&tag::DamageType::MINECRAFT_WITCH_RESISTANT_TO) {
             amount *= 0.15;
@@ -447,13 +488,18 @@ impl Mob for WitchEntity {
         if !living.is_alive() {
             return;
         }
+        let _ = self
+            .heal_cooldown
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cooldown| {
+                (cooldown > 0).then_some(cooldown - 1)
+            });
         self.tick_drinking();
 
         if rand::random::<f32>() < 7.5E-4 {
             living.entity.world.load().send_entity_status(
                 &living.entity,
                 EntityStatus::WitchHatMagic,
-                pumpkin_protocol::bedrock::server::actor_event::ActorEventID::WitchHatMagic,
+                ActorEventID::WitchHatMagic,
             );
         }
     }
@@ -484,7 +530,6 @@ impl PatrollingMonster for WitchEntity {
         &self.raider_data.patrol_data
     }
 
-    // Vanilla `Witch.canBeLeader` returns false; the base `PatrollingMonster` returns true.
     fn can_be_leader(&self) -> bool {
         false
     }
@@ -497,22 +542,5 @@ impl Raider for WitchEntity {
 
     fn get_celebrate_sound(&self) -> Sound {
         Sound::EntityWitchCelebrate
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn drinking_speed_modifier_matches_vanilla() {
-        assert_eq!(SPEED_MODIFIER_DRINKING_AMOUNT, -0.25);
-    }
-
-    #[test]
-    fn potion_throw_speed_matches_vanilla() {
-        assert_eq!(potion_throw_speed(2.0), 0.45);
-        assert_eq!(potion_throw_speed(2.01), 0.75);
-        assert_eq!(potion_throw_speed(8.0), 0.75);
     }
 }

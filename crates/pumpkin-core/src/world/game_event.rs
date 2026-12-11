@@ -1,6 +1,4 @@
-use pumpkin_data::BlockDirection;
 use pumpkin_data::game_event::GameEvent;
-use pumpkin_data::tag::{self, Taggable};
 use pumpkin_util::math::{
     boundingbox::BoundingBox,
     position::{BlockPos, chunk_section_from_pos},
@@ -9,10 +7,7 @@ use pumpkin_util::math::{
 use pumpkin_world::generation::section_coords::section_to_block;
 
 use super::{World, entity_islands};
-use crate::block::entities::BlockEntity;
 use crate::entity::EntityBase;
-use pumpkin_util::math::vector2::Vector2;
-use std::sync::Arc;
 
 pub struct GameEventContext<'a> {
     pub source_entity: Option<&'a dyn EntityBase>,
@@ -97,56 +92,5 @@ impl World {
                 listener.handle_game_event(self, event, context, position);
             });
         }
-
-        // Vanilla `VibrationSystem` also reaches block entities, e.g. a sculk shrieker.
-        let block_listeners: Vec<Arc<dyn BlockEntity>> = {
-            let min = center
-                .offset(Vector3::new(-radius, -radius, -radius))
-                .chunk_position();
-            let max = center
-                .offset(Vector3::new(radius, radius, radius))
-                .chunk_position();
-            let mut listeners = Vec::new();
-            for x in min.x..=max.x {
-                for z in min.y..=max.y {
-                    let Some(entities) = self.block_entities.get(&Vector2::new(x, z)) else {
-                        continue;
-                    };
-                    for entity in entities.values() {
-                        let listens = entity.game_event_radius().is_some_and(|listener_radius| {
-                            entity.get_position().squared_distance(&center)
-                                <= listener_radius * listener_radius
-                        });
-                        if listens {
-                            listeners.push(Arc::clone(entity));
-                        }
-                    }
-                }
-            }
-            listeners
-        };
-        if let Some(world) = self.weak_self().and_then(|weak| weak.upgrade()) {
-            for listener in block_listeners {
-                listener.on_game_event(&world, event, context, position);
-            }
-        }
     }
-}
-
-/// Vanilla `VibrationSystem.isOccluded`: a vibration is dampened when every direction-nudged
-/// line from its source to the listener crosses an `#minecraft:occludes_vibration_signals` block.
-#[must_use]
-pub fn is_occluded(world: &World, origin: Vector3<f64>, destination: Vector3<f64>) -> bool {
-    let from = BlockPos::floored_v(origin).to_centered_f64();
-    let to = BlockPos::floored_v(destination).to_centered_f64();
-    BlockDirection::all().iter().all(|direction| {
-        let nudged_source = from + direction.to_offset().to_f64() * f64::from(1.0e-5f32);
-        pumpkin_world::clip::traverse_blocks(nudged_source, to, |pos| {
-            world
-                .get_block(pos)
-                .has_tag(&tag::Block::MINECRAFT_OCCLUDES_VIBRATION_SIGNALS)
-                .then_some(())
-        })
-        .is_some()
-    })
 }

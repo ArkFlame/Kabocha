@@ -31,6 +31,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Vanilla `Hopper.SUCK_AABB`: from the hopper's bowl up to the top of the block above.
 const SUCK_AABB: BoundingBox = BoundingBox::new_array([0.0, 11.0 / 16.0, 0.0], [1.0, 2.0, 1.0]);
+const TRANSFER_COOLDOWN_TAG: &str = "TransferCooldown";
 
 pub struct HopperBlockEntity {
     pub position: BlockPos,
@@ -67,7 +68,7 @@ fn hopper_properties(block: BlockId, state_id: BlockStateId) -> Option<HopperLik
 impl BlockEntity for HopperBlockEntity {
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         nbt.put(
-            "TransferCooldown",
+            TRANSFER_COOLDOWN_TAG,
             NbtTag::Int(self.cooldown_time.load(Ordering::Relaxed)),
         );
         self.write_inventory_nbt(nbt, true);
@@ -84,7 +85,7 @@ impl BlockEntity for HopperBlockEntity {
             dirty: AtomicBool::new(false),
             comparator_dirty: AtomicBool::new(false),
             cooldown_time: AtomicI32::from(
-                nbt.get_numeric_int("TransferCooldown")
+                nbt.get_numeric_int(TRANSFER_COOLDOWN_TAG)
                     .unwrap_or(Self::NO_COOLDOWN_TIME),
             ),
             ticked_game_time: AtomicI64::new(0),
@@ -100,10 +101,6 @@ impl BlockEntity for HopperBlockEntity {
         );
 
         hopper
-    }
-
-    fn client_update_tag(&self, _saved: NbtCompound) -> NbtCompound {
-        NbtCompound::new()
     }
 
     fn tick(&self, world: &Arc<World>) {
@@ -213,6 +210,13 @@ impl HopperBlockEntity {
     pub const MOVE_ITEM_SPEED: i32 = 8;
     /// Vanilla `HopperBlockEntity.NO_COOLDOWN_TIME`.
     const NO_COOLDOWN_TIME: i32 = -1;
+
+    pub(crate) fn cooldown_changed(&self, saved: &NbtCompound) -> bool {
+        self.cooldown_time.load(Ordering::Relaxed)
+            != saved
+                .get_numeric_int(TRANSFER_COOLDOWN_TAG)
+                .unwrap_or(Self::NO_COOLDOWN_TIME)
+    }
 
     #[must_use]
     pub fn new(position: BlockPos) -> Self {
@@ -450,6 +454,7 @@ impl HopperBlockEntity {
                 }
                 if world.cancelled_by_plugin(|| {
                     InventoryMoveItemEvent::new(
+                        world.clone(),
                         *pos_up,
                         self.position,
                         item.item.registry_key.to_string(),
@@ -582,6 +587,7 @@ impl HopperBlockEntity {
             }
             if world.cancelled_by_plugin(|| {
                 InventoryMoveItemEvent::new(
+                    world.clone(),
                     self.position,
                     target_pos,
                     item.item.registry_key.to_string(),
@@ -620,46 +626,6 @@ impl HopperBlockEntity {
     /// Moves a whole item stack of an item entity into `into`, true once all of it moved.
     pub fn pickup_item_entity(into: &dyn Inventory, item_entity: &ItemEntity) -> bool {
         item_entity.insert_into(|stack| Self::add_item(None, into, stack, None))
-    }
-
-    /// Vanilla `HopperBlockEntity.entityInside`: an item entity touching `SUCK_AABB` is offered
-    /// through `tryMoveItems`, so the cooldown gates it and a success sets `setCooldown(8)`.
-    pub fn entity_inside(
-        &self,
-        world: &Arc<World>,
-        state: HopperLikeProperties,
-        item_entity: &ItemEntity,
-        entity_box: &BoundingBox,
-    ) {
-        if self.cooldown_time.load(Ordering::Relaxed) > 0
-            || !state.enabled
-            || !SUCK_AABB.at_pos(self.position).intersects(entity_box)
-        {
-            return;
-        }
-        let (is_empty, item_id) = {
-            let stack = item_entity
-                .get_item_stack()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (stack.is_empty(), stack.item.registry_key)
-        };
-        if is_empty
-            || world.cancelled_by_plugin(|| {
-                InventoryPickupItemEvent::new(
-                    self.position,
-                    item_entity.get_entity().entity_id,
-                    item_id.to_string(),
-                )
-            })
-        {
-            return;
-        }
-        if Self::pickup_item_entity(self, item_entity) {
-            self.cooldown_time
-                .store(Self::MOVE_ITEM_SPEED, Ordering::Relaxed);
-            self.mark_dirty();
-        }
     }
 
     /// Vanilla `HopperBlockEntity.addItem(from, container, stack, direction)`: returns what did
@@ -890,31 +856,6 @@ mod tests {
         let hopper = HopperBlockEntity::new(BlockPos::new(0, 0, 0));
         hopper.set_stack(0, stack);
         hopper
-    }
-
-    /// Vanilla chest vehicles implement plain Container, not `WorldlyContainer`, so a hopper
-    /// reaches every slot from any face: insertion above and extraction below both work.
-    #[test]
-    fn hopper_moves_items_both_ways_with_a_plain_entity_container() {
-        use crate::entity::vehicle::minecart::container::MinecartInventory;
-
-        let chest_vehicle = MinecartInventory::new(27);
-        let leftover = HopperBlockEntity::add_item(
-            None,
-            &chest_vehicle,
-            ItemStack::new(3, &Item::DIAMOND),
-            Some(BlockDirection::Down),
-        );
-        assert!(leftover.is_empty());
-        assert_eq!(chest_vehicle.get_stack(0).item_count, 3);
-
-        let hopper = hopper_holding(ItemStack::EMPTY.clone());
-        assert!(matches!(
-            HopperBlockEntity::try_take_from_source(&hopper, &chest_vehicle),
-            Ok(true)
-        ));
-        assert_eq!(hopper.get_stack(0).item_count, 1);
-        assert_eq!(chest_vehicle.get_stack(0).item_count, 2);
     }
 
     #[test]

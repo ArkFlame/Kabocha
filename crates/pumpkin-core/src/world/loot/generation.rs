@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::collections::HashSet;
 
 use super::{
     DynamicLootCondition, DynamicLootEntry, DynamicLootEntryKind, DynamicLootFunction,
@@ -310,7 +310,11 @@ impl Generator<'_, '_> {
             LootNumberProvider::Constant(value) => value as f32,
             LootNumberProvider::Uniform { min, max } => {
                 let (min, max) = (min as f32, max as f32);
-                self.rng.next_f32() * (max - min) + min
+                if min >= max {
+                    min
+                } else {
+                    min + self.rng.next_f32() * (max - min)
+                }
             }
             LootNumberProvider::Binomial { .. } => self.number_int(provider) as f32,
         }
@@ -598,7 +602,9 @@ impl Generator<'_, '_> {
                         };
                     }
                     LootFunctionKind::ExplosionDecay => {
-                        if let Some(radius) = self.params.explosion_radius {
+                        if let Some(radius) = self.params.explosion_radius
+                            && radius > 1.0
+                        {
                             stack.count = (0..stack.count.max(0))
                                 .filter(|_| self.rng.next_f32() <= 1.0 / radius)
                                 .count() as i32;
@@ -627,40 +633,9 @@ impl Generator<'_, '_> {
                         add_stew_effect(&mut template, effect, duration);
                         stack.patch = template.patch;
                     }
-                    LootFunctionKind::CopyComponents { include, exclude } => {
-                        self.copy_components(&mut stack, include.as_deref(), exclude.as_deref());
-                    }
                 }
             }
         }
         output.push(stack);
-    }
-
-    /// Copies the source block entity values whose registry names pass the table filters.
-    fn copy_components(
-        &self,
-        stack: &mut Stack,
-        include: Option<&[Cow<'static, str>]>,
-        exclude: Option<&[Cow<'static, str>]>,
-    ) {
-        let Some(block_entity) = &self.params.block_entity else {
-            return;
-        };
-        let mut collected = ItemStack::new(1, stack.item);
-        block_entity.collect_item_components(&mut collected);
-        let selected = |component: DataComponent| {
-            let is_named = |name: &Cow<'static, str>| {
-                DataComponent::try_from_name(name.as_ref()) == Some(component)
-            };
-            include.is_none_or(|names| names.iter().any(is_named))
-                && exclude.is_none_or(|names| !names.iter().any(is_named))
-        };
-        collected
-            .patch
-            .retain(|(component, _)| selected(*component));
-        for (component, value) in collected.patch {
-            stack.patch.retain(|(existing, _)| *existing != component);
-            stack.patch.push((component, value));
-        }
     }
 }

@@ -19,7 +19,7 @@ pub struct GlassPaneBlock;
 impl BlockBehaviour for GlassPaneBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut pane_props = GlassPaneProperties::default(args.block);
-        pane_props.waterlogged = args.replacing.is_water();
+        pane_props.waterlogged = args.replacing.water_source();
 
         compute_pane_state(pane_props, args.world, args.block, args.position)
     }
@@ -33,7 +33,7 @@ impl BlockBehaviour for GlassPaneBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

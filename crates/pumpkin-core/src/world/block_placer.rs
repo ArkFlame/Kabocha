@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use pumpkin_data::{Block, BlockState, BlockStateId};
+use pumpkin_data::{BlockState, BlockStateId};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::HeightMap;
 use pumpkin_util::math::position::BlockPos;
@@ -9,7 +7,6 @@ use pumpkin_world::chunk::ChunkHeightmapType;
 use pumpkin_world::generation::structure::template::BlockPlacer;
 use pumpkin_world::level::Level;
 
-use crate::block::entities::block_entity_name;
 use crate::world::World;
 
 impl World {
@@ -31,29 +28,19 @@ impl World {
 }
 
 pub struct WorldBlockPlacer<'a> {
-    world: &'a Arc<World>,
-    /// Vanilla `UPDATE_SKIP_ALL_SIDEEFFECTS`: skip block-entity drop callbacks. Structure
-    /// blocks set this in strict mode, matching `StructureBlockEntity.placeStructure`.
-    skip_side_effects: bool,
+    world: &'a World,
     pub block_entity_nbts: Vec<NbtCompound>,
+    pub structure_entity_nbts: Vec<(NbtCompound, bool)>,
     pub changed_positions: Vec<(BlockPos, BlockStateId)>,
 }
 
 impl<'a> WorldBlockPlacer<'a> {
     #[must_use]
-    pub const fn new(world: &'a Arc<World>) -> Self {
-        Self::new_with_skip_side_effects(world, false)
-    }
-
-    #[must_use]
-    pub const fn new_with_skip_side_effects(
-        world: &'a Arc<World>,
-        skip_side_effects: bool,
-    ) -> Self {
+    pub const fn new(world: &'a World) -> Self {
         Self {
             world,
-            skip_side_effects,
             block_entity_nbts: Vec::new(),
+            structure_entity_nbts: Vec::new(),
             changed_positions: Vec::new(),
         }
     }
@@ -63,6 +50,11 @@ impl<'a> WorldBlockPlacer<'a> {
         for nbt in &self.block_entity_nbts {
             if let Some(block_entity) = crate::block::entities::block_entity_from_nbt(nbt) {
                 self.world.add_block_entity(block_entity);
+            }
+        }
+        if let Some(world) = self.world.weak_self().and_then(|weak| weak.upgrade()) {
+            for (nbt, finalize) in &self.structure_entity_nbts {
+                world.spawn_structure_entity(nbt.clone(), None, *finalize);
             }
         }
     }
@@ -76,25 +68,16 @@ impl BlockPlacer for WorldBlockPlacer<'_> {
 
     fn set_block_state(&mut self, pos: &Vector3<i32>, state: &BlockState) {
         let block_pos = BlockPos::new(pos.x, pos.y, pos.z);
-        let replaced = Level::set_block_state(&self.world.level, &block_pos, state.id);
-        if replaced.to_block() != state.id.to_block()
-            && block_entity_name(Block::from_state_id(replaced)).is_some()
-        {
-            // Like vanilla `StructureTemplate::placeInWorld`: the old contents drop, unless the
-            // new block brings its own block entity, which clears the old one silently.
-            if block_entity_name(Block::from_state_id(state.id)).is_none()
-                && !self.skip_side_effects
-                && let Some(entity) = self.world.get_block_entity(&block_pos)
-            {
-                entity.on_block_replaced(self.world, &block_pos);
-            }
-            self.world.remove_block_entity(&block_pos);
-        }
+        Level::set_block_state(&self.world.level, &block_pos, state.id);
         self.changed_positions.push((block_pos, state.id));
     }
 
     fn add_block_entity(&mut self, nbt: NbtCompound) {
         self.block_entity_nbts.push(nbt);
+    }
+
+    fn add_template_entity(&mut self, nbt: NbtCompound, finalize: bool) {
+        self.structure_entity_nbts.push((nbt, finalize));
     }
 
     fn get_height(&self, heightmap: HeightMap, x: i32, z: i32) -> Option<i32> {

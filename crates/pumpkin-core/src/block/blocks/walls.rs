@@ -25,7 +25,7 @@ pub struct WallBlock;
 impl BlockBehaviour for WallBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut wall_props = WallProperties::default(args.block);
-        wall_props.waterlogged = args.replacing.is_water();
+        wall_props.waterlogged = args.replacing.water_source();
 
         compute_wall_state(wall_props, args.world, args.block, args.position)
     }
@@ -39,7 +39,7 @@ impl BlockBehaviour for WallBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

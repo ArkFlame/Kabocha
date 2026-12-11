@@ -10,6 +10,8 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::statistic::StatisticCategory;
+use pumpkin_protocol::IdOr;
+use pumpkin_protocol::java::client::play::CSoundEffect;
 use pumpkin_util::{GameMode, Hand};
 
 pub struct BowItem;
@@ -21,7 +23,7 @@ impl ItemMetadata for BowItem {
 }
 
 impl ItemBehaviour for BowItem {
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         _item: &Item,
         player: &Player,
@@ -33,10 +35,6 @@ impl ItemBehaviour for BowItem {
         let has_arrows = Self::has_arrows(player);
         let gamemode = player.gamemode.load();
 
-        // Vanilla ServerPlayerGameMode.useItem rejects item use for spectators.
-        if gamemode == GameMode::Spectator {
-            return;
-        }
         if !has_arrows && gamemode != GameMode::Creative {
             return;
         }
@@ -54,7 +52,7 @@ impl ItemBehaviour for BowItem {
         Self::release_bow(player, stack);
     }
 
-    fn get_use_duration(&self, _stack: &ItemStack) -> i32 {
+    fn get_use_duration(&self) -> i32 {
         Self::USE_DURATION
     }
 
@@ -80,21 +78,11 @@ impl BowItem {
             return;
         }
 
-        // Vanilla `BowItem.releaseUsing` folds creative mode and Infinity into `flag`:
-        // an Infinity bow still fires a plain arrow when the ammo ran out mid-draw.
-        let is_creative = player.gamemode.load() == GameMode::Creative;
-        let has_infinity = weapon
-            .get_data_component::<pumpkin_data::data_component_impl::EnchantmentsImpl>()
-            .is_some_and(|enchantments| {
-                enchantments
-                    .enchantment
-                    .iter()
-                    .any(|(e, _)| **e == pumpkin_data::Enchantment::INFINITY)
-            });
-
         // Check arrows again
         let arrow_slot = player.find_arrow();
-        if arrow_slot.is_none() && !is_creative && !has_infinity {
+        let gamemode = player.gamemode.load();
+
+        if arrow_slot.is_none() && gamemode != GameMode::Creative {
             return;
         }
 
@@ -109,6 +97,17 @@ impl BowItem {
 
         // Calculate power and fire
         let power = Self::get_power_for_time(use_ticks);
+        let is_creative = gamemode == GameMode::Creative;
+
+        // Check for Infinity enchantment
+        let has_infinity = weapon
+            .get_data_component::<pumpkin_data::data_component_impl::EnchantmentsImpl>()
+            .is_some_and(|enchantments| {
+                enchantments
+                    .enchantment
+                    .iter()
+                    .any(|(e, _)| **e == pumpkin_data::Enchantment::INFINITY)
+            });
 
         let fired_projectiles = ProjectileWeaponItem::draw(weapon, &projectile, is_creative);
         if fired_projectiles.is_empty() {
@@ -126,11 +125,17 @@ impl BowItem {
             player.consume_arrow(slot);
         }
 
-        // Vanilla applies `hurtAndBreak` to the exact used stack at `getUsedItemHand`. Match the
-        // released stack by its network id so the damage lands on the hand that actually holds
-        // the bow, without depending on the shared active-hand flag still being set at release.
-        let weapon_in_off_hand = player.inventory.get_stack_in_hand(Hand::Left).uid == weapon.uid;
-        let slot = Self::damage_slot_for(weapon_in_off_hand);
+        // Damage bow
+        let active_hand = *player
+            .living_entity
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = if active_hand == Some(Hand::Left) {
+            pumpkin_data::data_component_impl::EquipmentSlot::OFF_HAND
+        } else {
+            pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND
+        };
         player.damage_item_in_slot(&slot, 1);
         player.increment_stat(StatisticCategory::Used, i32::from(weapon.item.id), 1);
     }
@@ -151,17 +156,6 @@ impl BowItem {
         power
     }
 
-    /// Damage slot for the hand that holds the bow, matching vanilla `getUsedItemHand`.
-    const fn damage_slot_for(
-        weapon_in_off_hand: bool,
-    ) -> pumpkin_data::data_component_impl::EquipmentSlot {
-        if weapon_in_off_hand {
-            pumpkin_data::data_component_impl::EquipmentSlot::OFF_HAND
-        } else {
-            pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND
-        }
-    }
-
     /// Creates projectile matching vanilla `ProjectileWeaponItem::createProjectile`.
     pub fn create_projectile(
         player: &Player,
@@ -170,12 +164,14 @@ impl BowItem {
         is_crit: bool,
     ) -> ArrowEntity {
         let world = player.world();
+        let is_creative = player.gamemode.load() == GameMode::Creative;
         ProjectileWeaponItem::create_projectile(
-            &world,
+            world,
             player.get_entity(),
             weapon,
             projectile,
             is_crit,
+            is_creative,
         )
     }
 
@@ -193,6 +189,7 @@ impl BowItem {
         }
 
         let world = player.world();
+        let is_creative = player.gamemode.load() == GameMode::Creative;
         let speed = power * ProjectileWeaponItem::ARROW_SPEED_MULTIPLIER;
 
         ProjectileWeaponItem::shoot_projectiles(
@@ -203,17 +200,20 @@ impl BowItem {
             speed,
             uncertainty,
             is_crit,
+            is_creative,
         );
 
-        // Vanilla broadcasts the shoot sound to players within its audible range.
         let sound_pitch = 1.0 / (rand::random::<f32>() * 0.4 + 1.2) + power * 0.5;
-        world.play_sound_raw(
-            Sound::EntityArrowShoot as u16,
+        let sound_packet = CSoundEffect::new(
+            IdOr::Id(Sound::EntityArrowShoot as u16),
             SoundCategory::Players,
             &player.position(),
             1.0,
             sound_pitch,
+            0,
         );
+        let chunk_pos = player.get_entity().chunk_pos.load();
+        world.broadcast_to_chunk(chunk_pos, &sound_packet);
     }
 
     /// Fire an arrow from the bow with explicit critical flag
@@ -237,22 +237,5 @@ impl BowItem {
     /// Fire an arrow from the bow
     pub fn fire_arrow(player: &Player, power: f32, projectile: &ItemStack) {
         Self::fire_arrow_with_crit(player, power, projectile, power >= 1.0);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bow_damage_slot_matches_used_hand() {
-        assert!(
-            BowItem::damage_slot_for(true)
-                == pumpkin_data::data_component_impl::EquipmentSlot::OFF_HAND
-        );
-        assert!(
-            BowItem::damage_slot_for(false)
-                == pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND
-        );
     }
 }

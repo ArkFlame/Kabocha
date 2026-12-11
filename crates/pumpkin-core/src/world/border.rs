@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use pumpkin_protocol::java::client::play::{
     CInitializeWorldBorder, CSetBorderCenter, CSetBorderLerpSize, CSetBorderSize,
     CSetBorderWarningDelay, CSetBorderWarningDistance,
@@ -12,23 +10,6 @@ use crate::net::java::JavaClient;
 
 use super::World;
 
-/// Vanilla's border protocol fields and commands count the transition in game ticks.
-const MILLIS_PER_TICK: i64 = 50;
-
-/// A running diameter transition, timed on the wall clock like vanilla's `Util.getMillis()`.
-#[derive(Clone, Copy)]
-struct Lerp {
-    start: Instant,
-    duration_ms: i64,
-    from: f64,
-}
-
-impl Lerp {
-    fn elapsed_ms(&self) -> i64 {
-        i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX)
-    }
-}
-
 pub struct Worldborder {
     pub center_x: f64,
     pub center_z: f64,
@@ -40,7 +21,6 @@ pub struct Worldborder {
     pub warning_time: i32,
     pub damage_per_block: f32,
     pub buffer: f32,
-    lerp: Option<Lerp>,
 }
 
 impl Worldborder {
@@ -62,55 +42,8 @@ impl Worldborder {
             portal_teleport_boundary: 29_999_984,
             warning_blocks,
             warning_time,
-            // Vanilla `WorldBorder` field defaults: 0.2 damage, 5 block safe zone.
-            damage_per_block: 0.2,
-            buffer: 5.0,
-            lerp: None,
-        }
-    }
-
-    /// Diameter the client currently shows, interpolated during a transition.
-    #[must_use]
-    pub fn current_diameter(&self) -> f64 {
-        match self.lerp {
-            Some(lerp) if self.remaining_ms() > 0 => {
-                let progress = (lerp.elapsed_ms() as f64 / lerp.duration_ms as f64).clamp(0.0, 1.0);
-                lerp.from + (self.new_diameter - lerp.from) * progress
-            }
-            _ => self.new_diameter,
-        }
-    }
-
-    /// Milliseconds left in the running transition, 0 when none.
-    #[must_use]
-    pub fn remaining_ms(&self) -> i64 {
-        self.lerp
-            .map_or(0, |lerp| (lerp.duration_ms - lerp.elapsed_ms()).max(0))
-    }
-
-    /// Ticks left in the running transition, the unit of `lerp_time` in the
-    /// border packets (`MovingBorderExtent#lerpProgress`).
-    #[must_use]
-    pub fn remaining_ticks(&self) -> i64 {
-        self.remaining_ms() / MILLIS_PER_TICK
-    }
-
-    /// Restores the persisted `level.dat` border. Vanilla's
-    /// `WorldBorder.applySettings` resumes an interrupted transition from the
-    /// saved current size over the saved remaining time instead of snapping to
-    /// the target.
-    pub fn apply_level_data(&mut self, size: f64, lerp_target: f64, lerp_time_ms: i64) {
-        self.old_diameter = size;
-        if lerp_time_ms > 0 {
-            self.new_diameter = lerp_target;
-            self.lerp = Some(Lerp {
-                start: Instant::now(),
-                duration_ms: lerp_time_ms,
-                from: size,
-            });
-        } else {
-            self.new_diameter = size;
-            self.lerp = None;
+            damage_per_block: 0.0,
+            buffer: 0.0,
         }
     }
 
@@ -118,9 +51,9 @@ impl Worldborder {
         if let Ok(data) = client.serialize_packet(&CInitializeWorldBorder::new(
             self.center_x,
             self.center_z,
-            self.current_diameter(),
+            self.old_diameter,
             self.new_diameter,
-            self.remaining_ticks().into(),
+            self.speed.into(),
             self.portal_teleport_boundary.into(),
             self.warning_blocks.into(),
             self.warning_time.into(),
@@ -137,21 +70,15 @@ impl Worldborder {
     }
 
     pub fn set_diameter(&mut self, world: &World, diameter: f64, speed: Option<i64>) {
-        let from = self.current_diameter();
-        self.old_diameter = from;
+        self.old_diameter = self.new_diameter;
         self.new_diameter = diameter;
-        self.lerp = speed.map(|duration_ms| Lerp {
-            start: Instant::now(),
-            duration_ms,
-            from,
-        });
 
         match speed {
             Some(speed) => {
                 world.broadcast_packet_all(&CSetBorderLerpSize::new(
                     self.old_diameter,
                     self.new_diameter,
-                    (speed / MILLIS_PER_TICK).into(),
+                    speed.into(),
                 ));
             }
             None => {
@@ -195,7 +122,6 @@ impl Worldborder {
         self.warning_time = 15;
         self.damage_per_block = 0.2;
         self.buffer = 5.0;
-        self.lerp = None;
 
         world.broadcast_packet_all(&CInitializeWorldBorder::new(
             self.center_x,
@@ -209,12 +135,9 @@ impl Worldborder {
         ));
     }
 
-    /// Vanilla measures against the `extent` min/max, which interpolate during a
-    /// transition, so every bounds helper here uses the current diameter and not
-    /// the lerp target.
     #[must_use]
     pub fn get_distance_to_border(&self, x: f64, z: f64) -> f64 {
-        let half = self.current_diameter() / 2.0;
+        let half = self.new_diameter / 2.0;
         let from_west = x - (self.center_x - half);
         let from_east = self.center_x + half - x;
         let from_north = z - (self.center_z - half);
@@ -225,7 +148,7 @@ impl Worldborder {
     /// Pulls `x` and `z` just inside the border.
     #[must_use]
     pub fn clamp_to_bounds(&self, position: Vector3<f64>) -> Vector3<f64> {
-        let half = self.current_diameter() / 2.0;
+        let half = self.new_diameter / 2.0;
         let inset = f64::from(1.0e-5f32);
         Vector3::new(
             position
@@ -240,7 +163,7 @@ impl Worldborder {
 
     #[must_use]
     pub fn is_within_bounds(&self, x: f64, z: f64, margin: f64) -> bool {
-        let half = self.current_diameter() / 2.0;
+        let half = self.new_diameter / 2.0;
         x >= self.center_x - half - margin
             && x < self.center_x + half + margin
             && z >= self.center_z - half - margin
@@ -260,7 +183,7 @@ impl Worldborder {
 
     #[must_use]
     pub fn collision_shape_contains(&self, bounding_box: &BoundingBox) -> bool {
-        let half = self.current_diameter() / 2.0;
+        let half = self.new_diameter / 2.0;
         let min_x = (self.center_x - half).floor();
         let max_x = (self.center_x + half).ceil();
         let min_z = (self.center_z - half).floor();
@@ -276,6 +199,14 @@ impl Worldborder {
         self.is_within_bounds(x, z, 0.0)
     }
 
+    /// Vanilla `WorldBorder.isWithinBounds(AABB)`: checks half-open `[min, max)` border bounds.
+    #[must_use]
+    pub fn is_within_bounds_aabb(&self, bounding_box: &BoundingBox) -> bool {
+        let inset = f64::from(1.0e-5f32);
+        self.is_within_bounds(bounding_box.min.x, bounding_box.min.z, 0.0)
+            && self.is_within_bounds(bounding_box.max.x - inset, bounding_box.max.z - inset, 0.0)
+    }
+
     #[must_use]
     pub fn contains_block(&self, x: i32, z: i32) -> bool {
         self.contains(f64::from(x), f64::from(z))
@@ -284,26 +215,14 @@ impl Worldborder {
 
     #[must_use]
     pub fn clamp_block(&self, x: i32, z: i32) -> (i32, i32) {
-        let half = self.current_diameter() / 2.0;
+        let half = self.new_diameter / 2.0;
+        // A border narrower than one block spans no block boundary, leaving `max`
+        // below `min`. `Ord::clamp` panics on an inverted range, so collapse the
+        // range onto the single block that holds the centre instead.
         let min_x = (self.center_x - half).floor() as i32;
-        let max_x = (self.center_x + half).floor() as i32 - 1;
+        let max_x = ((self.center_x + half).floor() as i32 - 1).max(min_x);
         let min_z = (self.center_z - half).floor() as i32;
-        let max_z = (self.center_z + half).floor() as i32 - 1;
-
-        let center_x = self.center_x.floor() as i32;
-        let center_z = self.center_z.floor() as i32;
-
-        let (min_x, max_x) = if max_x <= min_x {
-            (center_x, center_x)
-        } else {
-            (min_x, max_x)
-        };
-        let (min_z, max_z) = if max_z <= min_z {
-            (center_z, center_z)
-        } else {
-            (min_z, max_z)
-        };
-
+        let max_z = ((self.center_z + half).floor() as i32 - 1).max(min_z);
         (x.clamp(min_x, max_x), z.clamp(min_z, max_z))
     }
 
@@ -312,7 +231,7 @@ impl Worldborder {
     pub fn clamp_to_bound(&self, x: f64, z: f64) -> (f64, f64) {
         // Unlike `f64::clamp`, an inverted range does not panic.
         let clamp = |value: f64, min: f64, max: f64| if value < min { min } else { value.min(max) };
-        let half = self.current_diameter() / 2.0;
+        let half = self.new_diameter / 2.0;
         let margin = f64::from(1.0E-5f32);
         (
             clamp(x, self.center_x - half, self.center_x + half - margin),
@@ -323,6 +242,9 @@ impl Worldborder {
 
 #[cfg(test)]
 mod tests {
+    use pumpkin_util::math::boundingbox::BoundingBox;
+    use pumpkin_util::math::vector3::Vector3;
+
     use super::Worldborder;
 
     fn centered_border(diameter: f64) -> Worldborder {
@@ -363,20 +285,6 @@ mod tests {
     }
 
     #[test]
-    fn clamp_block_uses_center_block_for_collapsed_off_grid_range() {
-        let border = Worldborder::new(0.1, 0.1, 0.5, 0, 5, 300);
-
-        assert_eq!(border.clamp_block(100, -100), (0, 0));
-    }
-
-    #[test]
-    fn clamp_block_uses_center_block_when_wider_border_still_collapses() {
-        let border = Worldborder::new(0.1, 0.1, 1.2, 0, 5, 300);
-
-        assert_eq!(border.clamp_block(100, -100), (0, 0));
-    }
-
-    #[test]
     fn clamp_block_still_clamps_a_normal_border() {
         let border = centered_border(10.0);
 
@@ -386,49 +294,16 @@ mod tests {
     }
 
     #[test]
-    fn apply_level_data_resumes_an_interrupted_transition() {
-        let mut border = centered_border(100.0);
+    fn is_within_bounds_aabb_checks_unrounded_border_edges() {
+        let border = centered_border(3.0); // [-1.5, 1.5)
+        let inside = BoundingBox::new(Vector3::new(-1.5, 0.0, -1.5), Vector3::new(1.5, 2.0, 1.5));
+        let crossing_max =
+            BoundingBox::new(Vector3::new(1.0, 0.0, 0.0), Vector3::new(1.51, 2.0, 1.0));
+        let outside_min =
+            BoundingBox::new(Vector3::new(-1.51, 0.0, 0.0), Vector3::new(0.0, 2.0, 1.0));
 
-        border.apply_level_data(80.0, 20.0, 10_000);
-
-        assert_eq!(border.new_diameter, 20.0);
-        assert_eq!(border.remaining_ms(), 10_000);
-        assert!((199..=200).contains(&border.remaining_ticks()));
-        assert!((20.0..=80.0).contains(&border.current_diameter()));
-    }
-
-    #[test]
-    fn apply_level_data_snaps_without_a_transition() {
-        let mut border = centered_border(100.0);
-
-        border.apply_level_data(42.0, 42.0, 0);
-
-        assert_eq!(border.current_diameter(), 42.0);
-        assert_eq!(border.remaining_ms(), 0);
-    }
-
-    #[test]
-    fn bounds_follow_the_running_transition_not_the_target() {
-        let mut border = centered_border(80.0);
-
-        border.apply_level_data(80.0, 20.0, 10_000);
-
-        // Just inside the current 80 block width, but well outside the target 20.
-        assert!(border.contains(39.0, 0.0));
-        assert!(border.is_within_bounds(39.0, 0.0, 0.0));
-        assert!(border.get_distance_to_border(39.0, 0.0) > 0.0);
-    }
-}
-
-#[cfg(test)]
-mod default_tests {
-    use super::Worldborder;
-
-    #[test]
-    fn new_border_uses_vanilla_damage_and_safe_zone() {
-        let border = Worldborder::new(0.0, 0.0, 100.0, 0, 5, 15);
-
-        assert_eq!(border.damage_per_block, 0.2);
-        assert_eq!(border.buffer, 5.0);
+        assert!(border.is_within_bounds_aabb(&inside));
+        assert!(!border.is_within_bounds_aabb(&crossing_max));
+        assert!(!border.is_within_bounds_aabb(&outside_min));
     }
 }

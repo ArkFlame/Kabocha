@@ -31,12 +31,12 @@ fn dynamic_recipe_id(recipe: &DynamicRecipe) -> &str {
 }
 
 impl ItemBehaviour for KnowledgeBookItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
     }
 
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         _item: &Item,
         player: &Player,

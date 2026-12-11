@@ -5,18 +5,17 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
 use pumpkin_auth::p384::PublicKey;
-use pumpkin_protocol::MAX_PACKET_DATA_SIZE;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
-    peer_connection::{PeerConnection, RTCStatsReportEntry, StatsSelector},
+    peer_connection::PeerConnection,
 };
 
 use super::ice_router::Registration;
@@ -136,39 +135,33 @@ impl NetherNetSession {
 
         let session = self.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                () = session.closed.cancelled() => {},
-                () = async {
-                    let mut opened = false;
-                    while let Some(event) = channel.poll().await {
-                        match event {
-                            DataChannelEvent::OnOpen => {
-                                opened = true;
-                                session.channel_opened(bit).await;
-                            }
-                            DataChannelEvent::OnMessage(msg) => {
-                                if !opened {
-                                    opened = true;
-                                    session.channel_opened(bit).await;
-                                }
-                                if let Err(error) = session.receive_segment(bit, msg.data.into()).await
-                                {
-                                    warn!(
-                                        "Invalid NetherNet message from {}: {error}",
-                                        session.address
-                                    );
-                                    break;
-                                }
-                            }
-                            DataChannelEvent::OnClose => break,
-                            DataChannelEvent::OnError => {
-                                warn!(address = %session.address, "Failed to read NetherNet data channel");
-                                break;
-                            }
-                            _ => {}
+            let mut opened = false;
+            while let Some(event) = channel.poll().await {
+                match event {
+                    DataChannelEvent::OnOpen => {
+                        opened = true;
+                        session.channel_opened(bit).await;
+                    }
+                    DataChannelEvent::OnMessage(msg) => {
+                        if !opened {
+                            opened = true;
+                            session.channel_opened(bit).await;
+                        }
+                        if let Err(error) = session.receive_segment(bit, msg.data.into()).await {
+                            warn!(
+                                "Invalid NetherNet message from {}: {error}",
+                                session.address
+                            );
+                            break;
                         }
                     }
-                } => {},
+                    DataChannelEvent::OnClose => break,
+                    DataChannelEvent::OnError => {
+                        warn!(address = %session.address, "Failed to read NetherNet data channel");
+                        break;
+                    }
+                    _ => {}
+                }
             }
             session.close().await;
         });
@@ -176,7 +169,7 @@ impl NetherNetSession {
         Ok(())
     }
 
-    pub(super) async fn channel_opened(self: &Arc<Self>, bit: u8) {
+    async fn channel_opened(self: &Arc<Self>, bit: u8) {
         let open = self.open_channels.fetch_or(bit, Ordering::AcqRel) | bit;
         if open == 3 && !self.accepted.swap(true, Ordering::AcqRel) {
             debug!(
@@ -307,25 +300,6 @@ impl NetherNetSession {
         .await
     }
 
-    /// Returns the active ICE connection's measured round-trip time in milliseconds.
-    pub(in crate::net::bedrock) async fn latency(&self) -> Option<u32> {
-        let report = self
-            .peer
-            .get_stats(Instant::now(), StatsSelector::None)
-            .await;
-        let transport = report.transport()?;
-        let RTCStatsReportEntry::IceCandidatePair(pair) =
-            report.get(&transport.selected_candidate_pair_id)?
-        else {
-            return None;
-        };
-        if pair.responses_received == 0 {
-            return None;
-        }
-        let rtt = Duration::try_from_secs_f64(pair.current_round_trip_time).ok()?;
-        Some(rtt.as_millis().min(u128::from(u32::MAX)) as u32)
-    }
-
     pub const fn client_public_key(&self) -> Option<&PublicKey> {
         self.client_public_key.as_ref()
     }
@@ -342,23 +316,6 @@ impl NetherNetSession {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
         }
-    }
-
-    /// Keeps accepted sessions alive, but bounds negotiations that never open their channels.
-    pub(super) async fn wait_until_closed_or_abandoned(&self) {
-        if tokio::time::timeout(Duration::from_secs(30), self.closed.cancelled())
-            .await
-            .is_err()
-            && self.accepted.load(Ordering::Acquire)
-        {
-            self.closed.cancelled().await;
-        }
-        self.mark_closed();
-    }
-
-    /// Closes the transport even when a peer callback has already marked the session closed.
-    pub(super) async fn close_transport(&self) {
-        let _ = self.peer.close().await;
     }
 
     pub async fn close(&self) {
@@ -396,12 +353,6 @@ impl FragmentBuffer {
                 ));
             }
         }
-        // Nothing bigger is accepted once reassembled, so stop buffering here.
-        if self.data.len() + payload.len() > MAX_PACKET_DATA_SIZE {
-            self.next_remaining = None;
-            self.data.clear();
-            return Err("fragmented packet exceeds the maximum packet size".to_string());
-        }
         self.data.extend_from_slice(payload);
         if remaining == 0 {
             self.next_remaining = None;
@@ -415,167 +366,6 @@ impl FragmentBuffer {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-
-    async fn blob_test_client()
-    -> Result<crate::net::bedrock::BedrockClient, Box<dyn std::error::Error>> {
-        use async_trait::async_trait;
-        use webrtc::peer_connection::{PeerConnectionBuilder, PeerConnectionEventHandler};
-
-        struct Handler;
-        #[async_trait]
-        impl PeerConnectionEventHandler for Handler {}
-        let peer = Arc::new(
-            Box::pin(
-                PeerConnectionBuilder::new()
-                    .with_handler(Arc::new(Handler))
-                    .with_udp_addrs(vec!["127.0.0.1:0"])
-                    .build(),
-            )
-            .await?,
-        );
-        let (incoming, _receiver) = mpsc::channel(1);
-        let address = "127.0.0.1:19132".parse()?;
-        let session = Arc::new(NetherNetSession::new(peer, None, address, incoming));
-        Ok(crate::net::bedrock::BedrockClient::new(
-            1,
-            session,
-            address,
-            Arc::new(Mutex::new(std::collections::HashMap::new())),
-            crate::net::PacketRateLimiter::new(false, 0.0, 0.0),
-            std::sync::Weak::new(),
-        ))
-    }
-
-    #[tokio::test]
-    async fn blob_status_sends_each_requested_payload_once()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use pumpkin_protocol::bedrock::{
-            client::client_cache_miss_response::{CClientCacheMissResponse, MissingBlobData},
-            server::client_cache_blob_status::SClientCacheBlobStatus,
-        };
-
-        let client = blob_test_client().await?;
-        let mut outgoing = client
-            .outgoing_packet_queue_recv
-            .lock()
-            .await
-            .take()
-            .ok_or("missing queue")?;
-        seed_blob_cache(&client);
-        let expected = client.serialize_packet(&CClientCacheMissResponse {
-            missing_blobs: vec![
-                MissingBlobData {
-                    blob_id: 2,
-                    blob_data: vec![2u8; 1024].into(),
-                },
-                MissingBlobData {
-                    blob_id: 1,
-                    blob_data: vec![1u8; 1024].into(),
-                },
-            ],
-        })?;
-
-        client.handle_client_cache_blob_status(SClientCacheBlobStatus {
-            hit_hashes: vec![],
-            miss_hashes: vec![2, 1, 2, 1],
-        });
-
-        let response = outgoing.try_recv()?;
-        assert_eq!(response.data, expected);
-        assert!(outgoing.try_recv().is_err());
-        client.close().await;
-        Ok(())
-    }
-
-    fn seed_blob_cache(client: &crate::net::bedrock::BedrockClient) {
-        let mut cache = client
-            .blob_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(1, Bytes::from(vec![1; 1024]));
-        cache.insert(2, Bytes::from(vec![2; 1024]));
-    }
-
-    #[tokio::test]
-    async fn latency_is_measured_after_ice_connects() {
-        use webrtc::peer_connection::{
-            PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-        };
-
-        struct GatherHandler(mpsc::Sender<()>);
-
-        #[async_trait::async_trait]
-        impl PeerConnectionEventHandler for GatherHandler {
-            async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
-                if state == RTCIceGatheringState::Complete {
-                    let _ = self.0.send(()).await;
-                }
-            }
-        }
-
-        let (gathered, mut gathering) = mpsc::channel(2);
-        let offerer = Box::pin(
-            PeerConnectionBuilder::new()
-                .with_handler(Arc::new(GatherHandler(gathered.clone())))
-                .with_udp_addrs(vec!["127.0.0.1:0"])
-                .build(),
-        )
-        .await
-        .unwrap();
-        let answerer = Arc::new(
-            Box::pin(
-                PeerConnectionBuilder::new()
-                    .with_handler(Arc::new(GatherHandler(gathered)))
-                    .with_udp_addrs(vec!["127.0.0.1:0"])
-                    .build(),
-            )
-            .await
-            .unwrap(),
-        );
-        let (incoming, _sessions) = mpsc::channel(1);
-        let session = NetherNetSession::new(
-            answerer.clone(),
-            None,
-            "127.0.0.1:19132".parse().unwrap(),
-            incoming,
-        );
-        assert_eq!(session.latency().await, None);
-
-        let result = tokio::time::timeout(Duration::from_secs(10), async {
-            let _channel = offerer
-                .create_data_channel(RELIABLE_CHANNEL, None)
-                .await
-                .unwrap();
-            let offer = offerer.create_offer(None).await.unwrap();
-            offerer.set_local_description(offer).await.unwrap();
-            gathering.recv().await.unwrap();
-            answerer
-                .set_remote_description(offerer.local_description().await.unwrap())
-                .await
-                .unwrap();
-            let answer = answerer.create_answer(None).await.unwrap();
-            answerer.set_local_description(answer).await.unwrap();
-            gathering.recv().await.unwrap();
-            offerer
-                .set_remote_description(answerer.local_description().await.unwrap())
-                .await
-                .unwrap();
-            loop {
-                if let Some(ping) = session.latency().await {
-                    return ping;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-
-        offerer.close().await.unwrap();
-        answerer.close().await.unwrap();
-        assert!(
-            result.is_ok(),
-            "connected ICE transport did not report a ping"
-        );
-    }
 
     #[tokio::test]
     async fn reliable_delivery_waits_until_no_bytes_are_outstanding() {

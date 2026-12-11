@@ -110,9 +110,8 @@ impl OminousItemSpawnerEntity {
         if item.is_empty() {
             return;
         }
+
         let world = self.entity.world.load();
-        // Vanilla spawns at `this.position()` (entity origin), not the bounding-box
-        // centre; using the centre would raise the projectile by half the hitbox height.
         let pos = self.entity.pos.load();
         let spawned_entity = self
             .spawn_projectile(&world, pos, &item)
@@ -142,10 +141,6 @@ impl OminousItemSpawnerEntity {
 
     /// Mirrors `OminousItemSpawner.spawnProjectile`: shoots downward `(0, -1, 0)` using each
     /// `ProjectileItem`'s `DispenseConfig` and assigns `this` as owner.
-    ///
-    /// Vanilla emits a launch sound only from `DispenseConfig.overrideDispenseEvent`, which is
-    /// empty for arrow, trident, snowball, egg, potion and experience bottle, so those projectiles
-    /// are silent.
     fn spawn_projectile(
         &self,
         world: &Arc<World>,
@@ -358,6 +353,7 @@ impl EntityBase for OminousItemSpawnerEntity {
         if self.entity.is_removed() {
             return;
         }
+
         let tick_count = i64::from(self.entity.tick_count.load(Ordering::Relaxed));
         let spawn_after = self.spawn_item_after_ticks.load(Ordering::Relaxed);
         if tick_count == spawn_after - TICKS_BEFORE_ABOUT_TO_SPAWN_SOUND {

@@ -2,23 +2,23 @@ use std::sync::Arc;
 
 use pumpkin_data::block_properties::{
     ChestLikeProperties, ChestType, CopperGolemPose, CopperGolemStatueLikeProperties,
-    DoubleBlockHalf, EnumVariants, MangroveRootsLikeProperties, OakDoorLikeProperties,
+    DoubleBlockHalf, EnumVariants, HorizontalFacing, MangroveRootsLikeProperties,
+    OakDoorLikeProperties,
 };
 use pumpkin_data::block_transformer::{get_next_weathering, get_previous_weathering};
-use pumpkin_data::data_component_impl::BlockStateImpl;
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::fluid::Fluid;
-use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item::Item;
-use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{Block, BlockId, BlockState, BlockStateId, Mirror, Rotation};
 use pumpkin_macros::pumpkin_block_from_tag;
-use pumpkin_util::Hand;
+use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
+use uuid::Uuid;
 
 use crate::block::blocks::chain::ChainBlock;
 use crate::block::blocks::doors::DoorBlock;
@@ -34,6 +34,8 @@ use crate::block::{
     UseWithItemArgs,
 };
 use crate::entity::EntityBase;
+use crate::entity::passive::copper_golem::CopperGolemEntity;
+use crate::entity::r#type::from_type;
 use crate::world::World;
 
 /// Base chance per random tick to attempt degradation (~5.69%).
@@ -200,28 +202,18 @@ pub const fn get_chance_modifier(state: WeatherState) -> f32 {
     }
 }
 
-/// Converts a block state ID of `from_block` to the corresponding state ID of `to_block`, preserving all block properties.
-#[must_use]
-pub fn with_properties_of(
-    from_block: &Block,
-    from_state_id: BlockStateId,
-    to_block: &Block,
-) -> BlockStateId {
-    to_block.with_properties_of(from_block, from_state_id)
-}
-
 /// Returns the next block state for a weathering copper block, preserving all properties.
 #[must_use]
 pub fn get_next_state(current_block: &Block, state_id: BlockStateId) -> Option<BlockStateId> {
     let next_block = get_next(current_block)?;
-    Some(with_properties_of(current_block, state_id, next_block))
+    Some(next_block.with_properties_of(current_block, state_id))
 }
 
 /// Returns the previous block state for a weathering copper block, preserving all properties.
 #[must_use]
 pub fn get_previous_state(current_block: &Block, state_id: BlockStateId) -> Option<BlockStateId> {
     let prev_block = get_previous(current_block)?;
-    Some(with_properties_of(current_block, state_id, prev_block))
+    Some(prev_block.with_properties_of(current_block, state_id))
 }
 
 /// Returns the first (unaffected) block state in this family, preserving all properties.
@@ -231,7 +223,7 @@ pub fn get_first_state(current_block: &Block, state_id: BlockStateId) -> BlockSt
         if first_block == current_block {
             state_id
         } else {
-            with_properties_of(current_block, state_id, first_block)
+            first_block.with_properties_of(current_block, state_id)
         }
     })
 }
@@ -316,7 +308,7 @@ pub fn change_over_time(world: &Arc<World>, position: &BlockPos, block: &Block) 
 
     // 5. Apply state change
     let current_state_id = world.get_block_state_id(position);
-    let new_state_id = with_properties_of(block, current_state_id, next_block);
+    let new_state_id = next_block.with_properties_of(block, current_state_id);
 
     world.set_block_state(position, new_state_id, BlockFlags::NOTIFY_ALL);
 
@@ -328,7 +320,7 @@ pub fn change_over_time(world: &Arc<World>, position: &BlockPos, block: &Block) 
             let top_pos = position.up();
             let (top_block, top_state_id) = world.get_block_and_state_id(&top_pos);
             if top_block == block {
-                let top_new_state_id = with_properties_of(top_block, top_state_id, next_block);
+                let top_new_state_id = next_block.with_properties_of(top_block, top_state_id);
                 world.set_block_state(&top_pos, top_new_state_id, BlockFlags::NOTIFY_ALL);
             }
         }
@@ -344,8 +336,7 @@ pub fn change_over_time(world: &Arc<World>, position: &BlockPos, block: &Block) 
             let right_pos = position.offset(right_dir.to_offset());
             let (right_block, right_state_id) = world.get_block_and_state_id(&right_pos);
             if right_block == block {
-                let right_new_state_id =
-                    with_properties_of(right_block, right_state_id, next_block);
+                let right_new_state_id = next_block.with_properties_of(right_block, right_state_id);
                 world.set_block_state(&right_pos, right_new_state_id, BlockFlags::NOTIFY_LISTENERS);
             }
         }
@@ -819,7 +810,7 @@ impl BlockMetadata for WeatheringCopperGrateBlock {
 impl BlockBehaviour for WeatheringCopperGrateBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = MangroveRootsLikeProperties::default(args.block);
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
 
@@ -832,7 +823,7 @@ impl BlockBehaviour for WeatheringCopperGrateBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -882,30 +873,26 @@ impl CopperGolemStatueBlock {
         }
     }
 
+    const fn horizontal_facing_to_yaw(facing: HorizontalFacing) -> f32 {
+        match facing {
+            HorizontalFacing::South => 0.0,
+            HorizontalFacing::West => 90.0,
+            HorizontalFacing::North => 180.0,
+            HorizontalFacing::East => 270.0,
+        }
+    }
+
     fn update_pose(world: &Arc<World>, block: &Block, pos: &BlockPos) {
         let state_id = world.get_block_state_id(pos);
         let mut props = CopperGolemStatueLikeProperties::from_state_id(state_id);
         props.copper_golem_pose = Self::next_pose(props.copper_golem_pose);
-        world.play_block_sound(
+        world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
+        world.play_sound(
             Sound::EntityCopperGolemBecomeStatue,
             SoundCategory::Blocks,
-            *pos,
+            &pos.to_f64(),
         );
-        world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
         world.update_neighbour_for_output_signal(pos, block);
-        world.emit_game_event(GameEvent::BlockChange.name(), pos.to_centered_f64());
-    }
-
-    /// The pose stored on a statue item by pick block.
-    fn pose_from_item(stack: &ItemStack) -> Option<CopperGolemPose> {
-        let component = stack.get_data_component::<BlockStateImpl>()?;
-        let (_, value) = component
-            .properties
-            .iter()
-            .find(|(name, _)| name == "copper_golem_pose")?;
-        (0..CopperGolemPose::variant_count())
-            .map(CopperGolemPose::from_index)
-            .find(|pose| pose.to_value() == value.as_ref())
     }
 }
 
@@ -913,13 +900,7 @@ impl BlockBehaviour for CopperGolemStatueBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = CopperGolemStatueLikeProperties::default(args.block);
         props.facing = args.player.get_entity().get_horizontal_facing().opposite();
-        props.waterlogged = args.replacing.is_water();
-        if let Ok(hand) = Hand::from_packet_id(args.use_item_on.hand.0)
-            && let Some(pose) =
-                Self::pose_from_item(&args.player.inventory().get_stack_in_hand(hand))
-        {
-            props.copper_golem_pose = pose;
-        }
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
 
@@ -939,7 +920,7 @@ impl BlockBehaviour for CopperGolemStatueBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -948,38 +929,59 @@ impl BlockBehaviour for CopperGolemStatueBlock {
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if args.item_stack.item.has_tag(&tag::Item::MINECRAFT_AXES) {
-            if args.block != &Block::COPPER_GOLEM_STATUE {
-                return BlockActionResult::Pass;
+            if args.block == &Block::COPPER_GOLEM_STATUE {
+                let state_id = args.world.get_block_state_id(args.position);
+                let props = CopperGolemStatueLikeProperties::from_state_id(state_id);
+                let custom_name = args.world.get_block_entity(args.position).and_then(|be| {
+                    be.as_any()
+                        .downcast_ref::<CopperGolemStatueBlockEntity>()
+                        .and_then(|statue| {
+                            statue
+                                .custom_name
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone()
+                        })
+                });
+
+                args.world.set_block_state(
+                    args.position,
+                    Block::AIR.default_state.id,
+                    BlockFlags::NOTIFY_ALL,
+                );
+
+                let spawn_pos = Vector3::new(
+                    f64::from(args.position.0.x) + 0.5,
+                    f64::from(args.position.0.y),
+                    f64::from(args.position.0.z) + 0.5,
+                );
+                let golem = from_type(
+                    &EntityType::COPPER_GOLEM,
+                    spawn_pos,
+                    args.world,
+                    Uuid::new_v4(),
+                );
+                let yaw = Self::horizontal_facing_to_yaw(props.facing);
+                let entity = golem.get_entity();
+                entity.set_rotation(yaw, 0.0);
+                entity.head_yaw.store(yaw);
+                entity.body_yaw.store(yaw);
+                if let Some(name) = custom_name {
+                    entity.set_custom_name(name);
+                }
+                if let Some(copper_golem) = golem.cast_any().downcast_ref::<CopperGolemEntity>() {
+                    copper_golem.play_spawn_sound();
+                }
+                args.world.spawn_entity(golem);
+
+                if args.player.gamemode.load() != GameMode::Creative {
+                    let _ = args.item_stack.damage_item(1);
+                }
+                return BlockActionResult::Success;
             }
-            let Some(block_entity) = args.world.get_block_entity(args.position) else {
-                return BlockActionResult::Pass;
-            };
-            let Some(statue) = block_entity
-                .as_any()
-                .downcast_ref::<CopperGolemStatueBlockEntity>()
-            else {
-                return BlockActionResult::Pass;
-            };
-            let state = args.world.get_block_state(args.position);
-            let golem = statue.remove_statue(args.world, state);
-            if !args.world.spawn_entity(golem.clone()) {
-                return BlockActionResult::Fail;
-            }
-            args.player.damage_item_in_slot(args.equipment_slot, 1);
-            golem.play_spawn_sound();
-            let replacement = if state.is_waterlogged() {
-                &Block::WATER
-            } else {
-                &Block::AIR
-            };
-            args.world.set_block_state(
-                args.position,
-                replacement.default_state.id,
-                BlockFlags::NOTIFY_ALL,
-            );
-            return BlockActionResult::Success;
+            return BlockActionResult::Pass;
         }
-        if args.item_stack.item == &Item::HONEYCOMB && get_weather_state(args.block).is_some() {
+        if args.item_stack.item.id == Item::HONEYCOMB.id {
             return BlockActionResult::Pass;
         }
         BlockActionResult::PassToDefaultBlockAction

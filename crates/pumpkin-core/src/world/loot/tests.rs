@@ -1,51 +1,6 @@
 use super::*;
 
 #[test]
-fn ore_drops_without_fortune_consumes_no_randomness() {
-    for seed in 0..32 {
-        let mut rng = Xoroshiro::from_seed(seed as u64);
-        assert_eq!(
-            apply_bonus_formula(3, LootBonusFormula::OreDrops, 0, &mut rng),
-            3
-        );
-        let mut fresh = Xoroshiro::from_seed(seed as u64);
-        assert_eq!(rng.next_f32(), fresh.next_f32());
-    }
-}
-
-#[test]
-fn ore_drops_multiplies_by_one_or_two_at_fortune_one() {
-    // Vanilla: max(0, nextInt(level + 2) - 1) + 1 gives 1 or 2 at level 1.
-    for seed in 0..64 {
-        let mut rng = Xoroshiro::from_seed(seed as u64);
-        let count = apply_bonus_formula(3, LootBonusFormula::OreDrops, 1, &mut rng);
-        assert!(count == 3 || count == 6, "seed {seed} gave {count}");
-    }
-}
-
-#[test]
-fn survives_explosion_always_consumes_one_roll() {
-    // Vanilla rolls nextFloat() <= 1 / radius unconditionally, even for radius <= 1.
-    for radius in [0.5f32, 1.0, 3.0] {
-        let params = LootContextParameters {
-            explosion_radius: Some(radius),
-            ..Default::default()
-        };
-        let mut rng = Xoroshiro::from_seed(7);
-        let _ = check_condition(
-            LootCondition::SurvivesExplosion,
-            false,
-            false,
-            &params,
-            &mut rng,
-        );
-        let mut fresh = Xoroshiro::from_seed(7);
-        fresh.next_f32();
-        assert_eq!(rng.next_f32(), fresh.next_f32(), "radius {radius}");
-    }
-}
-
-#[test]
 fn alternatives_use_the_first_matching_child() {
     let table = crate::data::datapack::loot_table_loader::parse_loot_table(
             r#"{"pools":[{"rolls":4,"entries":[{"type":"minecraft:alternatives","children":[{"type":"minecraft:item","name":"minecraft:stone"},{"type":"minecraft:item","name":"minecraft:diamond"}]}]}]}"#,
@@ -765,21 +720,6 @@ fn negative_uniform_bonus_multiplier_keeps_the_base_count() {
             apply_bonus_formula(2, LootBonusFormula::UniformBonusCount(-3), 3, &mut rng),
             2
         );
-    }
-}
-
-#[test]
-fn uniform_bonus_count_at_level_zero_draws_rng_like_vanilla() {
-    for seed in 0..32 {
-        let mut used = Xoroshiro::from_seed(seed);
-        let mut fresh = Xoroshiro::from_seed(seed);
-        assert_eq!(
-            apply_bonus_formula(2, LootBonusFormula::UniformBonusCount(1), 0, &mut used),
-            2
-        );
-        // Vanilla nextInt(1) consumes one draw at level 0.
-        let _ = fresh.next_bounded_i32(1);
-        assert_eq!(used.next_bounded_i32(1000), fresh.next_bounded_i32(1000));
     }
 }
 

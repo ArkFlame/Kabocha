@@ -10,6 +10,7 @@ use crate::block::{
 };
 use crate::entity::EntityBase;
 use crate::world::World;
+use crate::world::game_event::GameEventContext;
 use pumpkin_data::HorizontalFacingExt;
 use pumpkin_data::block_properties::{Axis, BellAttachment, BellLikeProperties, HorizontalFacing};
 use pumpkin_data::game_event::GameEvent;
@@ -34,7 +35,7 @@ pub(crate) fn ring_bell(
         cancelled: false,
     };
     if let Some(server) = world.server.upgrade() {
-        server.plugin_manager.fire_blocking(&server, &mut event);
+        event = server.plugin_manager.fire_blocking(&server, event);
     }
     if event.cancelled {
         return false;
@@ -48,15 +49,8 @@ pub(crate) fn ring_bell(
     if let Some(block_entity) = world.get_block_entity(&position)
         && let Some(be) = block_entity.as_any().downcast_ref::<BellBlockEntity>()
     {
-        be.activate(direction);
+        be.activate(world, direction);
     }
-
-    // BellBlockEntity.attemptToRing: the client animates the swing from this block event.
-    world.add_synced_block_event(
-        position,
-        BellBlock::RING_EVENT_TYPE,
-        direction.to_block_direction().to_index(),
-    );
 
     world.play_sound_fine(
         Sound::BlockBellUse,
@@ -65,7 +59,13 @@ pub(crate) fn ring_bell(
         2.0,
         1.0,
     );
-    world.emit_game_event(GameEvent::BlockChange.name(), position.to_centered_f64());
+    world.emit_game_event_with_context(
+        GameEvent::BlockChange.name(),
+        position.to_centered_f64(),
+        &GameEventContext {
+            source_entity: event.entity.as_deref(),
+        },
+    );
 
     true
 }
@@ -78,8 +78,8 @@ fn is_point_on_bell(
     if hit.face == &BlockDirection::Up || hit.face == &BlockDirection::Down {
         return false;
     }
-    hit.cursor_pos.y <= 0.8124f32
-        && match attachment {
+    if hit.cursor_pos.y <= 0.8124f32 {
+        match attachment {
             BellAttachment::Floor => {
                 hit.face.to_axis() == block_face.to_block_direction().to_axis()
             }
@@ -88,15 +88,15 @@ fn is_point_on_bell(
             }
             BellAttachment::Ceiling => true,
         }
+    } else {
+        false
+    }
 }
 
 #[pumpkin_block("minecraft:bell")]
 pub struct BellBlock;
 
 impl BellBlock {
-    /// `BellBlockEntity.RING_EVENT`: vanilla `level.blockEvent(pos, this, 1, direction.get3DDataValue())`.
-    const RING_EVENT_TYPE: u8 = 1;
-
     fn can_survive_dir(
         &self,
         block_accessor: &dyn BlockAccessor,
@@ -129,7 +129,26 @@ impl BlockBehaviour for BellBlock {
         let direction = args
             .direction
             .unwrap_or_else(|| self.get_direction(args.state.id, args.block).opposite());
-        self.can_survive_dir(args.block_accessor, args.position, direction)
+        if self.can_survive_dir(args.block_accessor, args.position, direction) {
+            return true;
+        }
+        // Horizontal placement falls back to floor or ceiling in `on_place`.
+        args.player.is_some()
+            && direction.to_axis() != Axis::Y
+            && (self.can_survive_dir(args.block_accessor, args.position, BlockDirection::Down)
+                || self.can_survive_dir(args.block_accessor, args.position, BlockDirection::Up))
+    }
+
+    fn on_synced_block_event(&self, args: OnSyncedBlockEventArgs<'_>) -> bool {
+        args.world
+            .get_block_entity(args.position)
+            .and_then(|block_entity| {
+                block_entity
+                    .as_any()
+                    .downcast_ref::<BellBlockEntity>()
+                    .map(|bell| bell.trigger_event(args.world, args.r#type, args.data))
+            })
+            .unwrap_or(false)
     }
 
     fn broken(&self, args: BrokenArgs<'_>) {
@@ -140,11 +159,6 @@ impl BlockBehaviour for BellBlock {
     fn placed(&self, args: PlacedArgs<'_>) {
         args.world
             .add_block_entity(Arc::new(BellBlockEntity::new(*args.position)));
-    }
-
-    fn on_synced_block_event(&self, args: OnSyncedBlockEventArgs<'_>) -> bool {
-        // The client plays and animates the ring itself; the server only needs to broadcast.
-        args.r#type == Self::RING_EVENT_TYPE
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {

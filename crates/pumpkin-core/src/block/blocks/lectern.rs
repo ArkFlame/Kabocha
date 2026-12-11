@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::block::entities::lectern::{LecternBlockEntity, clamp_page};
+use crate::block::entities::lectern::LecternBlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
     BlockBehaviour, EmitsRedstonePowerArgs, GetComparatorOutputArgs, GetRedstonePowerArgs,
@@ -11,6 +11,7 @@ use crate::block::{
 use crate::world::World;
 use pumpkin_data::block_properties::LecternLikeProperties;
 use pumpkin_data::game_event::GameEvent;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::world::WorldEvent;
@@ -52,22 +53,43 @@ impl LecternController for LecternPageController {
         let Some(entity) = self.entity() else {
             return;
         };
-        let page = clamp_page(page, entity.page_count());
+        let page_count = entity.page_count();
+        let page = page.clamp(0, (page_count - 1).max(0));
         if page == entity.page.load(Ordering::Relaxed) as i32 {
             return;
         }
         entity.page.store(page as usize, Ordering::Relaxed);
         entity.mark_dirty();
-        if let Some(block_entity) = self.world.get_block_entity(&self.position) {
-            self.world.update_block_entity(&block_entity);
-        }
         LecternBlock::pulse(&self.world, &self.position);
+    }
+
+    fn on_take_book(&self, player: &dyn InventoryPlayer, book: &ItemStack) -> bool {
+        let Some(player) = player
+            .as_any()
+            .downcast_ref::<crate::entity::player::Player>()
+        else {
+            return true;
+        };
+        let Some(server) = self.world.server.upgrade() else {
+            return true;
+        };
+        let Some(player_arc) = self.world.get_player_by_uuid(player.gameprofile.id) else {
+            return true;
+        };
+        let event = server.plugin_manager.fire_blocking(
+            &server,
+            crate::plugin::api::events::player::player_take_lectern_book::PlayerTakeLecternBookEvent::new(
+                player_arc,
+                self.position,
+                book.clone(),
+            ),
+        );
+        !event.cancelled
     }
 
     fn on_book_taken(&self) {
         if let Some(entity) = self.entity() {
             entity.page.store(0, Ordering::Relaxed);
-            entity.mark_dirty();
         }
         LecternBlock::set_has_book(&self.world, &self.position, false);
     }
@@ -103,7 +125,7 @@ pub struct LecternBlock;
 
 impl LecternBlock {
     /// Vanilla pulse length of a page-turn signal, in game ticks.
-    const PAGE_TURN_PULSE_TICKS: u32 = 2;
+    const PAGE_TURN_PULSE_TICKS: u8 = 2;
 
     /// The lectern strongly powers the block below it, so its neighbors need
     /// updating whenever the power or book state changes.
@@ -243,12 +265,6 @@ impl BlockBehaviour for LecternBlock {
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
         let mut props =
             LecternLikeProperties::from_state_id(args.world.get_block_state(args.position).id);
-        // Vanilla `scheduledTick` only clears the pulse while `POWERED`: taking the
-        // book during the two-tick window calls `resetBookState`, which clears
-        // `powered` and leaves this stale tick with nothing to do.
-        if !props.powered {
-            return;
-        }
         props.powered = false;
         args.world.set_block_state(
             args.position,

@@ -214,7 +214,7 @@ impl Mob for PufferfishEntity {
                     0.0,
                 ));
             }
-            player.add_effect(Self::poison(state));
+            player.add_effect_with_source(Self::poison(state), this);
         }
     }
 

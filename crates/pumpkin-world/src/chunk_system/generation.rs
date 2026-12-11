@@ -5,19 +5,6 @@ use pumpkin_config::lighting::LightingEngineConfig;
 
 use super::{Cache, Chunk, StagedChunkEnum};
 
-const STAGES: [StagedChunkEnum; 10] = [
-    StagedChunkEnum::Biomes,
-    StagedChunkEnum::StructureStart,
-    StagedChunkEnum::StructureReferences,
-    StagedChunkEnum::Noise,
-    StagedChunkEnum::Surface,
-    StagedChunkEnum::Carvers,
-    StagedChunkEnum::Features,
-    StagedChunkEnum::Lighting,
-    StagedChunkEnum::Spawn,
-    StagedChunkEnum::Full,
-];
-
 pub fn generate_single_chunk(
     generator: &WorldGenerator,
     block_registry: &dyn WorldPortalExt,
@@ -25,21 +12,13 @@ pub fn generate_single_chunk(
     chunk_z: i32,
     target_stage: StagedChunkEnum,
 ) -> Chunk {
-    // Every stage up to the target runs on this cache, so it has to fit the widest of them,
-    // not only the target's own radius.
-    let radius = STAGES
-        .iter()
-        .take_while(|&&stage| stage <= target_stage)
-        .map(|stage| stage.get_direct_radius())
-        .max()
-        .unwrap_or(0);
     generate_single_chunk_with_radius(
         generator,
         block_registry,
         chunk_x,
         chunk_z,
         target_stage,
-        radius,
+        target_stage.get_direct_radius(),
     )
 }
 
@@ -64,7 +43,20 @@ pub fn generate_single_chunk_with_radius(
         }
     }
 
-    for stage in STAGES {
+    let stages = [
+        StagedChunkEnum::Biomes,
+        StagedChunkEnum::StructureStart,
+        StagedChunkEnum::StructureReferences,
+        StagedChunkEnum::Noise,
+        StagedChunkEnum::Surface,
+        StagedChunkEnum::Carvers,
+        StagedChunkEnum::Features,
+        StagedChunkEnum::Lighting,
+        StagedChunkEnum::Spawn,
+        StagedChunkEnum::Full,
+    ];
+
+    for &stage in &stages {
         if stage as u8 > target_stage as u8 {
             break;
         }
@@ -239,88 +231,6 @@ mod tests {
             let top_section = &dumped[dumped.len() - 16 * 16 * 16..];
             assert!(top_section.iter().all(|&state| state == BlockStateId::AIR));
         }
-    }
-
-    /// Vanilla `VoidStartPlatformFeature`: stone within 16 blocks of (8, 8), cobblestone at
-    /// (8, 8), three blocks above the bottom of the world, only in the chunks around (0, 0).
-    #[test]
-    fn the_void_preset_generates_the_vanilla_start_platform() {
-        let settings = crate::world_info::FlatLevelGeneratorPreset::from_name("the_void")
-            .unwrap()
-            .settings;
-        let world_gen = crate::generation::get_world_gen_with_all_settings(
-            Seed(0),
-            Dimension::OVERWORLD,
-            true,
-            settings.to_flat_layers(),
-            settings.biome.clone(),
-            None,
-            None,
-            None,
-            crate::generation::generator::FlatDecoration {
-                features: settings.features,
-                lakes: settings.lakes,
-            },
-        );
-        let platform_y = Dimension::OVERWORLD.min_y + 3;
-
-        for (chunk_x, chunk_z) in [(0, 0), (1, 1), (-1, 0), (2, 0)] {
-            let Chunk::Level(chunk) = generate_single_chunk(
-                &world_gen,
-                &BlockRegistry,
-                chunk_x,
-                chunk_z,
-                StagedChunkEnum::Full,
-            ) else {
-                panic!("full generation must return a level chunk");
-            };
-            for rx in 0..16 {
-                for rz in 0..16 {
-                    let (x, z) = (chunk_x * 16 + rx as i32, chunk_z * 16 + rz as i32);
-                    let near_origin = chunk_x.abs().max(chunk_z.abs()) <= 1;
-                    let expected = if !near_origin || (x - 8).abs().max((z - 8).abs()) > 16 {
-                        BlockStateId::AIR
-                    } else if (x, z) == (8, 8) {
-                        pumpkin_data::Block::COBBLESTONE.default_state.id
-                    } else {
-                        pumpkin_data::Block::STONE.default_state.id
-                    };
-                    for y in Dimension::OVERWORLD.min_y..platform_y + 2 {
-                        let block = chunk.section.get_block_absolute_y(rx, y, rz);
-                        let expected = if y == platform_y {
-                            expected
-                        } else {
-                            BlockStateId::AIR
-                        };
-                        assert_eq!(block, Some(expected), "block at ({x}, {y}, {z})");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn carvers_target_gets_the_cache_the_surface_stage_needs() {
-        let block_registry = Arc::new(BlockRegistry);
-        let world_gen = get_world_gen(
-            Seed(42),
-            Dimension::OVERWORLD,
-            false,
-            Vec::new(),
-            String::new(),
-        );
-
-        let chunk = generate_single_chunk(
-            &world_gen,
-            block_registry.as_ref(),
-            0,
-            0,
-            StagedChunkEnum::Carvers,
-        );
-        let Chunk::Proto(chunk) = chunk else {
-            panic!("a carvers target must stay a proto chunk");
-        };
-        assert_eq!(chunk.stage, StagedChunkEnum::Carvers);
     }
 
     #[test]

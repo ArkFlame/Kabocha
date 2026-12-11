@@ -8,7 +8,7 @@ use pumpkin_data::cat_sound_variant::CatSoundVariant;
 use pumpkin_data::cat_variant::{CatSpawnCondition, CatVariant};
 use pumpkin_data::data_component_impl::DyeImpl;
 use pumpkin_data::dye_color::DyeColor;
-use pumpkin_data::entity::{EntityPose, EntityStatus, EntityType};
+use pumpkin_data::entity::{EntityStatus, EntityType};
 use pumpkin_data::environment_attribute::EnvironmentAttribute;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
@@ -27,7 +27,7 @@ use crate::entity::{
     Entity, EntityBase,
     ageable::{AgeableData, AgeableMob},
     ai::behavior::{
-        feline::{self, SPRINT_SPEED, TEMPT_SPEED},
+        feline::{self, TEMPT_SPEED},
         fleeing::{self, Flee},
         hunting::{self, Hunt},
     },
@@ -98,12 +98,7 @@ impl CatEntity {
             // Goal 1: SwimGoal (FloatGoal)
             goal_selector.add_goal(1, Box::new(SwimGoal::default()));
             // Goal 1: TamableAnimalPanicGoal (EscapeDangerGoal)
-            // only environmental damage panics, so a player hit does not interrupt it
-            goal_selector.add_goal(
-                1,
-                EscapeDangerGoal::tamable(1.5)
-                    .with_panic_tag(crate::entity::ai::goal::escape_danger::panic_environmental),
-            );
+            goal_selector.add_goal(1, EscapeDangerGoal::tamable(1.5));
             // Goal 2: SitWhenOrderedToGoal
             goal_selector.add_goal(2, Box::new(SitWhenOrderedToGoal::new()));
             goal_selector.add_goal(
@@ -364,14 +359,6 @@ impl TamableAnimal for CatEntity {
     fn get_tamable_data(&self) -> &TamableData {
         &self.tamable_data
     }
-
-    fn taming_variant_component(&self) -> Option<(String, String)> {
-        let id = usize::from(self.variant.load(Ordering::Relaxed));
-        let value = CatVariant::all()
-            .get(id)
-            .map_or("minecraft:tabby", CatVariant::asset_id);
-        Some(("minecraft:cat/variant".to_string(), value.to_string()))
-    }
 }
 
 impl Mob for CatEntity {
@@ -448,29 +435,7 @@ impl Mob for CatEntity {
     }
 
     fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
-        let (pose, sprinting) = {
-            let steered = self.mob_entity.steered();
-            let move_control = steered.move_control();
-            if move_control.has_wanted() {
-                let speed = move_control.get_speed_modifier();
-                if speed == TEMPT_SPEED {
-                    (EntityPose::Crouching, false)
-                } else if speed == SPRINT_SPEED {
-                    (EntityPose::Standing, true)
-                } else {
-                    (EntityPose::Standing, false)
-                }
-            } else {
-                (EntityPose::Standing, false)
-            }
-        };
-        let entity = self.get_entity();
-        // The crouch is cosmetic: vanilla `LivingEntity.getDimensions` only swaps boxes for
-        // `Sleeping`, so the pose must not resize the hitbox to the player-sized pose table.
-        entity.set_pose_keep_dimensions(pose);
-        if entity.is_sprinting() != sprinting {
-            entity.set_sprinting(sprinting);
-        }
+        feline::update_pose_from_speed(self);
     }
 
     fn mob_metadata(&self) -> Option<crate::entity::mob::MobMetadata> {
@@ -675,8 +640,7 @@ impl Mob for CatEntity {
     }
 
     fn mob_is_stepping_carefully(&self) -> bool {
-        let entity = self.get_entity();
-        entity.pose.load() == EntityPose::Crouching || entity.is_sneaking()
+        feline::is_stepping_carefully(self)
     }
 
     fn remove_when_far_away(&self, _distance_sq: f64) -> bool {

@@ -2,26 +2,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pumpkin_data::BlockState;
-use pumpkin_data::data_component_impl::{PotionContentsImpl, StatusEffectInstance};
+use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tracked_data;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::Hand;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
-use crate::entity::EntityBase;
 use crate::entity::{
-    Entity,
+    Entity, EntityBase,
     custom_sound::CustomSound,
     item::ItemEntity,
-    mob::{Mob, MobEntity, skeleton::SkeletonEntityBase},
+    mob::{
+        Mob, MobEntity,
+        equipment::RegionalDifficulty,
+        skeleton::SkeletonEntityBase,
+        spawn::{EntitySpawnReason, SpawnGroupData},
+    },
     player::Player,
-    shearable::{Shearable, shear_by_player, shear_by_player_in_hand, shearing_loot},
+    projectile::arrow::ArrowEntity,
+    shearable::{Shearable, shear_by_player, shearing_loot},
 };
+use crate::world::World;
 
 const BOGGED_SHEAR_LOOT_TABLE: &str = "minecraft:shearing/bogged";
 
@@ -32,7 +37,7 @@ pub struct BoggedSkeletonEntity {
 
 impl BoggedSkeletonEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let entity = SkeletonEntityBase::new(entity);
+        let entity = SkeletonEntityBase::with_increased_attack_interval(entity);
         Arc::new(Self {
             entity,
             sheared: AtomicBool::new(false),
@@ -53,7 +58,6 @@ impl BoggedSkeletonEntity {
 
 impl Shearable for BoggedSkeletonEntity {
     fn shear(&self, sound_category: SoundCategory, tool: &ItemStack) -> bool {
-        // Claim the mushrooms first so two shears landing at once drop them only once.
         if self.sheared.swap(true, Ordering::Relaxed) {
             return false;
         }
@@ -90,6 +94,31 @@ impl CustomSound for BoggedSkeletonEntity {
 }
 
 impl Mob for BoggedSkeletonEntity {
+    fn get_ambient_sound(&self) -> Option<Sound> {
+        self.get_entity().entity_type.ambient_sound
+    }
+
+    fn mob_ride_tick(&self) {
+        crate::entity::mob::copy_steered_vehicle_body_yaw(self);
+    }
+
+    fn finalize_spawn(
+        &self,
+        world: &Arc<World>,
+        _reason: EntitySpawnReason,
+        group_data: Option<SpawnGroupData>,
+    ) -> Option<SpawnGroupData> {
+        super::finalize_skeleton_spawn(self, world, group_data)
+    }
+
+    fn can_use_non_melee_weapon(&self, stack: &ItemStack) -> bool {
+        super::can_use_non_melee_weapon(stack)
+    }
+
+    fn get_preferred_weapon_type(&self) -> Option<&'static pumpkin_data::tag::Tag> {
+        Some(&pumpkin_data::tag::Item::MINECRAFT_SKELETON_PREFERRED_WEAPONS)
+    }
+
     fn wants_to_pick_up(&self, stack: &ItemStack) -> bool {
         super::wants_to_pick_up(self, stack)
     }
@@ -98,50 +127,21 @@ impl Mob for BoggedSkeletonEntity {
         self.play_entity_sound(Sound::EntityBoggedStep, 0.15, 1.0);
     }
 
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityBoggedAmbient)
-    }
-
     fn as_custom_sound(&self) -> Option<&dyn CustomSound> {
         Some(self)
     }
 
-    fn as_shearable(&self) -> Option<&dyn Shearable> {
-        Some(self)
+    fn get_arrow(&self, arrow: ArrowEntity) -> ArrowEntity {
+        // Vanilla `Bogged.getArrow`.
+        super::arrow_with_effect(arrow, &StatusEffect::POISON, 100)
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.entity.mob_entity
     }
 
-    fn get_min_attack_interval(&self) -> Option<i32> {
-        let world = self.get_entity().world.load();
-        if world.level_info.load().difficulty == pumpkin_util::Difficulty::Hard {
-            Some(50)
-        } else {
-            Some(70)
-        }
-    }
-
-    fn get_arrow_projectile(&self) -> Option<ItemStack> {
-        // Plain arrow avoids PotionDurationScale reducing the 100-tick poison duration.
-        let mut arrow = ItemStack::new(1, &Item::ARROW);
-        let poison_effect = StatusEffectInstance {
-            effect_id: std::borrow::Cow::Borrowed("minecraft:poison"),
-            amplifier: 0,
-            duration: 100,
-            ambient: false,
-            show_particles: true,
-            show_icon: true,
-        };
-        let potion_contents = PotionContentsImpl {
-            potion_id: None,
-            custom_color: None,
-            custom_effects: vec![poison_effect],
-            custom_name: None,
-        };
-        arrow.set_data_component(potion_contents);
-        Some(arrow)
+    fn as_shearable(&self) -> Option<&dyn Shearable> {
+        Some(self)
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
@@ -157,24 +157,24 @@ impl Mob for BoggedSkeletonEntity {
             .set_synced_data(tracked_data::bogged::DATA_SHEARED, self.is_sheared());
     }
 
-    fn mob_interact_with_hand(
-        &self,
-        player: &Arc<Player>,
-        item_stack: &mut ItemStack,
-        hand: Hand,
-    ) -> Option<bool> {
-        if item_stack.get_item() == &Item::SHEARS && self.ready_for_shearing() {
-            return Some(shear_by_player_in_hand(self, player, item_stack, hand));
-        }
-        None
-    }
-
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
         if item_stack.get_item() == &Item::SHEARS && self.ready_for_shearing() {
             return shear_by_player(self, player, item_stack);
         }
+        false
+    }
+
+    fn populate_default_equipment_slots(
+        &self,
+        world: &Arc<World>,
+        difficulty: &RegionalDifficulty,
+    ) {
         self.entity
-            .mob_entity
-            .mob_interact(player, item_stack, self.can_be_leashed())
+            .populate_default_equipment_slots(world, difficulty);
+    }
+
+    fn populate_default_equipment_enchantments(&self, difficulty: &RegionalDifficulty) {
+        self.entity
+            .populate_default_equipment_enchantments(difficulty);
     }
 }

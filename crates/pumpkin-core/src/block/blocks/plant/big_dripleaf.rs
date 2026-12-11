@@ -164,7 +164,7 @@ impl BlockBehaviour for BigDripleafBlock {
         let mut dripleaf_props = BigDripleafLikeProperties::default(args.block);
 
         dripleaf_props.facing = facing;
-        dripleaf_props.waterlogged = args.replacing.is_water();
+        dripleaf_props.waterlogged = args.replacing.water_source();
 
         dripleaf_props.to_state_id(args.block)
     }
@@ -183,7 +183,7 @@ impl BlockBehaviour for BigDripleafBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -252,7 +252,7 @@ fn set_tilt_and_schedule_tick(
         world.schedule_block_tick(
             &Block::BIG_DRIPLEAF,
             *pos,
-            tick_delay as u32,
+            tick_delay as u8,
             pumpkin_world::tick::TickPriority::Normal,
         );
     }

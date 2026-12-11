@@ -1,8 +1,6 @@
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
-use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{Block, BlockStateId};
-use pumpkin_util::math::boundingbox::{BoundingBox, EntityDimensions};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::{chunk::ChunkHeightmapType, world::BlockFlags};
@@ -160,42 +158,16 @@ pub fn find_path(
     path
 }
 
-/// Vanilla `EnderDragon` sub entities, in `subEntities`: name, width, height.
-const PART_DIMENSIONS: [(&str, f32, f32); 8] = [
-    ("head", 1.0, 1.0),
-    ("neck", 3.0, 3.0),
-    ("body", 5.0, 3.0),
-    ("tail", 2.0, 2.0),
-    ("tail", 2.0, 2.0),
-    ("tail", 2.0, 2.0),
-    ("wing", 4.0, 2.0),
-    ("wing", 4.0, 2.0),
-];
-
-/// Only the head takes undivided damage.
-pub const PART_HEAD: usize = 0;
-/// Direct hits on the dragon count as body hits.
-pub const PART_BODY: usize = 2;
-
 pub struct EnderDragonPart {
     pub entity: Entity,
     pub dragon_uuid: uuid::Uuid,
-    pub index: usize,
-    pub name: &'static str,
 }
 
 impl EnderDragonPart {
-    pub const fn new(
-        entity: Entity,
-        dragon_uuid: uuid::Uuid,
-        index: usize,
-        name: &'static str,
-    ) -> Self {
+    pub const fn new(entity: Entity, dragon_uuid: uuid::Uuid) -> Self {
         Self {
             entity,
             dragon_uuid,
-            index,
-            name,
         }
     }
 }
@@ -205,31 +177,17 @@ impl EntityBase for EnderDragonPart {
         &self.entity
     }
 
-    fn damage_with_context(
-        &self,
-        _caller: &dyn EntityBase,
-        amount: f32,
-        damage_type: DamageType,
-        position: Option<Vector3<f64>>,
-        source: Option<&dyn EntityBase>,
-        cause: Option<&dyn EntityBase>,
-    ) -> bool {
+    fn damage(&self, source: &dyn EntityBase, amount: f32, damage_type: DamageType) -> bool {
         let world = self.entity.world.load();
-        let Some(dragon) = world.get_entity_by_uuid(self.dragon_uuid) else {
-            return false;
-        };
-        let Some(dragon_entity) = dragon.cast_any().downcast_ref::<EnderDragonEntity>() else {
-            return false;
-        };
-        dragon_entity.hurt_part(
-            dragon.as_ref(),
-            self.index,
-            amount,
-            damage_type,
-            position,
-            source,
-            cause,
-        )
+        if let Some(dragon_base) = world
+            .entities
+            .load()
+            .iter()
+            .find(|e| e.get_entity().entity_uuid == self.dragon_uuid)
+        {
+            return dragon_base.damage(source, amount, damage_type);
+        }
+        false
     }
 
     fn cast_any(&self) -> &dyn std::any::Any {
@@ -286,32 +244,20 @@ impl EnderDragonEntity {
         let dragon_uuid = entity.entity_uuid;
         let world = entity.world.load();
 
-        Entity::reserve_ids_after(base_id, PART_DIMENSIONS.len() as i32);
+        let _ = Entity::reserve_ids(8);
 
         let mut parts = Vec::new();
-        for (i, (name, width, height)) in PART_DIMENSIONS.into_iter().enumerate() {
+        for i in 1..=8 {
             let part_entity = Entity::from_uuid_with_id(
-                base_id + i as i32 + 1,
+                base_id + i,
                 uuid::Uuid::new_v4(),
                 world.clone(),
                 entity.pos.load(),
                 &EntityType::ENDER_DRAGON,
             );
-            let dimensions = EntityDimensions::new(width, height, height);
-            part_entity.entity_dimension.store(dimensions);
-            let part_pos = part_entity.pos.load();
-            part_entity.bounding_box.store(BoundingBox::new_from_pos(
-                part_pos.x,
-                part_pos.y,
-                part_pos.z,
-                &dimensions,
-            ));
-            parts.push(Arc::new(EnderDragonPart::new(
-                part_entity,
-                dragon_uuid,
-                i,
-                name,
-            )));
+            let part = Arc::new(EnderDragonPart::new(part_entity, dragon_uuid));
+            // TODO: world.add_entity_silent(part.clone() as Arc<dyn EntityBase>);
+            parts.push(part);
         }
 
         Arc::new(Self {
@@ -651,112 +597,44 @@ impl EnderDragonEntity {
             .cloned()
     }
 
-    // Vanilla wing knockback and head/neck contact damage. The query boxes come from
-    // the dragon parts, never the main hitbox.
-    fn handle_part_contacts(&self) {
-        let entity = &self.mob_entity.living_entity.entity;
-        let world = entity.world.load();
-        let this: &dyn EntityBase = self;
+    fn handle_player_collisions(&self) {
+        let world = self.mob_entity.living_entity.entity.world.load();
 
-        // Vanilla gates the whole contact block on not being recently hurt.
-        if self.mob_entity.living_entity.was_hurt_recently() {
-            return;
-        }
+        let dragon_bbox = self.mob_entity.living_entity.entity.bounding_box.load();
+        let xm = f64::midpoint(dragon_bbox.min.x, dragon_bbox.max.x);
+        let zm = f64::midpoint(dragon_bbox.min.z, dragon_bbox.max.z);
 
-        // The 5.0 wing damage is gated on sitting, the push and the 10.0
-        // head/neck damage are not.
-        let sitting = self
-            .phase
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_sitting();
-        let body_bbox = self.parts[PART_BODY].entity.bounding_box.load();
-        let dragon_uuid = entity.entity_uuid;
+        for player in world.players.load().iter() {
+            if player
+                .living_entity
+                .entity
+                .bounding_box
+                .load()
+                .intersects(&dragon_bbox)
+            {
+                let player_pos = player.get_entity().pos.load();
+                let xd = player_pos.x - xm;
+                let zd = player_pos.z - zm;
+                let dd = (xd * xd + zd * zd).max(0.1);
 
-        // Vanilla queries the wings with inflate(4, 2, 4).move(0, -2, 0).
-        let wing_boxes =
-            [6, 7].map(|i| Self::wing_contact_box(&self.parts[i].entity.bounding_box.load()));
-        for aabb in wing_boxes {
-            for target in world.get_entities_at_box(&aabb) {
-                if target.get_living_entity().is_none()
-                    || target.get_entity().entity_uuid == dragon_uuid
-                    // Vanilla uses NO_CREATIVE_OR_SPECTATOR.
-                    || target.get_player().is_some_and(Player::is_creative)
-                    || target.is_spectator()
-                {
-                    continue;
-                }
-
-                let target_pos = target.get_entity().pos.load();
-                let target_entity = target.get_entity();
-                target
-                    .get_entity()
-                    .push_by(Self::knockback_impulse(&body_bbox, target_pos));
-
-                let recently_hit = target.get_living_entity().is_some_and(|living| {
-                    living.get_last_hurt_by_mob_timestamp()
-                        < target_entity.tick_count.load(Ordering::Relaxed) - 2
-                });
-                if !sitting && recently_hit && this.do_teams_allow_damage(target.as_ref()) {
-                    target.damage_with_context(
-                        target.as_ref(),
-                        5.0,
-                        DamageType::MOB_ATTACK,
-                        None,
-                        Some(entity),
-                        Some(entity),
-                    );
-                }
-                if let Some(player) = target.get_player() {
-                    player.get_entity().send_velocity();
-                }
-            }
-        }
-
-        // Vanilla queries the head and neck with inflate(1.0) and deals 10.0 flat.
-        let contact_boxes = [PART_HEAD, 1]
-            .map(|i| Self::head_contact_box(&self.parts[i].entity.bounding_box.load()));
-        for aabb in contact_boxes {
-            for target in world.get_entities_at_box(&aabb) {
-                if target.get_living_entity().is_none()
-                    || target.get_entity().entity_uuid == dragon_uuid
-                    || target.get_player().is_some_and(Player::is_creative)
-                    || target.is_spectator()
-                    || !this.do_teams_allow_damage(target.as_ref())
-                {
-                    continue;
-                }
-                target.damage_with_context(
-                    target.as_ref(),
-                    10.0,
-                    DamageType::MOB_ATTACK,
-                    None,
-                    Some(entity),
-                    Some(entity),
+                player.living_entity.entity.apply_knockback(
+                    4.0,
+                    xd / dd,
+                    zd / dd,
+                    Some(&self.mob_entity.living_entity.entity),
                 );
+                player.get_entity().send_velocity();
+
+                if !self
+                    .phase
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_sitting()
+                {
+                    player.damage(self, 5.0, DamageType::MOB_ATTACK);
+                }
             }
         }
-    }
-
-    // Vanilla wing contact box: inflate(4, 2, 4).move(0, -2, 0).
-    fn wing_contact_box(part: &BoundingBox) -> BoundingBox {
-        part.expand(4.0, 2.0, 4.0)
-            .shift(Vector3::new(0.0, -2.0, 0.0))
-    }
-
-    // Vanilla head/neck contact box: inflate(1.0).
-    fn head_contact_box(part: &BoundingBox) -> BoundingBox {
-        part.expand(1.0, 1.0, 1.0)
-    }
-
-    // Vanilla Entity.push(xd / dd * 4, 0.2, zd / dd * 4, this) for wing knockback.
-    fn knockback_impulse(body_bbox: &BoundingBox, target_pos: Vector3<f64>) -> Vector3<f64> {
-        let xm = f64::midpoint(body_bbox.min.x, body_bbox.max.x);
-        let zm = f64::midpoint(body_bbox.min.z, body_bbox.max.z);
-        let xd = target_pos.x - xm;
-        let zd = target_pos.z - zm;
-        let dd = (xd * xd + zd * zd).max(0.1);
-        Vector3::new(xd / dd * 4.0, 0.2, zd / dd * 4.0)
     }
 
     fn tick_crystal_healing(&self) {
@@ -948,11 +826,9 @@ impl EnderDragonEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
         } else {
+            self.handle_player_collisions();
             self.tick_block_breaking();
         }
-        // Vanilla runs the per-part contact checks in every phase; only
-        // the wing damage is gated on sitting inside the handler.
-        self.handle_part_contacts();
 
         phase.tick(self);
 
@@ -974,74 +850,26 @@ impl EnderDragonEntity {
         self.tick_parts();
     }
 
-    /// Vanilla `EnderDragon.hurtServer`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the vanilla EnderDragon part-hurt signature"
-    )]
-    pub fn hurt_part(
-        &self,
-        caller: &dyn EntityBase,
-        part: usize,
-        amount: f32,
-        damage_type: DamageType,
-        position: Option<Vector3<f64>>,
-        source: Option<&dyn EntityBase>,
-        cause: Option<&dyn EntityBase>,
-    ) -> bool {
+    pub fn hurt(&self, damage: f32) {
         let phase_type: EnderDragonPhase = *self
             .phase
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if phase_type == EnderDragonPhase::Dying {
-            return false;
-        }
-
-        // Vanilla `EnderDragonPart.hurtServer`: only the head takes undivided damage.
-        let amount = if part == PART_HEAD {
-            amount
-        } else {
-            amount / 4.0 + amount.min(1.0)
-        };
-        if amount < 0.01 {
-            return false;
-        }
-
-        // Vanilla `source.getEntity() instanceof Player`: for projectiles the shooter is
-        // passed as the cause, the projectile itself as the source.
-        let by_player = source.is_some_and(|e| e.get_player().is_some())
-            || cause.is_some_and(|e| e.get_player().is_some());
-        if !by_player
-            && !damage_type.has_tag(&tag::DamageType::MINECRAFT_ALWAYS_HURTS_ENDER_DRAGONS)
-        {
-            return true;
-        }
-
-        let living = &self.mob_entity.living_entity;
-        let health_before = living.health.load();
-        if living.damage_with_context(caller, amount, damage_type, position, source, cause) {
-            self.on_damage(damage_type, source);
-        }
-
         if phase_type.is_sitting() {
-            let mut received = self
+            *self
                 .sitting_damage_received
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *received += health_before - living.health.load();
-            if *received > 0.25 * living.get_max_health() {
-                *received = 0.0;
-                drop(received);
-                self.set_phase(EnderDragonPhase::TakingOff);
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += damage;
         }
-
-        true
     }
 }
 
 impl Mob for EnderDragonEntity {
-    fn mob_can_ride(&self, _vehicle: &dyn EntityBase) -> bool {
+    fn is_monster_class(&self) -> bool {
+        false
+    }
+
+    fn mob_can_use_portal(&self) -> bool {
         false
     }
 
@@ -1060,31 +888,6 @@ impl Mob for EnderDragonEntity {
         }
     }
 
-    /// A hit that does not name a part counts as a body hit.
-    fn mob_hurt_server(
-        &self,
-        amount: f32,
-        damage_type: DamageType,
-        position: Option<Vector3<f64>>,
-        source: Option<&dyn EntityBase>,
-        cause: Option<&dyn EntityBase>,
-    ) -> Option<bool> {
-        Some(self.hurt_part(
-            self,
-            PART_BODY,
-            amount,
-            damage_type,
-            position,
-            source,
-            cause,
-        ))
-    }
-
-    /// Vanilla `checkDespawn` does nothing for the ender dragon.
-    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
-        false
-    }
-
     fn get_mob_gravity(&self) -> f64 {
         0.0
     }
@@ -1098,41 +901,5 @@ impl Vector3Ext for Vector3<f64> {
     fn distance_squared(self, other: Self) -> f64 {
         let (dx, dy, dz) = (self.x - other.x, self.y - other.y, self.z - other.z);
         dx * dx + dy * dy + dz * dz
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wing_knockback_uses_the_body_center_and_a_minimum_distance() {
-        let body = BoundingBox::new(Vector3::new(-2.0, 60.0, -2.0), Vector3::new(2.0, 62.0, 2.0));
-        // Two blocks east of the centre: dd = 4, so x = 2/4*4 = 2 and y = 0.2.
-        let push = EnderDragonEntity::knockback_impulse(&body, Vector3::new(2.0, 61.0, 0.0));
-        assert_eq!(push.x, 2.0);
-        assert_eq!(push.y, 0.2);
-        assert_eq!(push.z, 0.0);
-
-        // At the exact centre dd is clamped to 0.1, leaving no horizontal push.
-        let centred = EnderDragonEntity::knockback_impulse(&body, Vector3::new(0.0, 61.0, 0.0));
-        assert_eq!(centred.x, 0.0);
-        assert_eq!(centred.y, 0.2);
-        assert_eq!(centred.z, 0.0);
-    }
-
-    #[test]
-    fn contact_boxes_match_vanilla_inflation() {
-        let part = BoundingBox::new(Vector3::new(0.0, 60.0, 0.0), Vector3::new(2.0, 62.0, 2.0));
-        let wing = EnderDragonEntity::wing_contact_box(&part);
-        assert_eq!(wing.min.x, -4.0);
-        assert_eq!(wing.min.y, 56.0);
-        assert_eq!(wing.max.y, 62.0);
-        assert_eq!(wing.max.z, 6.0);
-
-        let head = EnderDragonEntity::head_contact_box(&part);
-        assert_eq!(head.min.x, -1.0);
-        assert_eq!(head.max.y, 63.0);
-        assert_eq!(head.max.z, 3.0);
     }
 }

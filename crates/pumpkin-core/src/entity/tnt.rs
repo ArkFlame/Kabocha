@@ -1,6 +1,6 @@
 use super::{Entity, EntityBase, living::LivingEntity, projectile::owner::EntityReference};
 use crate::server::Server;
-use crate::world::{Explosion, ExplosionDamageCalculator, World};
+use crate::world::World;
 use core::f32;
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::Block;
@@ -14,7 +14,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
-            AtomicBool, AtomicU32,
+            AtomicU32,
             Ordering::{self, Relaxed},
         },
     },
@@ -23,55 +23,12 @@ use std::{
 /// Vanilla `Entity.getAirDrag`, applied every tick.
 const AIR_DRAG: f32 = 0.98;
 
-/// Vanilla `PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR`: nether-portal blocks offer no blast
-/// resistance and do not absorb the blast, so a TNT that changed dimension can destroy the
-/// portal blocks it lands on.
-struct UsedPortalDamageCalculator;
-
-impl ExplosionDamageCalculator for UsedPortalDamageCalculator {
-    fn get_block_explosion_resistance(
-        &self,
-        _explosion: &Explosion,
-        _world: &World,
-        _pos: &BlockPos,
-        block: &Block,
-        fluid: &pumpkin_data::fluid::FluidState,
-    ) -> Option<f32> {
-        if block == &Block::NETHER_PORTAL || (block.default_state.is_air() && fluid.is_empty) {
-            None
-        } else {
-            Some(fluid.blast_resistance.max(block.blast_resistance))
-        }
-    }
-
-    fn should_block_explode(
-        &self,
-        _explosion: &Explosion,
-        _world: &World,
-        _pos: &BlockPos,
-        block: &Block,
-        _power: f32,
-    ) -> bool {
-        block != &Block::NETHER_PORTAL
-    }
-}
-
-/// Vanilla `PrimedTnt.readAdditionalSaveData` uses `getShortOr("fuse", 80)`, so a missing
-/// `fuse` tag falls back to the default fuse time instead of detonating immediately.
-fn fuse_from_nbt(nbt: &NbtCompound) -> u32 {
-    nbt.get_numeric_short("fuse")
-        .map_or(TNTEntity::DEFAULT_FUSE, |fuse| fuse.max(0) as u32)
-}
-
-// Vanilla `PrimedTnt.usedPortal` only swaps in a damage calculator that lets the blast break
-// nether-portal blocks; it never overrides `ignoreExplosion`, so there is no cross-dimension
-// chain immunity. `block_state` NBT is moot while only a TNT block can be primed.
+// TODO: `owner` (igniter, projectile owner or explosion source): NBT, kill credit, damage source.
+// TODO: `block_state` NBT tag and `usedPortal` damage calculator.
 pub struct TNTEntity {
     entity: Entity,
     power: AtomicCell<f32>,
     fuse: AtomicU32,
-    /// Vanilla `PrimedTnt.usedPortal`, set after the entity changes dimension.
-    used_portal: AtomicBool,
     /// Whoever lit it, credited for the explosion.
     pub owner: EntityReference,
 }
@@ -88,24 +45,12 @@ impl TNTEntity {
             entity,
             power: AtomicCell::new(power),
             fuse: AtomicU32::new(fuse),
-            used_portal: AtomicBool::new(false),
             owner: EntityReference::none(),
         }
     }
 
     pub(crate) fn is_about_to_explode(&self) -> bool {
         self.fuse.load(Relaxed) <= 1
-    }
-
-    /// The power this TNT uses when it detonates. Vanilla `PrimedTnt.explosionPower`.
-    #[must_use]
-    pub fn power(&self) -> f32 {
-        self.power.load()
-    }
-
-    /// Override the power, e.g. from a plugin-modified `ExplosionPrimeEvent` radius.
-    pub fn set_power(&self, power: f32) {
-        self.power.store(power);
     }
 
     /// Vanilla primed-TNT constructor: block centre plus the random launch impulse.
@@ -143,11 +88,6 @@ impl EntityBase for TNTEntity {
         !self.get_entity().is_removed()
     }
 
-    fn on_changed_dimension(&self) {
-        // Vanilla `PrimedTnt.postChangeDimension` sets `usedPortal = true`.
-        self.used_portal.store(true, Relaxed);
-    }
-
     /// Vanilla `PrimedTnt.addAdditionalSaveData`. Without it a chunk reload resets a
     /// nearly-detonated fuse and the TNT explodes late.
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
@@ -161,7 +101,10 @@ impl EntityBase for TNTEntity {
 
     /// Vanilla `PrimedTnt.readAdditionalSaveData`.
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
-        self.fuse.store(fuse_from_nbt(nbt), Relaxed);
+        let fuse = nbt
+            .get_numeric_short("fuse")
+            .map_or(Self::DEFAULT_FUSE, |fuse| fuse.max(0) as u32);
+        self.fuse.store(fuse, Relaxed);
         self.power.store(
             nbt.get_numeric_float("explosion_power")
                 .unwrap_or(Self::DEFAULT_POWER)
@@ -173,13 +116,8 @@ impl EntityBase for TNTEntity {
     fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
         let entity = &self.entity;
 
-        // Vanilla `PrimedTnt.tick` calls `handlePortal()` before movement.
-        entity.tick_portal(caller);
-
         let mut velo = entity.velocity.load();
-        if !entity.has_no_gravity() {
-            velo.y -= self.get_gravity();
-        }
+        velo.y -= self.get_gravity();
         entity.velocity.store(velo);
 
         entity.move_entity(caller, velo);
@@ -212,23 +150,12 @@ impl EntityBase for TNTEntity {
                 // Vanilla `PrimedTnt.explode`: `getY(0.0625)`.
                 let pos = entity.pos.load();
                 let y = f64::from(entity.entity_type.dimension[1]).mul_add(0.0625, pos.y);
-                let position = Vector3::new(pos.x, y, pos.z);
-                if self.used_portal.load(Relaxed) {
-                    world.explode_from_with_calculator(
-                        caller,
-                        position,
-                        self.power.load(),
-                        crate::world::ExplosionInteraction::Tnt,
-                        Arc::new(UsedPortalDamageCalculator),
-                    );
-                } else {
-                    world.explode_from(
-                        caller,
-                        position,
-                        self.power.load(),
-                        crate::world::ExplosionInteraction::Tnt,
-                    );
-                }
+                world.explode_from(
+                    caller,
+                    Vector3::new(pos.x, y, pos.z),
+                    self.power.load(),
+                    crate::world::ExplosionInteraction::Tnt,
+                );
             }
         } else {
             entity.update_fluid_state(caller);
@@ -277,24 +204,5 @@ impl EntityBase for TNTEntity {
 
     fn cast_any(&self) -> &dyn std::any::Any {
         self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_fuse_tag_uses_default_fuse() {
-        assert_eq!(fuse_from_nbt(&NbtCompound::new()), TNTEntity::DEFAULT_FUSE);
-    }
-
-    #[test]
-    fn stored_fuse_is_read_and_negative_is_clamped() {
-        let mut nbt = NbtCompound::new();
-        nbt.put_short("fuse", 40);
-        assert_eq!(fuse_from_nbt(&nbt), 40);
-        nbt.put_short("fuse", -3);
-        assert_eq!(fuse_from_nbt(&nbt), 0);
     }
 }

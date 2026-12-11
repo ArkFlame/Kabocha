@@ -3,9 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
-use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{
     entity::EntityType,
     item::Item,
@@ -13,7 +11,6 @@ use pumpkin_data::{
 };
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::var_int::VarInt;
-use rand::RngExt;
 
 use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::{
@@ -28,7 +25,6 @@ use crate::entity::{
     mob::{Mob, MobEntity},
     player::Player,
 };
-use crate::world::game_event::GameEventContext;
 
 const DEFAULT_FUSE_TIME: i32 = 30;
 const DEFAULT_EXPLOSION_RADIUS: i32 = 3;
@@ -38,18 +34,7 @@ const CREEPER_FLEES: &[Flee] = &[
     Flee::new(3, TargetMatch::Type(&EntityType::CAT), 6.0, 1.0, 1.2),
 ];
 
-// Vanilla `Creeper`: NearestAttackableTargetGoal(Player) at priority 1, HurtByTargetGoal at 2.
 const CREEPER_HUNTS: &[Hunt] = &[Hunt::new(1, TargetMatch::Type(&EntityType::PLAYER), true)];
-
-impl crate::entity::custom_sound::CustomSound for CreeperEntity {
-    fn hurt_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityCreeperHurt)
-    }
-
-    fn death_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityCreeperDeath)
-    }
-}
 
 pub struct CreeperEntity {
     pub mob_entity: MobEntity,
@@ -60,7 +45,6 @@ pub struct CreeperEntity {
     pub explosion_radius: AtomicI32,
     pub ignited: AtomicBool,
     pub charged: AtomicBool,
-    pub dropped_skulls: AtomicBool,
 }
 
 impl CreeperEntity {
@@ -75,7 +59,6 @@ impl CreeperEntity {
             explosion_radius: AtomicI32::new(DEFAULT_EXPLOSION_RADIUS),
             ignited: AtomicBool::new(false),
             charged: AtomicBool::new(false),
-            dropped_skulls: AtomicBool::new(false),
         };
         let mob_arc = Arc::new(entity);
         let mob_weak: Weak<dyn Mob> = {
@@ -94,7 +77,7 @@ impl CreeperEntity {
             );
             fleeing::apply(goal_selector, CREEPER_FLEES);
             goal_selector.add_goal(4, Box::new(MeleeAttackGoal::new(1.0, false)));
-            goal_selector.add_goal(5, Box::new(WanderAroundGoal::water_avoiding(0.8)));
+            goal_selector.add_goal(5, Box::new(WanderAroundGoal::new(0.8)));
 
             goal_selector.add_goal(
                 6,
@@ -102,8 +85,8 @@ impl CreeperEntity {
             );
             goal_selector.add_goal(6, Box::new(RandomLookAroundGoal::default()));
 
-            target_selector.add_goal(2, Box::new(RevengeGoal::new(true)));
             hunting::apply(target_selector, &mob_arc.mob_entity, CREEPER_HUNTS);
+            target_selector.add_goal(2, Box::new(RevengeGoal::new(true)));
         };
 
         mob_arc
@@ -111,11 +94,10 @@ impl CreeperEntity {
 
     pub fn set_fuse_speed(&self, speed: i32) {
         self.fuse_speed.store(speed, Ordering::Relaxed);
-        let entity = &self.mob_entity.living_entity.entity;
-        entity.set_synced_data(pumpkin_data::tracked_data::creeper::FUSE_ID, VarInt(speed));
-        if let Some(meta) = self.mob_metadata() {
-            entity.send_bedrock_actor_data(&meta.to_bedrock_actor_data());
-        }
+        self.mob_entity
+            .living_entity
+            .entity
+            .set_synced_data(pumpkin_data::tracked_data::creeper::FUSE_ID, VarInt(speed));
     }
 
     pub fn explode(&self) {
@@ -126,90 +108,19 @@ impl CreeperEntity {
         } else {
             1.0
         };
-        let world = entity.world.load();
-        let pos = entity.pos.load();
-        // Vanilla `Creeper.explodeCreeper` lets plugins cancel or resize the prime event.
-        let mut prime_event =
-            crate::plugin::api::events::entity::explosion_prime::ExplosionPrimeEvent::new(
-                entity.entity_id,
-                radius * multiplier,
-                false,
-            );
-        if let Some(server) = world.server.upgrade() {
-            server
-                .plugin_manager
-                .fire_blocking(&server, &mut prime_event);
-        }
-        if prime_event.cancelled {
-            // Vanilla resets the swell and clears the ignited flag, keeping the creeper alive.
-            self.current_fuse_time.store(0, Ordering::Relaxed);
-            self.set_ignited(false);
-            return;
-        }
         self.mob_entity
             .living_entity
             .dead
             .store(true, Ordering::Relaxed);
+        let world = entity.world.load();
+        let pos = entity.pos.load();
         world.explode_from(
             self,
             pos,
-            prime_event.radius,
+            radius * multiplier,
             crate::world::ExplosionInteraction::Mob,
         );
-
-        let effects = self
-            .mob_entity
-            .living_entity
-            .active_effects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .map(|effect| {
-                (
-                    effect.effect_type,
-                    effect.duration,
-                    effect.amplifier,
-                    effect.ambient,
-                    effect.show_particles,
-                    effect.show_icon,
-                )
-            })
-            .collect::<Vec<_>>();
-
-        // Vanilla Creeper.explodeCreeper fires onMobRemoved(KILLED) for each active effect
-        // (oozing spawns slimes, weaving cobwebs, wind_charged a gust) before discarding.
-        let removed_effects: Vec<_> = effects
-            .iter()
-            .map(|&(effect_type, _, amplifier, _, _, _)| (effect_type, amplifier))
-            .collect();
-
-        if !effects.is_empty() {
-            let cloud_entity = Entity::new(
-                world.clone(),
-                entity.pos.load(),
-                &EntityType::AREA_EFFECT_CLOUD,
-            );
-            let cloud = crate::entity::area_effect_cloud::AreaEffectCloudEntity::create(
-                cloud_entity,
-                ItemStack::new(0, &Item::GLASS_BOTTLE),
-                effects,
-                // Vanilla Creeper.spawnLingeringCloud setDuration(300).
-                300,
-                2.5,
-                20,
-                10,
-                -0.5,
-                0,
-            );
-            world.spawn_entity(cloud);
-        }
-
-        for (effect_type, amplifier) in removed_effects {
-            if let Some(mob_effect) = crate::entity::effect::get_mob_effect(effect_type) {
-                mob_effect.on_mob_removed(&self.mob_entity.living_entity, amplifier);
-            }
-        }
-
+        // TODO: spawn area effect cloud with potion effects
         entity.remove();
     }
 }
@@ -218,7 +129,7 @@ impl Mob for CreeperEntity {
     fn cause_fall_damage(
         &self,
         caller: &dyn EntityBase,
-        fall_distance: f32,
+        fall_distance: f64,
         damage_modifier: f32,
     ) -> bool {
         let damaged =
@@ -245,11 +156,6 @@ impl Mob for CreeperEntity {
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
         if let Some(powered) = nbt.get_bool("powered") {
             self.charged.store(powered, Ordering::Relaxed);
-            // Vanilla `Creeper.readAdditionalSaveData` sets the synced IS_POWERED data directly.
-            self.mob_entity
-                .living_entity
-                .entity
-                .set_synced_data(pumpkin_data::tracked_data::creeper::CHARGED, powered);
         }
         if let Some(fuse) = nbt.get_short("Fuse") {
             self.fuse_time.store(i32::from(fuse), Ordering::Relaxed);
@@ -260,33 +166,11 @@ impl Mob for CreeperEntity {
         }
         if let Some(ignited) = nbt.get_bool("ignited") {
             self.ignited.store(ignited, Ordering::Relaxed);
-            // Vanilla `Creeper.readAdditionalSaveData` sets the synced IS_IGNITED data directly.
-            if ignited {
-                self.mob_entity
-                    .living_entity
-                    .entity
-                    .set_synced_data(pumpkin_data::tracked_data::creeper::IS_IGNITED, true);
-            }
         }
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
-    }
-
-    fn apply_mob_target(&self, target: Option<Arc<dyn EntityBase>>) {
-        // Vanilla `Creeper.setTarget` never targets a goat; keep the current target instead.
-        if target
-            .as_ref()
-            .is_some_and(|t| t.get_entity().entity_type == &EntityType::GOAT)
-        {
-            return;
-        }
-        self.get_mob_entity().set_target(target);
-    }
-
-    fn as_custom_sound(&self) -> Option<&dyn crate::entity::custom_sound::CustomSound> {
-        Some(self)
     }
 
     fn mob_metadata(&self) -> Option<crate::entity::mob::MobMetadata> {
@@ -297,7 +181,10 @@ impl Mob for CreeperEntity {
         if self.is_ignited() {
             meta = meta.ignited(true);
         }
-        meta = meta.fuse_speed(self.fuse_speed.load(Ordering::Relaxed));
+        let fuse = self.fuse_speed.load(Ordering::Relaxed);
+        if fuse != -1 {
+            meta = meta.fuse_speed(fuse);
+        }
         Some(meta)
     }
 
@@ -306,31 +193,22 @@ impl Mob for CreeperEntity {
         caller: &dyn EntityBase,
         lightning: &crate::entity::lightning::LightningBoltEntity,
     ) {
-        // Vanilla `Creeper.thunderHit` runs `super.thunderHit` before the Paper CreeperPowerEvent,
-        // so base lightning damage/fire applies even when the event is later cancelled.
+        self.charged.store(true, Ordering::Relaxed);
+        self.mob_entity
+            .living_entity
+            .entity
+            .set_synced_data(pumpkin_data::tracked_data::creeper::CHARGED, true);
         self.mob_entity
             .living_entity
             .on_lightning_strike(caller, lightning);
-
-        let entity = &self.mob_entity.living_entity.entity;
-        let mut event = crate::plugin::api::events::entity::creeper_power::CreeperPowerEvent::new(
-            entity.entity_id,
-            Some(lightning.get_entity().entity_id),
-            "LIGHTNING".to_string(),
-        );
-        if let Some(server) = entity.world.load().server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
-        }
-        if !event.cancelled {
-            self.set_charged(true);
-        }
     }
 
-    fn mob_tick(&self, caller: &dyn EntityBase) {
-        let entity = &self.mob_entity.living_entity.entity;
-        if !entity.is_alive() {
+    fn mob_tick(&self, _caller: &dyn EntityBase) {
+        let living = &self.mob_entity.living_entity;
+        if !living.is_alive() {
             return;
         }
+        let entity = &living.entity;
 
         self.last_fuse_time.store(
             self.current_fuse_time.load(Ordering::Relaxed),
@@ -353,13 +231,6 @@ impl Mob for CreeperEntity {
                 1.0,
                 0.5,
             );
-            world.emit_game_event_with_context(
-                GameEvent::PrimeFuse.name(),
-                entity.pos.load(),
-                &GameEventContext {
-                    source_entity: Some(caller),
-                },
-            );
         }
 
         let fuse_time = self.fuse_time.load(Ordering::Relaxed);
@@ -373,79 +244,29 @@ impl Mob for CreeperEntity {
     }
 
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
-        if !item_stack
-            .item
-            .has_tag(&tag::Item::MINECRAFT_CREEPER_IGNITERS)
-        {
-            return self
-                .mob_entity
-                .mob_interact(player, item_stack, self.can_be_leashed());
+        if item_stack.item.id != Item::FLINT_AND_STEEL.id {
+            return false;
         }
 
-        let sound = if item_stack.item.id == Item::FIRE_CHARGE.id {
-            Sound::ItemFirechargeUse
-        } else {
-            Sound::ItemFlintandsteelUse
-        };
         let entity = &self.mob_entity.living_entity.entity;
-        // The interacting client plays the sound itself.
-        entity.world.load().play_sound_raw_expect(
-            player,
-            sound as u16,
+        let world = entity.world.load();
+        let pos = entity.pos.load();
+
+        world.play_sound_fine(
+            Sound::ItemFlintandsteelUse,
             SoundCategory::Hostile,
-            &entity.pos.load(),
+            &pos,
             1.0,
-            self.get_random().random::<f32>() * 0.4 + 0.8,
+            rand::random::<f32>() * 0.4 + 0.8,
         );
 
-        self.set_ignited(true);
-        if item_stack.is_damageable() {
-            let _ = player.damage_item_stack(item_stack, 1);
-        } else {
-            item_stack.decrement_unless_creative(player.gamemode.load(), 1);
+        self.ignited.store(true, Ordering::Relaxed);
+        entity.set_synced_data(pumpkin_data::tracked_data::creeper::IS_IGNITED, true);
+
+        if player.gamemode.load() != pumpkin_util::GameMode::Creative {
+            let _ = item_stack.damage_item(1);
         }
 
-        true
-    }
-
-    // Creeper.killedEntityPreEvent: a charged creeper drops a single mob head.
-    fn killed_entity(&self, killed: &dyn EntityBase) -> bool {
-        // Vanilla guards with `!droppedSkulls` and checks the killer's own
-        // `shouldDropLoot(level)` (a Monster's gamerule check), not the victim's.
-        if self.charged.load(Ordering::Relaxed)
-            && !self.dropped_skulls.load(Ordering::Relaxed)
-            && Mob::should_drop_loot(self)
-        {
-            let world = killed.get_entity().world.load_full();
-            if let Some(table) = world.get_loot_table("minecraft:charged_creeper/root") {
-                let params = crate::world::loot::LootContextParameters {
-                    world: Some(&world),
-                    position: Some(killed.get_entity().pos.load()),
-                    this_entity: Some(killed),
-                    killer_entity: Some(self),
-                    ..Default::default()
-                };
-                let pos = killed.get_entity().block_pos.load();
-                let mut dropped = false;
-                for stack in crate::world::loot::generate_loot_from_handle(
-                    &table,
-                    self.get_random().random(),
-                    &params,
-                ) {
-                    world.drop_stack(&pos, stack);
-                    dropped = true;
-                }
-                // Vanilla sets the flag inside the loot callback; a non-head victim does not consume it.
-                if dropped {
-                    self.dropped_skulls.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-        true
-    }
-
-    // Creeper.doHurtTarget: a creeper never deals melee damage, it only swells.
-    fn do_hurt_target(&self, _target: &dyn EntityBase) -> bool {
         true
     }
 }
@@ -491,20 +312,5 @@ impl CreeperEntity {
 
     pub fn set_explosion_radius(&self, radius: i32) {
         self.explosion_radius.store(radius, Ordering::Relaxed);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_fuse_time_matches_vanilla() {
-        assert_eq!(DEFAULT_FUSE_TIME, 30);
-    }
-
-    #[test]
-    fn default_explosion_radius_matches_vanilla() {
-        assert_eq!(DEFAULT_EXPLOSION_RADIUS, 3);
     }
 }

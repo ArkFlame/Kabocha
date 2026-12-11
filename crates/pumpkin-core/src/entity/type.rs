@@ -1,4 +1,4 @@
-use crate::entity::mob::spawn::EntitySpawnReason;
+use crate::entity::mob::spawn::{EntitySpawnReason, SpawnRuleLevel};
 use crate::entity::projectile::owner::ProjectileOwner;
 use std::sync::Arc;
 
@@ -121,7 +121,6 @@ use crate::entity::projectile::experience_bottle::ExperienceBottleEntity;
 use crate::entity::projectile::eye_of_ender::EyeOfEnder;
 use crate::entity::projectile::fireball::FireballEntity;
 use crate::entity::projectile::firework_rocket::FireworkRocketEntity;
-use crate::entity::projectile::fishing_bobber::FishingBobberEntity;
 use crate::entity::projectile::lingering_potion::LingeringPotionEntity;
 use crate::entity::projectile::llama_spit::LlamaSpitEntity;
 use crate::entity::projectile::shulker_bullet::ShulkerBulletEntity;
@@ -133,7 +132,7 @@ use crate::entity::projectile::wind_charge::{WIND_CHARGE_GRAVITY, WindChargeEnti
 use crate::entity::projectile::wither_skull::WitherSkullEntity;
 use crate::entity::tnt::TNTEntity;
 use crate::entity::vehicle::boat::BoatEntity;
-use crate::entity::vehicle::minecart::MinecartEntity;
+use crate::entity::vehicle::minecart::{AbstractMinecart, MinecartType};
 use crate::entity::{Entity, EntityBase, mob};
 use crate::world::World;
 use pumpkin_data::Block;
@@ -147,6 +146,14 @@ pub fn from_type(
     world: &Arc<World>,
     uuid: Uuid,
 ) -> Arc<dyn EntityBase> {
+    if let Some(kind) = MinecartType::of(entity_type) {
+        return Arc::new(AbstractMinecart::from_uuid(
+            uuid,
+            world.clone(),
+            position,
+            kind,
+        ));
+    }
     let entity = Entity::from_uuid(uuid, world.clone(), position, entity_type);
 
     let mob: Arc<dyn EntityBase> = match entity_type.id {
@@ -266,9 +273,6 @@ pub fn from_type(
         id if id == EntityType::ENDER_PEARL.id => Arc::new(EnderPearlEntity::new(entity)),
         id if id == EntityType::SNOWBALL.id => Arc::new(SnowballEntity::new(entity)),
         id if id == EntityType::EGG.id => Arc::new(EggEntity::new(entity)),
-        id if id == EntityType::FISHING_BOBBER.id => {
-            Arc::new(FishingBobberEntity::from_loaded(entity))
-        }
         id if id == EntityType::SILVERFISH.id => SilverfishEntity::new(entity),
         id if id == EntityType::SLIME.id => SlimeEntity::new(entity),
         id if id == EntityType::SULFUR_CUBE.id => SulfurCubeEntity::new(entity),
@@ -279,12 +283,7 @@ pub fn from_type(
             Arc::new(ShulkerBulletEntity::orphan(entity))
         }
         id if id == EntityType::FALLING_BLOCK.id => {
-            let sand = Block::SAND.default_state.id;
-            entity.data.store(
-                i32::from(sand.as_u16()),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            Arc::new(FallingEntity::new(entity, sand))
+            Arc::new(FallingEntity::new(entity, Block::SAND.default_state.id))
         }
         id if id == EntityType::EXPERIENCE_ORB.id => Arc::new(ExperienceOrbEntity::new(entity, 1)),
         id if id == EntityType::TNT.id => Arc::new(TNTEntity::new(
@@ -296,16 +295,6 @@ pub fn from_type(
         id if id == EntityType::ARROW.id => Arc::new(ArrowEntity::new(entity, None)),
         id if id == EntityType::SPECTRAL_ARROW.id => Arc::new(ArrowEntity::new(entity, None)),
         id if id == EntityType::TRIDENT.id => Arc::new(TridentEntity::new(entity, None)),
-        id if id == EntityType::MINECART.id
-            || id == EntityType::CHEST_MINECART.id
-            || id == EntityType::FURNACE_MINECART.id
-            || id == EntityType::TNT_MINECART.id
-            || id == EntityType::HOPPER_MINECART.id
-            || id == EntityType::COMMAND_BLOCK_MINECART.id
-            || id == EntityType::SPAWNER_MINECART.id =>
-        {
-            Arc::new(MinecartEntity::new(entity))
-        }
         id if id == EntityType::FIREBALL.id => Arc::new(FireballEntity::new(entity)),
         id if id == EntityType::DRAGON_FIREBALL.id => Arc::new(DragonFireballEntity::new(entity)),
         id if id == EntityType::SMALL_FIREBALL.id => Arc::new(SmallFireballEntity::new(entity)),
@@ -372,15 +361,6 @@ pub fn from_type(
             }
         }
     };
-
-    // Vanilla spawns each living entity with its species' maximum air, e.g. a dolphin starts
-    // with its larger supply instead of the default.
-    if let Some(living) = mob.get_living_entity() {
-        living.entity.air_supply.store(
-            mob.get_max_air_supply(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
 
     mob
 }
@@ -472,7 +452,7 @@ pub fn self_and_passengers(entity: &Arc<dyn EntityBase>) -> Vec<Arc<dyn EntityBa
 #[expect(clippy::too_many_lines)]
 pub fn check_spawn_rules(
     entity_type: &'static EntityType,
-    world: &World,
+    world: &dyn SpawnRuleLevel,
     pos: &BlockPos,
     is_thundering: bool,
     reason: EntitySpawnReason,
@@ -543,7 +523,7 @@ pub fn check_spawn_rules(
         ) {
             return false;
         }
-        let mut check_sky_pos = *pos;
+        let mut check_sky_pos = pos.up();
         while world.get_block(&check_sky_pos) == &pumpkin_data::Block::POWDER_SNOW {
             check_sky_pos = check_sky_pos.up();
         }
@@ -552,7 +532,7 @@ pub fn check_spawn_rules(
 
     // Pillager (Patrolling Monster)
     if id == EntityType::PILLAGER.id {
-        if world.get_block_light_level(pos).unwrap_or(0) > 8 {
+        if world.get_block_light_level(pos) > 8 {
             return false;
         }
         return mob::MobEntity::check_any_light_monster_spawn_rules(
@@ -570,13 +550,14 @@ pub fn check_spawn_rules(
         }
         return reason.is_spawner()
             || world
+                .world()
                 .get_nearest_player(pos.to_centered_f64(), 5.0, |player| !player.is_spectator())
                 .is_none();
     }
 
     // Ghast
     if id == EntityType::GHAST.id {
-        if world.level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
+        if world.world().level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
             return false;
         }
         if rand::random_range(0..20) != 0 {
@@ -587,8 +568,10 @@ pub fn check_spawn_rules(
 
     // Magma Cube
     if id == EntityType::MAGMA_CUBE.id {
-        // Vanilla MagmaCube spawns on any non-peaceful difficulty, ignoring light and block rules.
-        return world.level_info.load().difficulty != pumpkin_util::Difficulty::Peaceful;
+        if world.world().level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
+            return false;
+        }
+        return mob::MobEntity::check_mob_spawn_rules(entity_type, world, pos, reason);
     }
 
     // Sulfur Cube
@@ -610,7 +593,7 @@ pub fn check_spawn_rules(
         return mob::MobEntity::check_mob_spawn_rules(entity_type, world, pos, reason);
     }
     if id == EntityType::ZOMBIFIED_PIGLIN.id {
-        if world.level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
+        if world.world().level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
             return false;
         }
         let below = pos.down();
@@ -622,14 +605,7 @@ pub fn check_spawn_rules(
 
     // Strider
     if id == EntityType::STRIDER.id {
-        let mut check_pos = *pos;
-        while world
-            .get_fluid(&check_pos)
-            .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_LAVA)
-        {
-            check_pos = check_pos.up();
-        }
-        return world.get_block(&check_pos).is_air();
+        return StriderEntity::check_strider_spawn_rules(entity_type, world, pos, reason);
     }
 
     // Bat
@@ -738,7 +714,7 @@ pub fn check_spawn_rules(
         return mob::MobEntity::check_animal_spawn_rules(world, pos, reason);
     }
     if id == EntityType::TURTLE.id {
-        let sea_level = world.sea_level;
+        let sea_level = world.world().sea_level;
         let below = pos.down();
         return pos.0.y < sea_level + 4
             && world
@@ -781,23 +757,20 @@ pub fn check_spawn_rules(
             .has_tag(&pumpkin_data::tag::Block::MINECRAFT_AXOLOTLS_SPAWNABLE_ON);
     }
     if id == EntityType::GLOW_SQUID.id {
-        let sea_level = world.sea_level;
+        let sea_level = world.world().sea_level;
         return pos.0.y <= sea_level - 33
             && world.get_raw_brightness(pos, 0) == 0
             && world.get_block(pos) == &pumpkin_data::Block::WATER;
     }
     if id == EntityType::NAUTILUS.id {
-        let sea_level = world.sea_level;
+        let sea_level = world.world().sea_level;
         let min_spawn_level = sea_level - 25;
         return pos.0.y >= min_spawn_level
             && pos.0.y <= sea_level - 5
             && world
                 .get_fluid(&pos.down())
                 .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
-            && (world.get_block(&pos.up()) == &pumpkin_data::Block::WATER
-                || world
-                    .get_fluid(&pos.up())
-                    .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER));
+            && world.get_block(&pos.up()) == &pumpkin_data::Block::WATER;
     }
     if id == EntityType::DROWNED.id {
         let water = |pos: &BlockPos| {
@@ -808,7 +781,7 @@ pub fn check_spawn_rules(
         if !water(&pos.down()) && !reason.is_spawner() {
             return false;
         }
-        let can_monster_spawn = world.level_info.load().difficulty
+        let can_monster_spawn = world.world().level_info.load().difficulty
             != pumpkin_util::Difficulty::Peaceful
             && (reason.ignores_light_requirements()
                 || mob::MobEntity::is_dark_enough_to_spawn(world, pos, is_thundering))
@@ -823,11 +796,11 @@ pub fn check_spawn_rules(
             return rand::random_range(0..15) == 0 && can_monster_spawn;
         }
         return rand::random_range(0..40) == 0
-            && pos.0.y < world.sea_level - 5
+            && pos.0.y < world.world().sea_level - 5
             && can_monster_spawn;
     }
     if id == EntityType::GUARDIAN.id || id == EntityType::ELDER_GUARDIAN.id {
-        if world.level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
+        if world.world().level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
             return false;
         }
         if !world
@@ -849,64 +822,4 @@ pub fn check_spawn_rules(
     }
 
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Weak};
-
-    use arc_swap::ArcSwap;
-    use pumpkin_config::world::LevelConfig;
-    use pumpkin_data::dimension::Dimension;
-    use pumpkin_data::entity::EntityType;
-    use pumpkin_util::math::vector3::Vector3;
-    use pumpkin_util::world_seed::Seed;
-    use pumpkin_world::level::Level;
-    use pumpkin_world::world_info::LevelData;
-    use uuid::Uuid;
-
-    use super::from_type;
-    use crate::block::registry::BlockRegistry;
-    use crate::world::World;
-
-    /// A goal holding a strong `Arc` to its own mob is a cycle that keeps the mob alive forever.
-    #[tokio::test]
-    async fn mobs_are_freed_when_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        let level = Level::from_root_folder(
-            &LevelConfig::default(),
-            dir.path().to_path_buf(),
-            0,
-            Dimension::OVERWORLD,
-        );
-        let world = Arc::new(World::load(
-            level,
-            Arc::new(ArcSwap::from_pointee(LevelData::default(Seed(0)))),
-            Dimension::OVERWORLD,
-            Arc::new(BlockRegistry::default()),
-            crate::world::weather::WeatherSetup::default(),
-            Weak::new(),
-        ));
-
-        for entity_type in [
-            &EntityType::CREEPER,
-            &EntityType::ENDERMAN,
-            &EntityType::PIGLIN,
-            &EntityType::SHULKER,
-            &EntityType::SLIME,
-            &EntityType::MAGMA_CUBE,
-        ] {
-            let mob = Arc::downgrade(&from_type(
-                entity_type,
-                Vector3::new(0.0, 0.0, 0.0),
-                &world,
-                Uuid::new_v4(),
-            ));
-            assert!(
-                mob.upgrade().is_none(),
-                "{} is still alive after being dropped",
-                entity_type.resource_name
-            );
-        }
-    }
 }

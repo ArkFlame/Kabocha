@@ -1,5 +1,3 @@
-use pumpkin_data::block_registry::BlockDrops;
-use pumpkin_data::item::Item;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{Block, BlockId, BlockState};
 
@@ -23,7 +21,6 @@ use crate::block::registry::BlockActionResult;
 use crate::entity::EntityBase;
 use crate::server::Server;
 use pumpkin_data::BlockDirection;
-use pumpkin_data::block_properties::WaterLikeProperties;
 use pumpkin_data::block_rotation::{Mirror, Rotation};
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::item_stack::ItemStack;
@@ -38,104 +35,6 @@ pub enum PathComputationType {
     Land,
     Water,
     Air,
-}
-
-/// Pure core of `Block.pushEntitiesUp`'s `Shapes.joinUnoptimized(..., BooleanOp.ONLY_SECOND)`:
-/// the boxes of `new` not already covered by `old`, in the same (block-local) space.
-fn added_collision_boxes(
-    old: impl Iterator<Item = BoundingBox>,
-    new: impl Iterator<Item = BoundingBox>,
-) -> Vec<BoundingBox> {
-    let old: Vec<BoundingBox> = old.collect();
-    let mut added = Vec::new();
-    for new_box in new {
-        let mut pieces = vec![new_box];
-        for old_box in &old {
-            let mut next = Vec::new();
-            for piece in pieces {
-                next.extend(piece.subtract(old_box));
-            }
-            pieces = next;
-        }
-        added.extend(pieces);
-    }
-    added
-}
-
-/// Vanilla `Shapes.collide(Axis.Y, aabb, [shape], -1.0)` for one shape: the possible
-/// downward movement of an entity already raised one block. Only shapes under its
-/// footprint that are at or below its bottom clamp the descent toward zero.
-const fn collide_down_y(aabb: &BoundingBox, shape: &BoundingBox, move_y: f64) -> f64 {
-    if shape.max.x <= aabb.min.x
-        || shape.min.x >= aabb.max.x
-        || shape.max.z <= aabb.min.z
-        || shape.min.z >= aabb.max.z
-    {
-        return move_y;
-    }
-    let new_move = shape.max.y - aabb.min.y;
-    if new_move <= 0.0 {
-        move_y.max(new_move)
-    } else {
-        move_y
-    }
-}
-
-/// Vanilla's `Block.pushEntitiesUp`: when a replacement block grows upward, raise every
-/// entity inside the newly added collision volume so it is not embedded.
-pub fn push_entities_up(
-    world: &World,
-    position: &BlockPos,
-    old_state_id: BlockStateId,
-    new_state_id: BlockStateId,
-) {
-    let added = added_collision_boxes(
-        old_state_id
-            .to_state()
-            .get_block_collision_shapes_at(position),
-        new_state_id
-            .to_state()
-            .get_block_collision_shapes_at(position),
-    );
-    if added.is_empty() {
-        return;
-    }
-
-    // Collision shapes are block-local; move them into world space before querying.
-    let world_shapes: Vec<BoundingBox> =
-        added.iter().map(|shape| shape.at_pos(*position)).collect();
-    let Some((first, rest)) = world_shapes.split_first() else {
-        return;
-    };
-    let mut bounds = *first;
-    for shape in rest {
-        bounds = bounds.minmax(shape);
-    }
-
-    let (players, entities) = (
-        world.get_players_at_box(&bounds),
-        world.get_entities_at_box(&bounds),
-    );
-    for entity in players
-        .iter()
-        .map(|player| &**player as &dyn EntityBase)
-        .chain(entities.iter().map(|entity| &**entity))
-    {
-        if entity.is_spectator() {
-            continue;
-        }
-        let entity = entity.get_entity();
-        let raised = entity
-            .bounding_box
-            .load()
-            .shift(Vector3::new(0.0, 1.0, 0.0));
-        let mut move_y = -1.0;
-        for shape in &world_shapes {
-            move_y = collide_down_y(&raised, shape, move_y);
-        }
-        let pos = entity.pos.load();
-        entity.set_pos(Vector3::new(pos.x, pos.y + 1.0 + move_y, pos.z));
-    }
 }
 
 pub trait BlockMetadata {
@@ -232,24 +131,16 @@ pub trait BlockBehaviour: Send + Sync {
         false
     }
 
-    /// Vanilla queries the placed block's collision shape with a placement collision
-    /// context before placing it. Blocks that return an empty shape there (scaffolding)
-    /// can be placed inside entities, so the entity obstruction check is skipped.
-    fn can_place_inside_entities(&self) -> bool {
-        false
-    }
-
     /// onBlockAdded in source code
     fn placed(&self, _args: PlacedArgs<'_>) {}
 
     fn player_placed(&self, _args: PlayerPlacedArgs<'_>) {}
 
     fn on_landed_upon(&self, args: OnLandedUponArgs<'_>) {
-        if let Some(living) = args.entity.get_living_entity() {
-            let reduced_fall_distance =
-                args.fall_distance * (1.0 - args.block.fall_distance_reduction);
-            living.handle_fall_damage(args.entity, reduced_fall_distance, 1.0);
-        }
+        let reduced_fall_distance =
+            args.fall_distance * f64::from(1.0 - args.block.fall_distance_reduction);
+        args.entity
+            .cause_fall_damage(args.entity, reduced_fall_distance, 1.0);
     }
 
     fn update_entity_movement_after_fall_on(&self, args: UpdateEntityMovementAfterFallOnArgs<'_>) {
@@ -306,15 +197,6 @@ pub trait BlockBehaviour: Send + Sync {
         BoundingBox::full_block()
     }
 
-    /// Whether entities in the way stop this block from being placed.
-    ///
-    /// Vanilla checks `getCollisionShape(...).isEmpty()` once; an empty placement shape means
-    /// entities do not block placement. Derive this from the same signal so the two paths cannot
-    /// drift (scaffolding overrides `can_place_inside_entities`).
-    fn has_placement_collision(&self) -> bool {
-        !self.can_place_inside_entities()
-    }
-
     fn mirror(&self, block: &Block, state_id: BlockStateId, mirror: Mirror) -> &'static BlockState {
         block.mirror(state_id, mirror)
     }
@@ -328,20 +210,11 @@ pub trait BlockBehaviour: Send + Sync {
         block.rotate(state_id, rotation)
     }
 
-    /// Vanilla `getCloneItemStack`: the item a pick-block request yields for this state.
-    /// `None` keeps the block's own item.
-    fn get_clone_item(&self, _state_id: BlockStateId) -> Option<&'static Item> {
-        None
-    }
-
     fn is_pathfindable(&self, state: &BlockState, computation_type: PathComputationType) -> bool {
         match computation_type {
-            PathComputationType::Water => {
-                World::get_fluid_from_state_id(state.id).has_tag(&tag::Fluid::MINECRAFT_WATER)
-            }
-            // Vanilla `BlockBehaviour.isPathfindable` defaults to `!state.isSolid()` for land and
-            // air, so fences, walls and other motion-blocking non-full cubes are not pathfindable.
-            PathComputationType::Land | PathComputationType::Air => !state.is_solid(),
+            PathComputationType::Water => pumpkin_data::fluid::Fluid::of_block_state(state.id)
+                .has_tag(&tag::Fluid::MINECRAFT_WATER),
+            PathComputationType::Land | PathComputationType::Air => !state.is_full_cube(),
         }
     }
 }
@@ -518,13 +391,14 @@ pub struct PlayerPlacedArgs<'a> {
     pub block: &'a Block,
     pub state_id: BlockStateId,
     pub position: &'a BlockPos,
+    pub direction: BlockDirection,
     pub player: &'a Player,
 }
 
 pub struct OnLandedUponArgs<'a> {
     pub world: &'a Arc<World>,
     pub block: &'a Block,
-    pub fall_distance: f32,
+    pub fall_distance: f64,
     pub entity: &'a dyn EntityBase,
 }
 
@@ -629,19 +503,18 @@ pub struct BlockEvent {
     pub data: u8,
 }
 
-fn loot_table_block(block: &Block) -> &Block {
-    block
-        .name
-        .strip_suffix("_wall_banner")
-        .map_or(block, |color| {
-            Block::from_name(&format!("{color}_banner")).unwrap_or(block)
-        })
-}
-
-/// The items a block drops: its loot table, or what the registration of a custom block says.
-fn block_loot(world: &Arc<World>, block: &Block, params: &LootContextParameters) -> Vec<ItemStack> {
-    // The loot conditions and nested table lookups below read the world and the held tool, which
-    // callers may not have filled in.
+/// Rolls the block's loot table and fires `BlockDropItemEvent`, without spawning anything.
+pub fn collect_loot(
+    world: &Arc<World>,
+    block: &Block,
+    pos: &BlockPos,
+    params: &LootContextParameters,
+) -> Vec<ItemStack> {
+    let Some(loot_table) = block.loot_table.and_then(|key| world.get_loot_table(key)) else {
+        return Vec::new();
+    };
+    // TODO: vanilla rolls from the loot table's `random_sequence`, which is seeded per world.
+    let seed: i64 = rand::random();
     let params = LootContextParameters {
         world: Some(world),
         tool: Some(
@@ -652,93 +525,30 @@ fn block_loot(world: &Arc<World>, block: &Block, params: &LootContextParameters)
         ),
         ..params.clone()
     };
-    let Some(info) = block.dynamic_info() else {
-        return loot_table_block(block)
-            .loot_table
-            .map(|key| loot_table_items(world, key, &params))
-            .unwrap_or_default();
-    };
-    match &info.registration.drops {
-        BlockDrops::Nothing => Vec::new(),
-        BlockDrops::LootTable(key) => loot_table_items(world, key, &params),
-        BlockDrops::SelfItem => {
-            // The `survives_explosion` condition of the vanilla block loot tables.
-            if params
-                .explosion_radius
-                .is_some_and(|radius| rand::random::<f32>() > 1.0 / radius)
-            {
-                return Vec::new();
-            }
-            Item::from_id(block.item_id)
-                .filter(|_| block.item_id != 0)
-                .map(|item| vec![ItemStack::new(1, item)])
-                .unwrap_or_default()
-        }
-    }
-}
-
-fn loot_table_items(
-    world: &Arc<World>,
-    key: &str,
-    params: &LootContextParameters,
-) -> Vec<ItemStack> {
-    let Some(loot_table) = world.get_loot_table(key) else {
-        return Vec::new();
-    };
-    let seed = world.next_loot_seed();
-    crate::world::loot::generate_loot_from_handle(&loot_table, seed, params)
-}
-
-/// Rolls the block's drops and fires `BlockDropItemEvent`, without spawning anything.
-pub fn collect_loot(
-    world: &Arc<World>,
-    block: &Block,
-    pos: &BlockPos,
-    params: &LootContextParameters,
-) -> Vec<ItemStack> {
-    collect_loot_for(world, block, pos, None, params)
-}
-
-/// Like [`collect_loot`], reporting the player that broke the block to the event.
-fn collect_loot_for(
-    world: &Arc<World>,
-    block: &Block,
-    pos: &BlockPos,
-    player: Option<&Arc<Player>>,
-    params: &LootContextParameters,
-) -> Vec<ItemStack> {
-    let loot_block = loot_table_block(block);
-    // Vanilla `Block.dropResources` receives the block entity captured before the block was
-    // replaced; a player break removes it first, so prefer the caller's copy.
-    let block_entity = params
-        .block_entity
-        .clone()
-        .or_else(|| world.get_block_entity(pos));
-    let params = LootContextParameters {
-        block_entity: block_entity.clone(),
-        ..params.clone()
-    };
-    let items = block_loot(world, block, &params);
+    let items = crate::world::loot::generate_loot_from_handle(&loot_table, seed, &params);
     if items.is_empty() {
         return items;
     }
+
     let mut event = crate::plugin::block::block_drop_item::BlockDropItemEvent {
         block_pos: *pos,
         world: world.clone(),
-        player: player.cloned(),
+        player: None,
         items,
         cancelled: false,
     };
     if let Some(server) = world.server.upgrade() {
-        server.plugin_manager.fire_blocking(&server, &mut event);
+        event = server.plugin_manager.fire_blocking(&server, event);
     }
     if event.cancelled {
         return Vec::new();
     }
+
+    let block_entity = world.get_block_entity(pos);
     let mut items = event.items;
     if let Some(block_entity) = &block_entity {
         for stack in &mut items {
-            if Block::from_item_id(stack.item.id) == Some(loot_block) {
+            if Block::from_item_id(stack.item.id) == Some(block) {
                 block_entity.collect_item_components(stack);
             }
         }
@@ -750,18 +560,17 @@ pub fn drop_loot(
     world: &Arc<World>,
     block: &Block,
     pos: &BlockPos,
-    player: Option<&Arc<Player>>,
     experience: bool,
     params: &LootContextParameters,
 ) {
-    for stack in collect_loot_for(world, block, pos, player, params) {
+    for stack in collect_loot(world, block, pos, params) {
         world.drop_stack(pos, stack);
     }
 
-    let has_silk_touch = params
-        .tool
-        .as_ref()
-        .is_some_and(|tool| tool.get_enchantment_level(&pumpkin_data::Enchantment::SILK_TOUCH) > 0);
+    let has_silk_touch = params.tool.as_ref().is_some_and(|tool| {
+        pumpkin_data::Enchantment::from_name("silk_touch")
+            .is_some_and(|e| tool.get_enchantment_level(e) > 0)
+    });
 
     if experience
         && !has_silk_touch
@@ -776,7 +585,7 @@ pub fn drop_loot(
                 exp: amount,
             };
             if let Some(server) = world.server.upgrade() {
-                server.plugin_manager.fire_blocking(&server, &mut event);
+                event = server.plugin_manager.fire_blocking(&server, event);
             }
             if event.exp > 0 {
                 ExperienceOrbEntity::spawn(world, pos.to_f64(), event.exp as u32);
@@ -810,63 +619,13 @@ pub enum BlockIsReplacing {
 }
 
 impl BlockIsReplacing {
-    /// Returns true if the replaced fluid was a water source block.
-    ///
-    /// Vanilla's `FluidState#is(Fluids.WATER)` compares the fluid owner, so a source
-    /// (level 0) matches while `Fluids.FLOWING_WATER` (levels 1-15) does not.
     #[must_use]
-    pub const fn is_water(&self) -> bool {
-        matches!(self, Self::Water(0))
-    }
-
-    /// Returns true for any water the block replaced, matching vanilla
-    /// `FluidState#is(FluidTags.WATER)`: sources and flowing water alike.
-    #[must_use]
-    pub const fn is_any_water(&self) -> bool {
-        matches!(self, Self::Water(_))
-    }
-
-    /// Returns true for the full water coral and conduit placement accepts.
-    ///
-    /// Vanilla tests `FluidState#is(FluidTags.WATER) && FluidState#isFull()`. `LiquidBlock`
-    /// clamps its fluid level to 8, so a source (0) and every falling level (8-15) have the
-    /// full amount of 8, while levels 1-7 do not.
-    #[must_use]
-    pub const fn is_full_water(&self) -> bool {
-        matches!(self, Self::Water(0 | 8..=15))
-    }
-}
-
-/// Where a block item places its block, like vanilla's `BlockPlaceContext`.
-pub struct BlockPlaceContext {
-    /// `getClickedPos`: the position the block is placed at.
-    pub position: BlockPos,
-    pub clicked_face: BlockDirection,
-    /// `isInside`: the click came from inside the clicked block.
-    pub inside: bool,
-    pub replacing: BlockIsReplacing,
-}
-
-impl BlockPlaceContext {
-    /// `BlockPlaceContext.at`: places into the replaceable block at `position` as if its
-    /// `direction` face was clicked.
-    #[must_use]
-    pub fn at(world: &World, position: BlockPos, direction: BlockDirection) -> Self {
-        let (block, state) = world.get_block_and_state(&position);
-        // Vanilla's constructor sets `replaceClicked` from `state.canBeReplaced(context)`;
-        // without this gate a non-replaceable position is misreported as replaceable.
-        let replacing = if !crate::block::registry::can_replace_with_other_block(block, state) {
-            BlockIsReplacing::None
-        } else if block == &Block::WATER {
-            BlockIsReplacing::Water(WaterLikeProperties::from_state_id(state.id).level)
-        } else {
-            BlockIsReplacing::Other
-        };
-        Self {
-            position,
-            clicked_face: direction,
-            inside: false,
-            replacing,
+    /// Returns true if the block was a water source block.
+    pub const fn water_source(&self) -> bool {
+        match self {
+            // Level 0 means the water is a source block
+            Self::Water(level) => *level == 0,
+            _ => false,
         }
     }
 }
@@ -920,11 +679,7 @@ pub fn calculate_comparator_output(inventory: &dyn pumpkin_inventory::Inventory)
     for i in 0..size {
         let stack = inventory.get_stack(i);
         if !stack.is_empty() {
-            // Vanilla `Container.getMaxStackSize(ItemStack)` uses the smaller of the
-            // container and item stack limits.
-            let max_stack = inventory
-                .get_max_count_per_stack()
-                .min(stack.get_max_stack_size()) as f32;
+            let max_stack = stack.get_max_stack_size() as f32;
             let count = stack.item_count as f32;
             fill_sum += count / max_stack;
             non_empty_count += 1;
@@ -936,139 +691,4 @@ pub fn calculate_comparator_output(inventory: &dyn pumpkin_inventory::Inventory)
     let percentage = fill_sum / (size as f32);
     let output = 1.0 + percentage * 14.0;
     output.floor() as u8
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pumpkin_data::data_component_impl::MaxStackSizeImpl;
-    use pumpkin_inventory::{Clearable, Inventory};
-    use std::any::Any;
-
-    struct EmptyPlacementCollision;
-
-    impl BlockBehaviour for EmptyPlacementCollision {
-        fn can_place_inside_entities(&self) -> bool {
-            true
-        }
-    }
-
-    struct DefaultPlacementCollision;
-
-    impl BlockBehaviour for DefaultPlacementCollision {}
-
-    #[test]
-    fn placement_collision_mirrors_can_place_inside_entities() {
-        assert!(!EmptyPlacementCollision.has_placement_collision());
-        assert!(DefaultPlacementCollision.has_placement_collision());
-    }
-
-    #[test]
-    fn is_water_matches_only_source_water() {
-        assert!(BlockIsReplacing::Water(0).is_water());
-        assert!(!BlockIsReplacing::Water(1).is_water());
-        assert!(!BlockIsReplacing::Water(7).is_water());
-        assert!(!BlockIsReplacing::Water(8).is_water());
-        assert!(!BlockIsReplacing::None.is_water());
-        assert!(!BlockIsReplacing::Other.is_water());
-        assert!(!BlockIsReplacing::Itself(BlockStateId::AIR).is_water());
-    }
-
-    #[test]
-    fn is_any_water_matches_flowing_water() {
-        assert!(BlockIsReplacing::Water(0).is_any_water());
-        assert!(BlockIsReplacing::Water(3).is_any_water());
-        assert!(!BlockIsReplacing::Other.is_any_water());
-    }
-
-    #[test]
-    fn is_full_water_matches_source_and_falling_water() {
-        assert!(BlockIsReplacing::Water(0).is_full_water());
-        assert!(BlockIsReplacing::Water(8).is_full_water());
-        assert!(!BlockIsReplacing::Water(1).is_full_water());
-        assert!(!BlockIsReplacing::Water(7).is_full_water());
-        assert!(!BlockIsReplacing::Other.is_full_water());
-    }
-
-    struct CappedInventory {
-        stack: ItemStack,
-        container_max: u8,
-    }
-
-    impl Clearable for CappedInventory {
-        fn clear(&self) {}
-    }
-
-    impl Inventory for CappedInventory {
-        fn size(&self) -> usize {
-            1
-        }
-
-        fn is_empty(&self) -> bool {
-            self.stack.is_empty()
-        }
-
-        fn get_stack(&self, _slot: usize) -> ItemStack {
-            self.stack.clone()
-        }
-
-        fn remove_stack(&self, _slot: usize) -> ItemStack {
-            ItemStack::EMPTY.clone()
-        }
-
-        fn remove_stack_specific(&self, _slot: usize, _amount: u8) -> ItemStack {
-            ItemStack::EMPTY.clone()
-        }
-
-        fn set_stack(&self, _slot: usize, _stack: ItemStack) {}
-
-        fn get_max_count_per_stack(&self) -> u8 {
-            self.container_max
-        }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
-    #[test]
-    fn comparator_output_uses_smaller_container_or_item_max_stack() {
-        let mut stack = ItemStack::new(16, &Item::IRON_SWORD);
-        stack.set_data_component(MaxStackSizeImpl { size: 64 });
-        let inventory = CappedInventory {
-            stack,
-            container_max: 16,
-        };
-        assert_eq!(calculate_comparator_output(&inventory), 15);
-    }
-
-    #[test]
-    fn collide_down_y_matches_vanilla_shape_collision() {
-        let entity = BoundingBox::new(Vector3::new(0.0, 1.0, 0.0), Vector3::new(1.0, 2.8, 1.0));
-        let full = BoundingBox::full_block();
-        assert_eq!(collide_down_y(&entity, &full, -1.0), 0.0);
-        let half = BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.5, 1.0));
-        assert_eq!(collide_down_y(&entity, &half, -1.0), -0.5);
-        let high = entity.shift(Vector3::new(0.0, 1.0, 0.0));
-        assert_eq!(collide_down_y(&high, &full, -1.0), -1.0);
-        assert_eq!(collide_down_y(&entity, &half, -0.3), -0.3);
-        let aside = full.shift(Vector3::new(2.0, 0.0, 0.0));
-        assert_eq!(collide_down_y(&entity, &aside, -1.0), -1.0);
-    }
-
-    #[test]
-    fn added_collision_boxes_is_new_minus_old() {
-        let low = BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.75, 1.0));
-        let added =
-            added_collision_boxes([low].into_iter(), [BoundingBox::full_block()].into_iter());
-        assert_eq!(added.len(), 1);
-        assert_eq!(added.first().map(|b| (b.min.y, b.max.y)), Some((0.75, 1.0)));
-        assert!(
-            added_collision_boxes(
-                [BoundingBox::full_block()].into_iter(),
-                [BoundingBox::full_block()].into_iter()
-            )
-            .is_empty()
-        );
-    }
 }

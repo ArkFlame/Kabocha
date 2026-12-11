@@ -15,32 +15,22 @@ pub struct EndPortalBlock;
 
 impl BlockBehaviour for EndPortalBlock {
     fn get_inside_collision_shape(&self, _args: GetInsideCollisionShapeArgs<'_>) -> BoundingBox {
-        // Vanilla `EndPortalBlock.getEntityInsideCollisionShape` delegates to `getShape`, `Block.column(16.0, 6.0, 12.0)`.
-        BoundingBox::new(Vector3::new(0.0, 0.375, 0.0), Vector3::new(1.0, 0.75, 1.0))
+        BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.75, 1.0))
     }
 
-    /// Teleports a colliding entity between the Overworld and the End; does nothing when the End is
-    /// disabled.
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
-        if !args.server.basic_config.allow_end {
-            return;
-        }
-
-        let target_dimension =
+        let target_world =
             if args.world.dimension.minecraft_name == Dimension::THE_END.minecraft_name {
-                &Dimension::OVERWORLD
+                args.server.get_world_from_dimension(&Dimension::OVERWORLD)
             } else {
-                &Dimension::THE_END
+                args.server.get_world_from_dimension(&Dimension::THE_END)
             };
-        let Some(target_world) = args.server.get_world_from_dimension(target_dimension) else {
-            return;
-        };
         if Arc::ptr_eq(&target_world, args.world) {
             return;
         }
         args.entity
             .get_entity()
-            .try_use_portal(target_world, *args.position);
+            .try_use_portal(args.entity, target_world, *args.position);
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {

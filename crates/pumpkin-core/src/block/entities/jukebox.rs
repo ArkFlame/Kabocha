@@ -6,6 +6,7 @@ use pumpkin_data::data_component_impl::JukeboxPlayableImpl;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::jukebox_song::JukeboxSong;
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::math::position::BlockPos;
 use rand::RngExt;
 
@@ -90,13 +91,8 @@ impl BlockEntity for JukeboxBlockEntity {
             nbt.put(RECORD_ITEM_NBT_KEY, record_nbt);
         }
 
-        // Vanilla `JukeboxBlockEntity.saveAdditional` writes the playback position only while a
-        // song is playing (`JukeboxSongPlayer.song != null`); a stopped jukebox omits the key.
-        if self.song_length_ticks.load(Ordering::Relaxed) > 0 {
-            nbt.put_long(
-                TICKS_SINCE_SONG_STARTED_NBT_KEY,
-                self.ticks_since_song_started.load(Ordering::Relaxed) as i64,
-            );
+        if let Some(ticks) = self.playback_position() {
+            nbt.put_long(TICKS_SINCE_SONG_STARTED_NBT_KEY, ticks);
         }
     }
 
@@ -109,12 +105,11 @@ impl BlockEntity for JukeboxBlockEntity {
                 self.stop_playing();
             } else {
                 if ticks.is_multiple_of(20) {
-                    // Vanilla `JukeboxSongPlayer.tick` emits `JUKEBOX_PLAY` every 20 ticks.
                     world.emit_game_event(
                         pumpkin_data::game_event::GameEvent::JukeboxPlay.name(),
                         self.position.to_centered_f64(),
                     );
-                    let random_color = note_particle_hue(rand::rng().random_range(0..4));
+                    let random_color = rand::rng().random_range(0..4) as f32 / 24.0;
                     world.spawn_particle(
                         pumpkin_util::math::vector3::Vector3::new(
                             f64::from(self.position.0.x) + 0.5,
@@ -145,10 +140,21 @@ impl BlockEntity for JukeboxBlockEntity {
         self.dirty.load(Ordering::Relaxed)
     }
 
+    fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::Relaxed);
+    }
+
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
-        // Shares `write_nbt` so chunk saves and NBT saves cannot drift apart.
         let mut nbt = NbtCompound::new();
-        self.write_nbt(&mut nbt);
+        if let Ok(record) = self.record_stack.try_lock()
+            && let Some(record_nbt) = record.to_nbt()
+        {
+            nbt.put("RecordItem", NbtTag::Compound(record_nbt));
+        }
+        nbt.put_long(
+            "ticks_since_song_started",
+            self.ticks_since_song_started.load(Ordering::Relaxed) as i64,
+        );
         Some(nbt)
     }
 
@@ -194,13 +200,28 @@ impl BlockEntity for JukeboxBlockEntity {
             let item_entity = Arc::new(crate::entity::item::ItemEntity::new(entity, record));
             world.spawn_entity(item_entity);
         }
-        // Vanilla only emits `JUKEBOX_STOP_PLAY` / the stop sound when a song was actually
-        // playing (`JukeboxSongPlayer.stop` is a no-op for a null song). `clear_record` already
-        // ran `stop_playing`, which emits both exactly in that case.
+        world.emit_game_event(
+            pumpkin_data::game_event::GameEvent::JukeboxStopPlay.name(),
+            position.to_centered_f64(),
+        );
+        world.sync_world_event(
+            pumpkin_data::world::WorldEvent::SoundStopJukeboxSong,
+            *position,
+            0,
+        );
     }
 }
 
 impl JukeboxBlockEntity {
+    pub(crate) fn playback_position_changed(&self, saved: &NbtCompound) -> bool {
+        self.playback_position() != saved.get_long(TICKS_SINCE_SONG_STARTED_NBT_KEY)
+    }
+
+    fn playback_position(&self) -> Option<i64> {
+        (self.song_length_ticks.load(Ordering::Relaxed) > 0)
+            .then(|| self.ticks_since_song_started.load(Ordering::Relaxed) as i64)
+    }
+
     pub const ID: &'static str = "minecraft:jukebox";
     pub const SONG_END_PADDING_TICKS: u64 = 20;
 
@@ -231,9 +252,7 @@ impl JukeboxBlockEntity {
     // TODO vanilla `JukeboxPlayable.tryInsertIntoJukebox` uses `setTheItem` (item, HAS_RECORD, play).
     // This only writes the stack; the block applies HAS_RECORD and playback afterwards.
     pub fn set_record(&self, stack: ItemStack) {
-        // Replacing the disc ends the song of the old one; the caller starts the new song.
         let _transition = self.lock_record_transition();
-        self.stop_playing();
         *self
             .record_stack
             .lock()
@@ -398,8 +417,11 @@ impl Inventory for JukeboxBlockEntity {
                     state_id,
                     pumpkin_world::world::BlockFlags::NOTIFY_ALL,
                 );
-                // `stop_playing` above already sent vanilla's single stop event (1011);
-                // sending it again would double the packet.
+                world.sync_world_event(
+                    pumpkin_data::world::WorldEvent::SoundStopJukeboxSong,
+                    self.position,
+                    0,
+                );
                 world.emit_game_event(
                     pumpkin_data::game_event::GameEvent::BlockChange.name(),
                     self.position.to_centered_f64(),
@@ -470,9 +492,6 @@ impl Inventory for JukeboxBlockEntity {
         _slot: usize,
         _stack: &ItemStack,
     ) -> bool {
-        // Vanilla `JukeboxBlockEntity.canTakeItem`: `into.hasAnyMatching(ItemStack::isEmpty)`.
-        // A record never merges into an occupied slot (max stack size 1), so an empty slot is
-        // the whole condition.
         (0..hopper_inventory.size()).any(|slot| hopper_inventory.get_stack(slot).is_empty())
     }
 
@@ -488,9 +507,13 @@ impl Inventory for JukeboxBlockEntity {
 
 impl Clearable for JukeboxBlockEntity {
     fn clear(&self) {
-        // Vanilla `clearContent` -> `removeTheItem` -> `splitTheItem(max)`, i.e. `setTheItem(EMPTY)`,
-        // which stops the song, clears `HAS_RECORD` and emits `BLOCK_CHANGE`.
-        let _ = self.remove_stack(0);
+        let _transition = self.lock_record_transition();
+        self.stop_playing();
+        *self
+            .record_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ItemStack::EMPTY.clone();
+        self.mark_dirty();
     }
 }
 
@@ -519,24 +542,12 @@ pub fn build_jukebox_actor(
     builder.finish()
 }
 
-/// Vanilla `JukeboxSongPlayer.spawnMusicParticles`: `nextInt(4) / 24.0F` picks the note hue.
-fn note_particle_hue(step: u8) -> f32 {
-    f32::from(step) / 24.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::entity::{Entity, ai::test_support::world, passive::allay::AllayEntity};
-
     use pumpkin_data::{entity::EntityType, item::Item};
     use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
-
-    #[test]
-    fn note_particle_hue_uses_vanilla_quarter_steps() {
-        assert!(note_particle_hue(0).abs() < f32::EPSILON);
-        assert!((note_particle_hue(3) - 3.0 / 24.0).abs() < f32::EPSILON);
-    }
 
     #[test]
     fn jukebox_actor_builder() {
@@ -547,59 +558,6 @@ mod tests {
         assert_eq!(nbt.get_long("TicksSinceSongStarted"), Some(100));
         let rec = nbt.get_compound("RecordItem").expect("RecordItem missing");
         assert_eq!(rec.get_string("Name"), Some("minecraft:music_disc_cat"));
-    }
-
-    #[test]
-    fn write_nbt_omits_ticks_since_song_started_when_stopped() {
-        // Vanilla omits the key while no song plays; writing 0 would restart playback on load.
-        let jukebox = JukeboxBlockEntity::new(BlockPos::new(0, 64, 0));
-        let mut nbt = NbtCompound::new();
-        jukebox.write_nbt(&mut nbt);
-        assert_eq!(nbt.get_long(TICKS_SINCE_SONG_STARTED_NBT_KEY), None);
-    }
-
-    #[test]
-    fn write_nbt_writes_ticks_since_song_started_while_playing() {
-        let jukebox = JukeboxBlockEntity::new(BlockPos::new(0, 64, 0));
-        jukebox.start_playing(100);
-        jukebox.ticks_since_song_started.store(7, Ordering::Relaxed);
-        let mut nbt = NbtCompound::new();
-        jukebox.write_nbt(&mut nbt);
-        assert_eq!(nbt.get_long(TICKS_SINCE_SONG_STARTED_NBT_KEY), Some(7));
-    }
-
-    #[test]
-    fn write_nbt_keeps_zero_ticks_while_song_is_loaded() {
-        // Vanilla `saveAdditional` gates on `song != null`, not on the tick value: a song
-        // resumed from NBT at tick 0 must keep the key so it continues after another reload.
-        let jukebox = JukeboxBlockEntity::new(BlockPos::new(0, 64, 0));
-        jukebox.start_playing(100);
-        let mut nbt = NbtCompound::new();
-        jukebox.write_nbt(&mut nbt);
-        assert_eq!(nbt.get_long(TICKS_SINCE_SONG_STARTED_NBT_KEY), Some(0));
-    }
-
-    #[test]
-    fn chunk_data_nbt_omits_ticks_when_stopped() {
-        let jukebox = JukeboxBlockEntity::new(BlockPos::new(0, 64, 0));
-        if let Some(chunk) = jukebox.chunk_data_nbt() {
-            assert_eq!(chunk.get_long(TICKS_SINCE_SONG_STARTED_NBT_KEY), None);
-        }
-    }
-
-    #[test]
-    fn can_transfer_to_needs_an_empty_slot_in_the_target() {
-        use crate::block::entities::hopper::HopperBlockEntity;
-
-        let jukebox = JukeboxBlockEntity::new(BlockPos::new(0, 64, 0));
-        let stack = ItemStack::new(1, &Item::MUSIC_DISC_CAT);
-        let target = HopperBlockEntity::new(BlockPos::new(0, 65, 0));
-        // Vanilla `canTakeItem` only asks for any empty slot; a disc never merges (max count 1).
-        assert!(jukebox.can_transfer_to(&target, 0, &stack));
-        for slot in 0..target.size() {
-            target.set_stack(slot, ItemStack::new(1, &Item::MUSIC_DISC_CAT));
-        }
-        assert!(!jukebox.can_transfer_to(&target, 0, &stack));
     }
 
     #[tokio::test]
@@ -618,7 +576,6 @@ mod tests {
         ));
         world.add_entity_silent(allay.clone());
         let jukebox = JukeboxBlockEntity::new(BlockPos::new(0, 64, 0));
-        jukebox.set_world(Arc::downgrade(&world));
         jukebox.start_playing(100);
         jukebox.tick(&world);
         assert!(allay.is_dancing());

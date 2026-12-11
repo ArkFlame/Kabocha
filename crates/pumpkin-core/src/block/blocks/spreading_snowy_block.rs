@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use pumpkin_data::block_properties::{GrassBlockLikeProperties, SnowLikeProperties};
+use pumpkin_data::block_properties::{
+    GrassBlockLikeProperties, SnowLikeProperties, WaterLikeProperties,
+};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
@@ -56,10 +58,21 @@ pub struct SpreadingSnowyBlock;
 impl SpreadingSnowyBlock {
     #[must_use]
     pub fn is_full_fluid(world: &World, pos: &BlockPos) -> bool {
-        // Vanilla FluidState#getAmount() == 8: any source or falling fluid, including
-        // waterlogged and water-containing blocks (KelpBlock and friends).
-        let (_, fluid_state) = world.get_fluid_and_fluid_state(pos);
-        !fluid_state.is_empty && fluid_state.level == 8
+        let state = world.get_block_state(pos);
+        let block = state.id.to_block();
+        if block == &Block::WATER || block == &Block::LAVA {
+            let level = WaterLikeProperties::from_state_id(state.id).level;
+            return level == 0 || level == 8;
+        }
+        state.id.is_waterlogged()
+            || matches!(
+                block.id,
+                BlockId::KELP
+                    | BlockId::KELP_PLANT
+                    | BlockId::SEAGRASS
+                    | BlockId::TALL_SEAGRASS
+                    | BlockId::BUBBLE_COLUMN
+            )
     }
 
     #[must_use]
@@ -121,20 +134,6 @@ impl SpreadingSnowyBlock {
         default_block_state: &'static BlockState,
     ) {
         if !Self::can_stay_alive(state, world, pos) {
-            // Vanilla `SpreadingSnowyBlock#randomTick` fades to the base block whenever
-            // `canStayAlive` is false, with no brightness or cover-opacity gate.
-            // Paper fires `BlockFadeEvent`; a cancelled fade keeps the spreading block.
-            let mut event = crate::plugin::api::events::block::block_fade::BlockFadeEvent::new(
-                *pos,
-                state.id.to_block(),
-                base_block.default_state.id,
-            );
-            if let Some(server) = world.server.upgrade() {
-                server.plugin_manager.fire_blocking(&server, &mut event);
-            }
-            if event.cancelled {
-                return;
-            }
             world.set_block_state(pos, base_block.default_state.id, BlockFlags::NOTIFY_ALL);
         } else if world.get_max_local_raw_brightness(&pos.up()) >= 9 {
             let mut rng = rand::rng();
@@ -146,32 +145,18 @@ impl SpreadingSnowyBlock {
                 if !world.is_loaded(&test_pos) {
                     continue;
                 }
-                if world.get_block(&test_pos) == base_block {
-                    // Vanilla passes the new block's default state to canPropagate, not
-                    // the target state being overwritten.
-                    if !Self::can_propagate(default_block_state, world, &test_pos) {
-                        continue;
-                    }
+                if world.get_block(&test_pos) == base_block
+                    && Self::can_propagate(default_block_state, world, &test_pos)
+                {
                     let above_test = test_pos.up();
-                    let is_snowy = world.is_loaded(&above_test)
-                        && SnowyBlock::is_snowy_setting(world.get_block_state(&above_test));
+                    let is_snowy = if world.is_loaded(&above_test) {
+                        SnowyBlock::is_snowy_setting(world.get_block_state(&above_test))
+                    } else {
+                        false
+                    };
                     let mut props = GrassBlockLikeProperties::from_state_id(default_block_state.id);
                     props.snowy = is_snowy;
                     let new_state_id = props.to_state_id(default_block_state.id.to_block());
-                    // Paper fires `BlockSpreadEvent` for grass and mycelium spreading.
-                    if let Some(server) = world.server.upgrade() {
-                        let mut event =
-                            crate::plugin::api::events::block::block_spread::BlockSpreadEvent::new(
-                                *pos,
-                                test_pos,
-                                world.clone(),
-                                new_state_id,
-                            );
-                        server.plugin_manager.fire_blocking(&server, &mut event);
-                        if event.cancelled {
-                            continue;
-                        }
-                    }
                     world.set_block_state(&test_pos, new_state_id, BlockFlags::NOTIFY_ALL);
                 }
             }
@@ -231,60 +216,5 @@ impl BlockBehaviour for MyceliumBlock {
             &Block::DIRT,
             Block::MYCELIUM.default_state,
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use pumpkin_data::block_properties::SnowLikeProperties;
-    use pumpkin_data::{Block, BlockState};
-
-    use super::SpreadingSnowyBlock;
-
-    fn snow_state(layers: u8) -> &'static BlockState {
-        BlockState::from_id(SnowLikeProperties { r#layers }.to_state_id(&Block::SNOW))
-    }
-
-    #[test]
-    fn snow_layer_one_survives_full_fluid() {
-        // Vanilla SnowLayerBlock.LAYERS == 1 short-circuits canStayAlive.
-        assert!(SpreadingSnowyBlock::can_stay_alive_with_above(
-            Block::GRASS_BLOCK.default_state,
-            snow_state(1),
-            true,
-        ));
-    }
-
-    #[test]
-    fn full_fluid_kills_under_other_cover() {
-        assert!(!SpreadingSnowyBlock::can_stay_alive_with_above(
-            Block::GRASS_BLOCK.default_state,
-            snow_state(2),
-            true,
-        ));
-        assert!(!SpreadingSnowyBlock::can_stay_alive_with_above(
-            Block::GRASS_BLOCK.default_state,
-            Block::WATER.default_state,
-            true,
-        ));
-    }
-
-    #[test]
-    fn clear_air_above_survives() {
-        assert!(SpreadingSnowyBlock::can_stay_alive_with_above(
-            Block::GRASS_BLOCK.default_state,
-            Block::AIR.default_state,
-            false,
-        ));
-    }
-
-    #[test]
-    fn opaque_block_above_kills() {
-        // A solid occluder above gives light dampening 16, so the block cannot stay alive.
-        assert!(!SpreadingSnowyBlock::can_stay_alive_with_above(
-            Block::GRASS_BLOCK.default_state,
-            Block::STONE.default_state,
-            false,
-        ));
     }
 }

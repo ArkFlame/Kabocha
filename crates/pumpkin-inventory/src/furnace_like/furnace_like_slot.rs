@@ -148,22 +148,12 @@ impl Slot for FurnaceOutputSlot {
             stack.item.id as i32,
             stack.item_count as i32,
         );
-        // Vanilla `FurnaceResultSlot.checkTakeAchievements` runs
-        // `awardUsedRecipesAndPopExperience`: the used cooking recipes are unlocked in the recipe
-        // book and trigger `recipe_crafted`. The output item is not a recipe id, so the item-based
-        // `on_recipe_crafted` hook the crafting result slots use is wrong here.
-        let extracted = self.experience_container.extract_recipes();
-        let recipe_ids: Vec<String> = extracted
-            .iter()
-            .map(|entry| entry.recipe_id.clone())
-            .collect();
-        player.award_recipes(&recipe_ids);
-        // Vanilla spawns one orb per used recipe at the player's position, so keep the
-        // per-recipe amounts instead of merging them into a single award.
-        let experience: Vec<i32> = extracted.iter().map(|entry| entry.experience).collect();
-        if experience.iter().any(|amount| *amount > 0) {
-            debug!("FurnaceOutputSlot: awarding {experience:?} xp to player");
-            player.award_experience_orbs(&experience);
+        // Extract accumulated experience and award to player
+        let experience = self.experience_container.extract_experience();
+        debug!("FurnaceOutputSlot: extracted experience = {experience}");
+        if experience > 0 {
+            debug!("FurnaceOutputSlot: awarding {experience} xp to player");
+            player.award_experience(experience);
         }
         self.mark_dirty();
     }

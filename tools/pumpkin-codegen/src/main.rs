@@ -36,7 +36,6 @@ mod bedrock_voxel_shape;
 mod biome;
 mod bitsets;
 mod block;
-mod block_set_type;
 mod block_transformer;
 mod carver;
 mod cat_variant;
@@ -88,7 +87,6 @@ mod recipes;
 mod registry;
 mod scoreboard_slot;
 mod screen;
-mod sdk;
 mod sound;
 mod sound_category;
 mod spawn_egg;
@@ -110,7 +108,6 @@ mod version;
 mod villager;
 mod wit;
 mod wolf_variant;
-mod wood_type;
 mod world_event;
 
 /// Output directory where all generated Rust source files are written.
@@ -188,7 +185,6 @@ pub fn main() {
         (message_type::build, "message_type.rs"),
         (spawn_egg::build, "spawn_egg.rs"),
         (block::build, "block.rs"),
-        (block_set_type::build, "block_set_type.rs"),
         (item::build, "item.rs"),
         (structures::build, "structures.rs"),
         (template_pool::build, "template_pool.rs"),
@@ -196,6 +192,8 @@ pub fn main() {
         (structure_metadata::build, "structure_metadata.rs"),
         (structure_template::build, "structure_template.rs"),
         (test_instance::build, "test_instance.rs"),
+        (test_instance::build_environment, "test_environment.rs"),
+        (test_instance::build_function, "test_function.rs"),
         (painting_variant::build, "painting_variant.rs"),
         (poi_type::build, "poi_type.rs"),
         (context_provider::build, "context_provider.rs"),
@@ -244,7 +242,6 @@ pub fn main() {
         (trim_material::build, "trim_material.rs"),
         (trim_pattern::build, "trim_pattern.rs"),
         (wolf_variant::build, "wolf_variant.rs"),
-        (wood_type::build, "wood_type.rs"),
         (enchantment_provider::build, "enchantment_provider.rs"),
         (mob_variant::build_cow, "cow_variant.rs"),
         (mob_variant::build_cow_sound, "cow_sound_variant.rs"),
@@ -269,7 +266,6 @@ pub fn main() {
     }
     let build_functions: Vec<_> = if filters.is_empty() {
         wit::v0_2::main();
-        sdk::main();
         build_functions
     } else {
         build_functions

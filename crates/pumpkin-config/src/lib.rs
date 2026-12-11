@@ -14,10 +14,8 @@ use toml_spanner::{Context, Failed, FromToml, Item};
 
 use std::path::PathBuf;
 use std::{fs, num::NonZero, path::Path};
-use tracing::debug;
+use tracing::{debug, warn};
 
-/// How often the entity tracker sends player movement.
-pub mod entity_tracking;
 /// Fun and experimental configuration options.
 pub mod fun;
 /// Server logging configuration options.
@@ -34,13 +32,11 @@ pub mod resource_pack;
 
 pub use chat::{AntiSpamConfig, ChatConfig};
 pub use commands::{CommandOverride, CommandsConfig};
-pub use entity_tracking::EntityTrackingConfig;
-pub use multiversion::MultiversionConfig;
 pub use networking::auth::AuthenticationConfig;
 pub use networking::bedrock::BedrockConfig;
 pub use networking::book_size::BookSizeConfig;
 pub use networking::compression::CompressionConfig;
-pub use networking::java::{IpSetConfig, JavaConfig, RateLimitConfig};
+pub use networking::java::JavaConfig;
 pub use networking::lan_broadcast::LANBroadcastConfig;
 pub use networking::management::ManagementServerConfig;
 pub use networking::packet_limiter::PacketLimiterConfig;
@@ -50,8 +46,6 @@ pub use server_links::ServerLinksConfig;
 pub use telemetry::TelemetryConfig;
 pub use update_checker::UpdateCheckerConfig;
 
-/// Changes to configuration files that keep the rest of the file as it is.
-pub mod edit;
 /// Telemetry configuration options.
 pub mod telemetry;
 /// Update checker configuration options.
@@ -68,7 +62,6 @@ pub mod lighting;
 pub mod op;
 
 mod advancement;
-mod multiversion;
 mod player_data;
 mod pvp;
 mod server_links;
@@ -119,25 +112,6 @@ impl<'de> FromToml<'de> for PumpkinConfig {
 impl LoadConfiguration for PumpkinConfig {
     fn get_path() -> &'static Path {
         Path::new("pumpkin.toml")
-    }
-
-    #[expect(clippy::print_stdout, clippy::print_stderr)]
-    fn prepare(raw: &mut toml::Value) -> bool {
-        let report = networking::address::check(raw);
-        for warning in &report.warnings {
-            println!("Warning: {warning}");
-        }
-        if !report.errors.is_empty() {
-            for error in &report.errors {
-                eprintln!("Error: {error}");
-            }
-            eprintln!(
-                "Invalid network settings in {}, not starting",
-                Self::get_path().display()
-            );
-            std::process::exit(1);
-        }
-        report.patched
     }
 
     fn validate(&self) {
@@ -218,9 +192,6 @@ pub struct AdvancedConfiguration {
     /// Chat-related features such as formatting, filtering, and message behaviour.
     #[toml(default = Self::default().chat)]
     pub chat: ChatConfig,
-    /// Built-in multi-version support for older Java clients.
-    #[toml(default = Self::default().multiversion)]
-    pub multiversion: MultiversionConfig,
     /// Player-vs-player rules and mechanics.
     #[toml(default = Self::default().pvp)]
     pub pvp: PVPConfig,
@@ -245,9 +216,6 @@ pub struct AdvancedConfiguration {
     /// Update checker configuration.
     #[toml(default = Self::default().update_checker)]
     pub update_checker: UpdateCheckerConfig,
-    /// How often the entity tracker sends player movement, off by default.
-    #[toml(default = Self::default().entity_tracking)]
-    pub entity_tracking: EntityTrackingConfig,
 }
 
 /// Basic configuration for core server settings.
@@ -260,18 +228,6 @@ pub struct BasicConfiguration {
     /// The seed for the world generation.
     #[toml(default = Self::default().seed, with = crate::toml_adapters::serde_value)]
     pub seed: Seed,
-    /// The world preset of a new world, like vanilla's `level-type`: `minecraft:normal`,
-    /// `minecraft:flat`, `minecraft:large_biomes`, `minecraft:amplified` or
-    /// `minecraft:single_biome_surface`.
-    #[toml(default = Self::default().level_type)]
-    pub level_type: String,
-    /// The JSON settings of a new flat world, like vanilla's `generator-settings`, e.g.
-    /// `{"layers": [{"block": "minecraft:air", "height": 1}], "biome": "minecraft:the_void", "features": true}`.
-    #[toml(default = Self::default().generator_settings)]
-    pub generator_settings: String,
-    /// Whether a new world generates structures, like vanilla's `generate-structures`.
-    #[toml(default = Self::default().generate_structures)]
-    pub generate_structures: bool,
     /// The default game difficulty.
     #[toml(default = Self::default().default_difficulty, with = crate::toml_adapters::serde_value)]
     pub default_difficulty: Difficulty,
@@ -317,27 +273,33 @@ pub struct BasicConfiguration {
     /// Whether to enforce the whitelist.
     #[toml(default = Self::default().enforce_whitelist)]
     pub enforce_whitelist: bool,
-    /// Whether to skip port and loopback address warnings.
-    #[toml(default = Self::default().ignore_port_warning)]
-    pub ignore_port_warning: bool,
     /// Whether this server accepts incoming transfers from other servers.
     #[serde(alias = "accepts-transfers", alias = "accepts_transfers")]
     #[toml(default = Self::default().accepts_transfers, alias = "accepts-transfers")]
     pub accepts_transfers: bool,
+    /// Whether players are allowed to fly in Survival mode or float in non-flying vehicles.
+    #[serde(alias = "allow-flight", alias = "allow_flight")]
+    #[toml(default = Self::default().allow_flight, alias = "allow-flight")]
+    pub allow_flight: bool,
     /// The radius of the spawn protection area around the world spawn point.
     /// Players without operator privileges cannot break or place blocks within this radius.
     /// Set to 0 to disable spawn protection.
     #[toml(default = Self::default().spawn_protection)]
     pub spawn_protection: u32,
+    /// Data packs a new world starts with, like vanilla's `initial-enabled-packs`.
+    /// Add `minecart_improvements`, `redstone_experiments` or `trade_rebalance` to create an
+    /// experimental world. Existing worlds keep the packs in their `level.dat`.
+    #[toml(default = Self::default().initial_enabled_packs)]
+    pub initial_enabled_packs: Vec<String>,
+    /// Data packs a new world starts without, like vanilla's `initial-disabled-packs`.
+    #[toml(default = Self::default().initial_disabled_packs)]
+    pub initial_disabled_packs: Vec<String>,
 }
 
 impl Default for BasicConfiguration {
     fn default() -> Self {
         Self {
             seed: Seed(random::get_seed()),
-            level_type: "minecraft:normal".to_string(),
-            generator_settings: "{}".to_string(),
-            generate_structures: true,
             default_difficulty: Difficulty::Normal,
             op_permission_level: PermissionLvl::Four,
             allow_nether: true,
@@ -353,9 +315,11 @@ impl Default for BasicConfiguration {
             allow_chat_reports: false,
             white_list: false,
             enforce_whitelist: false,
-            ignore_port_warning: false,
             accepts_transfers: true,
+            allow_flight: false,
             spawn_protection: 16,
+            initial_enabled_packs: vec!["vanilla".to_string()],
+            initial_disabled_packs: Vec::new(),
         }
     }
 }
@@ -373,9 +337,8 @@ impl BasicConfiguration {
 
 impl AdvancedConfiguration {
     /// Validates advanced configuration options.
-    pub fn validate(&self) {
+    pub const fn validate(&self) {
         //self.resource_pack.validate();
-        self.entity_tracking.validate();
     }
 }
 
@@ -391,9 +354,7 @@ pub trait LoadConfiguration {
     /// Reports errors to stderr and replaces invalid settings with defaults while retaining
     /// valid settings.
     #[must_use]
-    // NOTE: The logger is not initialized yet when this runs, so tracing
-    // messages would be silently dropped; use println!/eprintln! for
-    // anything the user must see.
+    // NOTE: Logger may not be ready.
     #[expect(clippy::print_stdout, clippy::print_stderr)]
     fn load(config_dir: &Path) -> Self
     where
@@ -418,26 +379,13 @@ pub trait LoadConfiguration {
                 }
             };
 
-            let (parsed_source, patched) = toml::from_str::<toml::Value>(&file_content)
-                .map_or_else(
-                    |_| (file_content.clone(), false),
-                    |mut raw| {
-                        let patched = Self::prepare(&mut raw);
-                        let source = if patched {
-                            toml::to_string(&raw).unwrap_or_else(|_| file_content.clone())
-                        } else {
-                            file_content.clone()
-                        };
-                        (source, patched)
-                    },
-                );
             let (merged_config, changed, diagnostics) =
-                parse_configuration::<Self>(&parsed_source, &path);
+                parse_configuration::<Self>(&file_content, &path);
             for diagnostic in &diagnostics {
                 eprintln!("{diagnostic}");
             }
 
-            if changed && diagnostics.is_empty() && !patched {
+            if changed && diagnostics.is_empty() {
                 let file_name = path.file_name().map_or_else(
                     || path.display().to_string(),
                     |f| f.to_string_lossy().into_owned(),
@@ -448,7 +396,7 @@ pub trait LoadConfiguration {
                 match toml::to_string(&merged_config) {
                     Ok(toml_str) => {
                         if let Err(err) = fs::write(&path, toml_str) {
-                            eprintln!(
+                            warn!(
                                 "Couldn't write merged config to {}. Reason: {}",
                                 path.display(),
                                 err
@@ -456,7 +404,7 @@ pub trait LoadConfiguration {
                         }
                     }
                     Err(err) => {
-                        eprintln!(
+                        warn!(
                             "Couldn't serialize merged config for {}. Reason: {}",
                             path.display(),
                             err
@@ -467,30 +415,20 @@ pub trait LoadConfiguration {
 
             merged_config
         } else {
-            for legacy in ["config.toml", "configuration.toml"] {
-                let legacy_path = config_dir.join(legacy);
-                if legacy_path.exists() {
-                    eprintln!(
-                        "Found a legacy configuration file at {}. This version reads {}. Rename it to keep using its values.",
-                        legacy_path.display(),
-                        path.display()
-                    );
-                }
-            }
             let content = Self::default();
             match toml::to_string(&content) {
                 Ok(toml_str) => {
                     if let Err(err) = fs::write(&path, toml_str) {
-                        eprintln!(
-                            "Couldn't write default config to {}. Reason: {}",
+                        warn!(
+                            "Couldn't write default config to {:?}. Reason: {}",
                             path.display(),
                             err
                         );
                     }
                 }
                 Err(err) => {
-                    eprintln!(
-                        "Couldn't serialize default config for {}. Reason: {}",
+                    warn!(
+                        "Couldn't serialize default config for {:?}. Reason: {}",
                         path.display(),
                         err
                     );
@@ -506,11 +444,6 @@ pub trait LoadConfiguration {
 
     /// Returns the path to the configuration file relative to the config directory.
     fn get_path() -> &'static Path;
-
-    /// Checks the raw TOML before it is deserialized. Returns true if it was changed in memory.
-    fn prepare(_raw: &mut toml::Value) -> bool {
-        false
-    }
 
     /// Validates the configuration after loading or merging.
     fn validate(&self);
@@ -599,7 +532,7 @@ fn configuration_error(path: &Path, source: &str, error: &toml_spanner::Error) -
 mod tests {
     use toml::from_str;
 
-    use super::{BasicConfiguration, PumpkinConfig, parse_configuration};
+    use super::{BasicConfiguration, LoadConfiguration, PumpkinConfig, fs, parse_configuration};
     use pumpkin_util::GameMode;
 
     #[test]
@@ -607,14 +540,14 @@ mod tests {
         let path = std::path::Path::new("pumpkin.toml");
         for (source, diagnostic, expected_mode, field) in [
             (
-                "default_gamemode = \"creative\"\n",
-                "default_gamemode = \"creative\"",
+                "default_gamemode = Creative\n",
+                "default_gamemode = Creative",
                 GameMode::Survival,
                 "default_gamemode",
             ),
             (
-                "default_gamemode = \"\"\n",
-                "default_gamemode = \"\"",
+                "default_gamemode =\n",
+                "default_gamemode =",
                 GameMode::Survival,
                 "default_gamemode",
             ),
@@ -637,8 +570,8 @@ mod tests {
                 "telemetry.enabled",
             ),
             (
-                "default_gamemode = \"Creative\"\n[logging]\nfile = 42\n",
-                "file = 42",
+                "default_gamemode = \"Creative\"\n[logging]\nfile = latest.log\n",
+                "file = latest.log",
                 GameMode::Creative,
                 "logging.file",
             ),
@@ -647,6 +580,24 @@ mod tests {
                 "level = \"six\"",
                 GameMode::Creative,
                 "world.chunk.compression.level",
+            ),
+            (
+                "[networking.java.book_size]\npage_max = \"many\"\n",
+                "page_max = \"many\"",
+                GameMode::Survival,
+                "networking.java.book_size.page_max",
+            ),
+            (
+                "[update_checker]\nconnect_timeout = \"five seconds\"\n",
+                "connect_timeout = \"five seconds\"",
+                GameMode::Survival,
+                "update_checker.connect_timeout",
+            ),
+            (
+                "[networking.proxy.haproxy]\nenabled = \"yes\"\n",
+                "enabled = \"yes\"",
+                GameMode::Survival,
+                "networking.proxy.haproxy.enabled",
             ),
         ] {
             let source = format!(
@@ -686,14 +637,63 @@ mod tests {
     }
 
     #[test]
-    fn missing_update_checker_section_uses_defaults() {
-        let source = "default_gamemode = \"Creative\"\n";
-        let (config, _, diagnostics) =
-            parse_configuration::<PumpkinConfig>(source, std::path::Path::new("pumpkin.toml"));
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(config.basic.default_gamemode, GameMode::Creative);
-        assert!(config.advanced.update_checker.enabled);
-        assert_eq!(config.advanced.update_checker.connect_timeout, 5000);
+    fn recovered_online_mode_enables_encryption_without_rewriting_config() {
+        for settings in [
+            "online_mode = \"false\"\nencryption = false\n",
+            "online_mode = falsee\nencryption = false\n",
+            "encryption = false\nonline_mode = falsee\n",
+            "encryption = false\n",
+        ] {
+            let source = format!(
+                "default_level_name = \"kids\"\n[networking.java]\nmotd = \"Family server\"\n{settings}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(PumpkinConfig::get_path());
+            fs::write(&path, &source).unwrap();
+
+            let (config, changed, diagnostics) =
+                parse_configuration::<PumpkinConfig>(&source, &path);
+            assert!(config.advanced.networking.java.online_mode);
+            assert!(
+                config.advanced.networking.java.encryption,
+                "{source}\n{diagnostics:?}"
+            );
+            assert!(!changed);
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.contains("Invalid setting `networking.java.encryption`")
+                        && diagnostic.contains("online_mode")
+                        && diagnostic.contains("encryption = false")
+                }),
+                "{diagnostics:?}"
+            );
+
+            let loaded = PumpkinConfig::load(dir.path());
+            assert!(loaded.advanced.networking.java.online_mode);
+            assert!(loaded.advanced.networking.java.encryption);
+            assert_eq!(loaded.basic.default_level_name, "kids");
+            assert_eq!(loaded.advanced.networking.java.motd, "Family server");
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn valid_offline_mode_keeps_encryption_disabled() {
+        for extra in ["", "max_players = \"six\"\n"] {
+            let source =
+                format!("[networking.java]\nonline_mode = false\nencryption = false\n{extra}");
+            let (config, _, diagnostics) =
+                parse_configuration::<PumpkinConfig>(&source, std::path::Path::new("pumpkin.toml"));
+            assert!(!config.advanced.networking.java.online_mode);
+            assert!(!config.advanced.networking.java.encryption);
+            assert_eq!(diagnostics.is_empty(), extra.is_empty());
+            assert!(
+                diagnostics.iter().all(|diagnostic| !diagnostic
+                    .contains("Invalid setting `networking.java.encryption`")),
+                "{diagnostics:?}"
+            );
+            config.validate();
+        }
     }
 
     #[test]
@@ -716,10 +716,22 @@ mod tests {
 seed = "-42"
 op_permission_level = 3
 accepts-transfers = false
+allow-flight = true
+initial_enabled_packs = ["vanilla", "minecart_improvements"]
+initial_disabled_packs = ["trade_rebalance"]
+[update_checker]
+enabled = false
+connect_timeout = 3000
+[networking.proxy.haproxy]
+enabled = true
 [networking.java]
 keep-alive-time = 25
 view_distance = 8
 address = "127.0.0.1:25566"
+[networking.java.book_size]
+enabled = false
+page-max = 1024
+total-multiplier = 0.75
 [networking.java.authentication]
 fallback_urls = ["https://example.com/auth"]
 [networking.java.authentication.player_profile]
@@ -804,6 +816,19 @@ enabled = true
         ));
     }
 
+    /// Parses as TOML, but `tps` is an `f32` and this gives it a string.
+    const BAD_FIELD_TYPE: &str = r#"
+default_level_name = "my-precious-world"
+hardcore = true
+allow_nether = false
+tps = "sixty"
+"#;
+
+    /// Valid, but leaves nearly every key for the defaults to fill in.
+    const MISSING_VALUES: &str = r#"
+default_level_name = "my-precious-world"
+"#;
+
     #[test]
     fn accepts_transfers_defaults_to_true() {
         let config: BasicConfiguration = BasicConfiguration::default();
@@ -817,5 +842,38 @@ enabled = true
 
         let config: BasicConfiguration = from_str("accepts_transfers = false").unwrap();
         assert!(!config.accepts_transfers);
+    }
+
+    #[test]
+    fn a_field_of_the_wrong_type_does_not_overwrite_the_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(PumpkinConfig::get_path());
+        fs::write(&path, BAD_FIELD_TYPE).expect("write config");
+
+        let config = PumpkinConfig::load(dir.path());
+
+        assert_eq!(config.basic.default_level_name, "my-precious-world");
+        assert!(config.basic.hardcore);
+        assert!(!config.basic.allow_nether);
+        assert_eq!(config.basic.tps, BasicConfiguration::default().tps);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read config back"),
+            BAD_FIELD_TYPE
+        );
+    }
+
+    #[test]
+    fn missing_values_are_still_filled_in() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(PumpkinConfig::get_path());
+        fs::write(&path, MISSING_VALUES).expect("write config");
+
+        let config = PumpkinConfig::load(dir.path());
+
+        assert_eq!(config.basic.default_level_name, "my-precious-world");
+
+        let on_disk = fs::read_to_string(&path).expect("read config back");
+        assert!(on_disk.contains("my-precious-world"), "{on_disk}");
+        assert!(on_disk.contains("allow_nether"), "{on_disk}");
     }
 }

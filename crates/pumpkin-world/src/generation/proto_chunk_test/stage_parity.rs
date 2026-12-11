@@ -198,8 +198,7 @@ impl crate::world::WorldPortalExt for TestBlockRegistry {
             let is_water = here_id.is_waterlogged()
                 || matches!(
                     pumpkin_data::fluid::Fluid::from_state_id(here_id),
-                    Some(f) if *f == pumpkin_data::fluid::Fluid::WATER
-                        || *f == pumpkin_data::fluid::Fluid::FLOWING_WATER
+                    Some(f) if f.matches_type(&pumpkin_data::fluid::Fluid::WATER)
                 );
             return above_state.is_center_solid(pumpkin_data::BlockDirection::Down) && !is_water;
         }
@@ -368,6 +367,12 @@ impl crate::generation::proto_chunk::GenerationCache for TestGridCache {
     fn get_center_chunk_mut(&mut self) -> &mut ProtoChunk {
         self.chunks.get_mut(&self.center_pos).unwrap()
     }
+    fn get_sky_light_level(&self, _pos: &pumpkin_util::math::position::BlockPos) -> u8 {
+        0
+    }
+    fn get_block_light_level(&self, _pos: &pumpkin_util::math::position::BlockPos) -> u8 {
+        0
+    }
     fn get_center_chunk(&self) -> &ProtoChunk {
         self.chunks.get(&self.center_pos).unwrap()
     }
@@ -395,28 +400,13 @@ impl crate::generation::proto_chunk::GenerationCache for TestGridCache {
     fn get_fluid_and_fluid_state(
         &self,
         pos: &pumpkin_util::math::vector3::Vector3<i32>,
-    ) -> (pumpkin_data::fluid::Fluid, pumpkin_data::fluid::FluidState) {
-        use pumpkin_data::fluid::Fluid;
-        let id = crate::generation::proto_chunk::GenerationCache::get_block_state(self, pos);
-        let Some(fluid) = Fluid::from_state_id(id) else {
-            let fluid = if id.is_waterlogged()
-                || matches!(
-                    id.to_block_id(),
-                    pumpkin_data::BlockId::KELP
-                        | pumpkin_data::BlockId::KELP_PLANT
-                        | pumpkin_data::BlockId::SEAGRASS
-                        | pumpkin_data::BlockId::TALL_SEAGRASS
-                        | pumpkin_data::BlockId::BUBBLE_COLUMN
-                ) {
-                Fluid::WATER
-            } else {
-                Fluid::EMPTY
-            };
-            let state = fluid.states[0].clone();
-            return (fluid, state);
-        };
-        let state = fluid.states[0].clone();
-        (fluid.clone(), state)
+    ) -> (
+        &'static pumpkin_data::fluid::Fluid,
+        pumpkin_data::fluid::FluidState,
+    ) {
+        pumpkin_data::fluid::Fluid::fluid_state_of(
+            crate::generation::proto_chunk::GenerationCache::get_block_state(self, pos),
+        )
     }
     fn set_block_state(
         &mut self,
@@ -749,65 +739,4 @@ fn end_stage_parity_hashes() {
     let stages: Vec<ChunkStageDump> =
         include_json!("../../../../../assets/tests/end_stage_hashes.json");
     verify_stage_parity(0, &stages);
-}
-
-#[test]
-fn surface_builder_preserves_tree_features_across_border() {
-    let seed = Seed(0);
-    let world_gen = get_world_gen(seed, Dimension::OVERWORLD, false, Vec::new(), String::new());
-    let WorldGenerator::Noise(generator) = &*world_gen else {
-        unreachable!()
-    };
-
-    let mut chunk = ProtoChunk::new(0, 0, &world_gen);
-    chunk.step_to_biomes(generator);
-    chunk.set_structure_starts(generator);
-    chunk.set_structure_references(generator);
-    chunk.step_to_noise(generator);
-    // Simulate an adjacent chunk placing a tree that crosses into (x=15, z=15)
-    let test_x = 15;
-    let test_z = 15;
-    let ground_y = chunk.top_block_height_exclusive(test_x, test_z);
-    let log_y = ground_y + 2;
-    let leaf_y = ground_y + 3;
-
-    chunk.set_block_state(
-        test_x,
-        log_y,
-        test_z,
-        pumpkin_data::Block::OAK_LOG.default_state,
-    );
-    chunk.set_block_state(
-        test_x,
-        leaf_y,
-        test_z,
-        pumpkin_data::Block::OAK_LEAVES.default_state,
-    );
-
-    // Run build_surface
-    let center_surface_biomes = surface_biomes(&world_gen, 0, 0);
-    chunk.step_to_surface(generator, &center_surface_biomes);
-
-    // Assert that oak leaves and log were NOT overwritten with grass or dirt
-    let state_leaf = chunk
-        .get_block_state(&pumpkin_util::math::vector3::Vector3::new(
-            test_x, leaf_y, test_z,
-        ))
-        .to_state();
-    let state_log = chunk
-        .get_block_state(&pumpkin_util::math::vector3::Vector3::new(
-            test_x, log_y, test_z,
-        ))
-        .to_state();
-
-    assert_eq!(
-        state_leaf.id,
-        pumpkin_data::Block::OAK_LEAVES.default_state.id,
-        "Surface builder must not replace tree canopy with grass!"
-    );
-    assert_eq!(
-        state_log.id,
-        pumpkin_data::Block::OAK_LOG.default_state.id,
-        "Surface builder must not replace tree trunk with dirt!"
-    );
 }

@@ -5,6 +5,7 @@ use crate::entity::ai::target_match::{SearchArea, TargetMatch};
 use crate::entity::ai::target_predicate::TargetPredicate;
 use crate::entity::mob::Mob;
 use crate::entity::predicate::EntityPredicate;
+use pumpkin_data::data_component_impl::MobVisibilityImpl;
 use pumpkin_data::entity::EntityType;
 use rand::RngExt;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -129,9 +130,6 @@ impl LookAtEntityGoal {
         target_match: TargetMatch,
         range: f32,
     ) -> TargetPredicate {
-        // Vanilla targets with `TargetingConditions.forNonCombat()`, which keeps the line of
-        // sight check and scales the range by the target's visibility percent (an invisible
-        // target is only found within the 2 block floor).
         let mut target_predicate = TargetPredicate::create_non_attackable();
         target_predicate.base_max_distance = f64::from(range);
         if target_match.is_player() {
@@ -152,8 +150,12 @@ impl Goal for LookAtEntityGoal {
         let looks_at_players = self.target_match.is_player();
         Some(GoalReach {
             entities: if looks_at_players { 0.0 } else { range },
-            // The targeting test bounds candidates by `range` and its visibility percent.
-            players: if looks_at_players { range } else { 0.0 },
+            // The player search is unbounded, only the visibility-scaled range limits it.
+            players: if looks_at_players {
+                range * f64::from(MobVisibilityImpl::MAX_VISIBILITY)
+            } else {
+                0.0
+            },
             links: self
                 .target
                 .as_ref()
@@ -311,88 +313,6 @@ mod tests {
         assert!(
             !goal.should_continue(looker.as_ref()),
             "the cleared target was kept"
-        );
-        world.level.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_invisible_target_is_only_found_within_two_blocks()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let spawn = |x: f64| {
-            CowEntity::new(Entity::new(
-                world.clone(),
-                Vector3::new(x, 64.0, 0.5),
-                &EntityType::COW,
-            ))
-        };
-        let looker = spawn(0.5);
-        let far = spawn(4.5);
-        far.get_entity().set_invisible(true);
-        let near = spawn(1.5);
-        near.get_entity().set_invisible(true);
-        let mob: Arc<dyn Mob> = looker.clone();
-        // Vanilla's visibility percent shrinks the range down to the 2 block floor.
-        let mut predicate = LookAtEntityGoal::create_target_predicate(
-            Arc::downgrade(&mob),
-            TargetMatch::Type(&EntityType::COW),
-            6.0,
-        );
-        // A bare test world has no loaded chunks, so the sight check cannot be exercised here.
-        predicate.respects_visibility = false;
-
-        let tester: &dyn EntityBase = looker.as_ref();
-        assert!(
-            !predicate.test(&world, Some(tester), far.as_ref()),
-            "the invisible target was accepted beyond the 2 block floor"
-        );
-        assert!(
-            predicate.test(&world, Some(tester), near.as_ref()),
-            "the invisible target was rejected up close"
-        );
-        world.level.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn look_forward_targets_the_mobs_own_eye_height() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let spawn = |x: f64, y: f64| {
-            CowEntity::new(Entity::new(
-                world.clone(),
-                Vector3::new(x, y, 0.5),
-                &EntityType::COW,
-            ))
-        };
-        let looker = spawn(0.5, 64.0);
-        // The target sits far above the looker: with look_forward the goal must use
-        // the looker's own eye height instead of the target's eye height.
-        let target = spawn(4.5, 70.0);
-        let mob: Arc<dyn Mob> = looker.clone();
-        let slot = Arc::new(LookTargetSlot::default());
-        let mut goal =
-            LookAtEntityGoal::new(Arc::downgrade(&mob), &EntityType::PLAYER, 6.0, 1.0, true)
-                .with_target_slot(slot.clone());
-
-        slot.set_target(Some(target));
-        assert!(goal.can_start(looker.as_ref()));
-        goal.start(looker.as_ref());
-        goal.tick(looker.as_ref());
-        let wanted_y = looker
-            .get_mob_entity()
-            .look_control
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .wanted_position()
-            .map(|pos| pos.y);
-        let own_eye_y = looker.get_entity().get_eye_y();
-        assert!(
-            wanted_y.is_some_and(|y| (y - own_eye_y).abs() < 1e-9),
-            "look_forward did not use the mob's own eye height"
         );
         world.level.shutdown().await;
         Ok(())

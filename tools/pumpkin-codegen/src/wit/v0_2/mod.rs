@@ -6,7 +6,7 @@ pub mod data_component;
 pub mod enchantment;
 pub mod entity_status;
 pub mod entity_type;
-pub mod event;
+//pub mod event;
 pub mod game_event;
 pub mod game_rules;
 pub mod java_packet;
@@ -25,7 +25,7 @@ use std::{
 };
 
 pub const WIT_OUT_DIR: &str = "../../crates/pumpkin-plugin-wit/v0.2";
-pub const MAPPING_OUT_DIR: &str = "../../crates/pumpkin-wasm-host-v0_2/src";
+pub const MAPPING_OUT_DIR: &str = "../../crates/pumpkin-wasm-host/src";
 
 pub fn main() {
     fs::create_dir_all(WIT_OUT_DIR).expect("Failed to create WIT output directory");
@@ -65,9 +65,6 @@ pub fn main() {
 
     let mapping_path = Path::new(MAPPING_OUT_DIR).join("generated_packets.rs");
     fs::write(&mapping_path, mapping).expect("Failed to write packet mapping");
-
-    println!("Generating core and WASM v0.2 event bindings from WIT");
-    event::generate();
 }
 
 fn write_generated_wit(new_code: &str, out_file: &str) {

@@ -1,9 +1,8 @@
 use pumpkin_data::recipes::RecipeCategoryTypes;
 use pumpkin_protocol::codec::recipe::{
     DynamicRecipe, OwnedBrewingRecipe, OwnedCookingRecipe, OwnedCookingRecipeType,
-    OwnedCraftingRecipe, OwnedPotionIngredient, OwnedRecipeIngredient, OwnedRecipeResult,
-    OwnedSmithingTransformRecipe, OwnedSmithingTrimRecipe, OwnedSpecialCraftingRecipe,
-    OwnedStonecutterRecipe,
+    OwnedCraftingRecipe, OwnedRecipeIngredient, OwnedRecipeResult, OwnedSmithingTransformRecipe,
+    OwnedSmithingTrimRecipe, OwnedSpecialCraftingRecipe, OwnedStonecutterRecipe,
 };
 use serde_json::Value;
 
@@ -27,20 +26,11 @@ pub fn parse_recipe(namespace: &str, name: &str, json_str: &str) -> Option<Dynam
             parse_smithing_transform(recipe_id, &value).map(DynamicRecipe::SmithingTransform)
         }
         "smithing_trim" => parse_smithing_trim(recipe_id, &value).map(DynamicRecipe::SmithingTrim),
-        // Vanilla registers exactly these crafting_special_* serializers; an unknown type
-        // is rejected by RecipeSerializers. CustomRecipe.category() is always MISC and its
-        // codec has no category field.
-        "crafting_special_bookcloning"
-        | "crafting_special_mapextending"
-        | "crafting_special_firework_rocket"
-        | "crafting_special_firework_star"
-        | "crafting_special_firework_star_fade"
-        | "crafting_special_bannerduplicate"
-        | "crafting_special_shielddecoration"
-        | "crafting_special_repairitem" => {
+        s if s.starts_with("crafting_special_") => {
+            let category = parse_category(value.get("category"));
             Some(DynamicRecipe::SpecialCrafting(OwnedSpecialCraftingRecipe {
                 recipe_id,
-                category: RecipeCategoryTypes::Misc,
+                category,
             }))
         }
         "smelting" => parse_cooking(recipe_id, &value, 200)
@@ -66,22 +56,25 @@ fn normalize_id(id: &str) -> String {
 
 fn parse_ingredient(value: &Value) -> Option<OwnedRecipeIngredient> {
     match value {
-        Value::String(s) => s.strip_prefix('#').map_or_else(
-            || Some(OwnedRecipeIngredient::Simple(normalize_id(s))),
-            |tag| Some(OwnedRecipeIngredient::Tagged(normalize_id(tag))),
-        ),
-        // Vanilla `Ingredient.CODEC` is a `HolderSetCodec` over `Item.CODEC`, which is a plain id
-        // string. Objects such as `{"item": ..}` or `{"tag": ..}` are not valid ingredients.
+        Value::String(s) => Some(OwnedRecipeIngredient::Simple(normalize_id(s))),
+        Value::Object(map) => map
+            .get("tag")
+            .and_then(Value::as_str)
+            .map(|tag| OwnedRecipeIngredient::Tagged(normalize_id(tag)))
+            .or_else(|| {
+                map.get("item")
+                    .and_then(Value::as_str)
+                    .map(|item| OwnedRecipeIngredient::Simple(normalize_id(item)))
+            }),
         Value::Array(arr) => {
-            // Vanilla HolderSetCodec list entries are Item ids only (`#tag` belongs at the top level).
-            // A tag or any other shape fails the whole ingredient instead of silently narrowing it.
-            let ids = arr
-                .iter()
-                .map(|item| match item {
-                    Value::String(s) if !s.starts_with('#') => Some(normalize_id(s)),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
+            let mut ids = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    ids.push(normalize_id(s));
+                } else if let Some(obj_item) = item.get("item").and_then(Value::as_str) {
+                    ids.push(normalize_id(obj_item));
+                }
+            }
             if ids.is_empty() {
                 None
             } else {
@@ -99,21 +92,15 @@ fn parse_result(value: &Value) -> Option<OwnedRecipeResult> {
             count: 1,
         }),
         Value::Object(map) => {
-            // Vanilla `ItemStackTemplate.MAP_CODEC` reads only `id`; `item` is not an alias.
-            let id = map.get("id").and_then(Value::as_str)?;
-            // Vanilla `ItemStackTemplate` uses `intRange(1, 99).optionalFieldOf("count", 1)`:
-            // an absent count defaults to 1, but a present non-integer or out-of-range count
-            // rejects the recipe rather than being silently defaulted.
-            let count = match map.get("count") {
-                None => 1u8,
-                Some(value) => {
-                    let count = value.as_u64()?;
-                    if !(1..=99).contains(&count) {
-                        return None;
-                    }
-                    count as u8
-                }
-            };
+            let id = map
+                .get("id")
+                .or_else(|| map.get("item"))
+                .and_then(Value::as_str)?;
+            let count = map
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .min(99) as u8;
             Some(OwnedRecipeResult {
                 item_id: normalize_id(id),
                 count,
@@ -123,32 +110,18 @@ fn parse_result(value: &Value) -> Option<OwnedRecipeResult> {
     }
 }
 
-// Vanilla `CraftingBookCategory.CODEC` is a `StringRepresentable` codec: only exact
-// serialized names are accepted, and `category` defaults to MISC when absent.
-fn parse_crafting_category(value: Option<&Value>) -> Option<RecipeCategoryTypes> {
-    let Some(val) = value else {
-        return Some(RecipeCategoryTypes::Misc);
+fn parse_category(value: Option<&Value>) -> RecipeCategoryTypes {
+    let Some(val) = value.and_then(Value::as_str) else {
+        return RecipeCategoryTypes::Misc;
     };
-    Some(match val.as_str()? {
-        "building" => RecipeCategoryTypes::Building,
-        "redstone" => RecipeCategoryTypes::Restone,
+    match val.to_ascii_lowercase().as_str() {
         "equipment" => RecipeCategoryTypes::Equipment,
-        "misc" => RecipeCategoryTypes::Misc,
-        _ => return None,
-    })
-}
-
-// Vanilla `CookingBookCategory.CODEC`: separate strict enum, absent defaults to MISC.
-fn parse_cooking_category(value: Option<&Value>) -> Option<RecipeCategoryTypes> {
-    let Some(val) = value else {
-        return Some(RecipeCategoryTypes::Misc);
-    };
-    Some(match val.as_str()? {
+        "building" => RecipeCategoryTypes::Building,
+        "redstone" | "restone" => RecipeCategoryTypes::Restone,
         "food" => RecipeCategoryTypes::Food,
         "blocks" => RecipeCategoryTypes::Blocks,
-        "misc" => RecipeCategoryTypes::Misc,
-        _ => return None,
-    })
+        _ => RecipeCategoryTypes::Misc,
+    }
 }
 
 /// Vanilla `ShapedRecipePattern.MAX_SIZE`.
@@ -197,35 +170,13 @@ fn parse_shaped(recipe_id: String, value: &Value) -> Option<OwnedCraftingRecipe>
     let key_map = value.get("key")?.as_object()?;
     let mut key = Vec::new();
     for (k, v) in key_map {
-        // Vanilla's key symbol codec accepts exactly one character and reserves ' '.
-        let mut chars = k.chars();
-        let ch = chars.next()?;
-        if chars.next().is_some() || ch == ' ' {
-            return None;
-        }
+        let ch = k.chars().next()?;
         let ingredient = parse_ingredient(v)?;
         key.push((ch, ingredient));
     }
-    // Vanilla rejects patterns referencing a symbol missing from the key, and keys defining
-    // symbols that the pattern never uses.
-    for ch in pattern
-        .iter()
-        .flat_map(|row| row.chars())
-        .filter(|c| *c != ' ')
-    {
-        if !key.iter().any(|(symbol, _)| *symbol == ch) {
-            return None;
-        }
-    }
-    if !key
-        .iter()
-        .all(|(symbol, _)| pattern.iter().any(|row| row.chars().any(|c| c == *symbol)))
-    {
-        return None;
-    }
 
     let result = parse_result(value.get("result")?)?;
-    let category = parse_crafting_category(value.get("category"))?;
+    let category = parse_category(value.get("category"));
     let group = value
         .get("group")
         .and_then(Value::as_str)
@@ -254,7 +205,7 @@ fn parse_shapeless(recipe_id: String, value: &Value) -> Option<OwnedCraftingReci
     }
 
     let result = parse_result(value.get("result")?)?;
-    let category = parse_crafting_category(value.get("category"))?;
+    let category = parse_category(value.get("category"));
     let group = value
         .get("group")
         .and_then(Value::as_str)
@@ -276,27 +227,19 @@ fn parse_cooking(
 ) -> Option<OwnedCookingRecipe> {
     let ingredient = parse_ingredient(value.get("ingredient")?)?;
     let result = parse_result(value.get("result")?)?;
-    let category = parse_cooking_category(value.get("category"))?;
+    let category = parse_category(value.get("category"));
     let group = value
         .get("group")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    // Vanilla `Codec.INT`/`Codec.FLOAT` reject out-of-range numbers. Checked casts avoid
-    // silently wrapping an oversized cookingtime or overflowing experience to infinity.
-    let cooking_time = match value.get("cookingtime") {
-        Some(t) => i32::try_from(t.as_i64()?).ok()?,
-        None => default_cooking_time,
-    };
-    let experience = match value.get("experience") {
-        Some(e) => {
-            let experience = e.as_f64()? as f32;
-            if !experience.is_finite() {
-                return None;
-            }
-            experience
-        }
-        None => 0.0,
-    };
+    let cooking_time = value
+        .get("cookingtime")
+        .and_then(Value::as_i64)
+        .map_or(default_cooking_time, |t| t as i32);
+    let experience = value
+        .get("experience")
+        .and_then(Value::as_f64)
+        .map_or(0.0, |e| e as f32);
 
     Some(OwnedCookingRecipe {
         recipe_id,
@@ -309,87 +252,48 @@ fn parse_cooking(
     })
 }
 
-// A potion holder set may be a single id, a list of ids, or a tag reference.
-fn normalize_potion_id(id: &str) -> String {
-    match id.strip_prefix('#') {
-        Some(rest) if rest.contains(':') => id.to_string(),
-        Some(rest) => format!("#minecraft:{rest}"),
-        None => normalize_id(id),
-    }
-}
-
-// A tag entry in a potion holder set keeps its leading hash so it is not mistaken for an id.
-fn normalize_potion_tag(tag: &str) -> String {
-    normalize_potion_id(&format!("#{}", tag.strip_prefix('#').unwrap_or(tag)))
-}
-
-// Vanilla PotionIngredient is an Ingredient plus an optional PotionsPredicate.
-fn parse_potion_ingredient(value: &Value) -> Option<OwnedPotionIngredient> {
-    let ingredient = parse_ingredient(value.get("item")?)?;
-    let mut potions = Vec::new();
-    if let Some(contents) = value.get("potion_contents")
-        && let Some(ids) = contents.get("potions")
-    {
-        match ids {
-            Value::String(s) => potions.push(normalize_potion_id(s)),
-            Value::Array(arr) => {
-                for id in arr {
-                    if let Some(s) = id.as_str() {
-                        potions.push(normalize_potion_id(s));
-                    } else {
-                        let tag = id.get("tag").and_then(Value::as_str)?;
-                        potions.push(normalize_potion_tag(tag));
-                    }
-                }
-            }
-            Value::Object(map) => {
-                potions.push(normalize_potion_tag(
-                    map.get("tag").and_then(Value::as_str)?,
-                ));
-            }
-            _ => return None,
-        }
-    }
-    Some(OwnedPotionIngredient {
-        ingredient,
-        potions,
-    })
-}
-
 fn parse_brewing(recipe_id: String, value: &Value) -> Option<OwnedBrewingRecipe> {
-    let input = parse_potion_ingredient(value.get("input")?)?;
-    let reagent = parse_potion_ingredient(value.get("reagent")?)?;
-    let output_value = value.get("output")?;
-    let output = parse_result(output_value)?;
-    let output_potion = output_value
+    let input = value.get("input")?;
+    let input_item = normalize_id(input.get("item")?.as_str()?);
+    let input_potion = input
+        .get("potion_contents")
+        .and_then(|pc| pc.get("potions").or_else(|| pc.get("potion")))
+        .and_then(Value::as_str)
+        .map(normalize_id);
+
+    let reagent = normalize_id(value.get("reagent")?.get("item")?.as_str()?);
+
+    let output = value.get("output")?;
+    let output_item = normalize_id(output.get("id").or_else(|| output.get("item"))?.as_str()?);
+    let output_potion = output
         .get("components")
         .and_then(|c| c.get("minecraft:potion_contents"))
         .and_then(|pc| pc.get("potion"))
         .and_then(Value::as_str)
-        .map(normalize_potion_id);
+        .map(normalize_id);
 
     Some(OwnedBrewingRecipe {
         recipe_id,
-        input,
+        input_item,
+        input_potion,
         reagent,
-        output,
+        output_item,
         output_potion,
     })
 }
 
 fn parse_transmute(recipe_id: String, value: &Value) -> Option<OwnedCraftingRecipe> {
-    let category = parse_crafting_category(value.get("category"))?;
+    let category = parse_category(value.get("category"));
     let group = value
         .get("group")
         .and_then(Value::as_str)
         .map(ToString::to_string);
     let input = parse_ingredient(value.get("input")?)?;
     let material = parse_ingredient(value.get("material")?)?;
-    // Vanilla's transmute codec requires a result; an invalid one invalidates the recipe.
-    // Intentionally skipped: `minecraft:map_cloning` ships `"result": {}`, which vanilla maps
-    // through its special-recipe path (copy the input map). Pumpkin has no such variant yet,
-    // so it stays unregistered and the existing crafting behaviour is kept.
-    let result = parse_result(value.get("result")?)?;
+    let result = parse_result(value.get("result")?).unwrap_or(OwnedRecipeResult {
+        item_id: "minecraft:filled_map".to_string(),
+        count: 1,
+    });
     Some(OwnedCraftingRecipe::Shapeless {
         recipe_id: Some(recipe_id),
         category,
@@ -400,7 +304,7 @@ fn parse_transmute(recipe_id: String, value: &Value) -> Option<OwnedCraftingReci
 }
 
 fn parse_dye(recipe_id: String, value: &Value) -> Option<OwnedCraftingRecipe> {
-    let category = parse_crafting_category(value.get("category"))?;
+    let category = parse_category(value.get("category"));
     let group = value
         .get("group")
         .and_then(Value::as_str)
@@ -418,7 +322,7 @@ fn parse_dye(recipe_id: String, value: &Value) -> Option<OwnedCraftingRecipe> {
 }
 
 fn parse_decorated_pot(recipe_id: String, value: &Value) -> Option<OwnedCraftingRecipe> {
-    let category = parse_crafting_category(value.get("category"))?;
+    let category = parse_category(value.get("category"));
     let group = value
         .get("group")
         .and_then(Value::as_str)
@@ -440,7 +344,7 @@ fn parse_decorated_pot(recipe_id: String, value: &Value) -> Option<OwnedCrafting
 }
 
 fn parse_imbue(recipe_id: String, value: &Value) -> Option<OwnedCraftingRecipe> {
-    let category = parse_crafting_category(value.get("category"))?;
+    let category = parse_category(value.get("category"));
     let group = value
         .get("group")
         .and_then(Value::as_str)
@@ -564,52 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn shaped_pattern_validates_the_key_like_vanilla() {
-        let missing_symbol = r##"{
-            "type": "minecraft:crafting_shaped",
-            "pattern": ["X"],
-            "key": {"#": "minecraft:stick"},
-            "result": {"id": "minecraft:stick"}
-        }"##;
-        assert!(parse_recipe("test", "missing_symbol", missing_symbol).is_none());
-
-        let unused_symbol = r##"{
-            "type": "minecraft:crafting_shaped",
-            "pattern": ["#"],
-            "key": {"#": "minecraft:stick", "X": "minecraft:diamond"},
-            "result": {"id": "minecraft:stick"}
-        }"##;
-        assert!(parse_recipe("test", "unused_symbol", unused_symbol).is_none());
-
-        let multi_char_key = r#"{
-            "type": "minecraft:crafting_shaped",
-            "pattern": ["X"],
-            "key": {"XY": "minecraft:stick"},
-            "result": {"id": "minecraft:stick"}
-        }"#;
-        assert!(parse_recipe("test", "multi_char_key", multi_char_key).is_none());
-
-        let space_key = r#"{
-            "type": "minecraft:crafting_shaped",
-            "pattern": ["X"],
-            "key": {" ": "minecraft:stick"},
-            "result": {"id": "minecraft:stick"}
-        }"#;
-        assert!(parse_recipe("test", "space_key", space_key).is_none());
-    }
-
-    #[test]
-    fn transmute_recipe_requires_a_result() {
-        let json = r#"{
-            "type": "minecraft:crafting_transmute",
-            "input": "minecraft:filled_map",
-            "material": "minecraft:map",
-            "result": {}
-        }"#;
-        assert!(parse_recipe("test", "map_cloning", json).is_none());
-    }
-
-    #[test]
     fn parse_shapeless_recipe() {
         let json = r#"{
             "type": "minecraft:crafting_shapeless",
@@ -691,225 +549,19 @@ mod tests {
         }"#;
 
         let parsed = parse_recipe("minecraft", "brewing/potion_water_nether_wart", json);
-        assert!(matches!(&parsed, Some(DynamicRecipe::Brewing(_))));
+        assert!(parsed.is_some());
         if let Some(DynamicRecipe::Brewing(brewing)) = parsed {
             assert_eq!(
                 brewing.recipe_id,
                 "minecraft:brewing/potion_water_nether_wart"
             );
-            assert!(matches!(
-                brewing.input.ingredient,
-                OwnedRecipeIngredient::Simple(ref id) if id.as_str() == "minecraft:potion"
-            ));
-            assert_eq!(brewing.input.potions, vec!["minecraft:water".to_string()]);
-            assert!(matches!(
-                brewing.reagent.ingredient,
-                OwnedRecipeIngredient::Simple(ref id) if id.as_str() == "minecraft:nether_wart"
-            ));
-            assert!(brewing.reagent.potions.is_empty());
-            assert_eq!(brewing.output.item_id, "minecraft:potion");
+            assert_eq!(brewing.input_item, "minecraft:potion");
+            assert_eq!(brewing.input_potion.as_deref(), Some("minecraft:water"));
+            assert_eq!(brewing.reagent, "minecraft:nether_wart");
+            assert_eq!(brewing.output_item, "minecraft:potion");
             assert_eq!(brewing.output_potion.as_deref(), Some("minecraft:awkward"));
+        } else {
+            panic!("Expected brewing recipe");
         }
-    }
-
-    #[test]
-    fn brewing_potion_holder_set_is_kept_as_a_list() {
-        let json = r#"{
-            "type": "minecraft:brewing",
-            "input": {
-                "item": "minecraft:potion",
-                "potion_contents": { "potions": ["minecraft:water", "minecraft:awkward"] }
-            },
-            "reagent": { "item": "minecraft:nether_wart" },
-            "output": {
-                "id": "minecraft:potion",
-                "components": { "minecraft:potion_contents": { "potion": "minecraft:strength" } }
-            }
-        }"#;
-        let parsed = parse_recipe("minecraft", "brewing/multi", json);
-        assert!(matches!(&parsed, Some(DynamicRecipe::Brewing(_))));
-        if let Some(DynamicRecipe::Brewing(brewing)) = parsed {
-            assert_eq!(
-                brewing.input.potions,
-                vec![
-                    "minecraft:water".to_string(),
-                    "minecraft:awkward".to_string()
-                ]
-            );
-            assert_eq!(brewing.output_potion.as_deref(), Some("minecraft:strength"));
-        }
-    }
-
-    #[test]
-    fn result_count_must_be_within_one_to_ninety_nine() {
-        let ok = parse_result(&serde_json::json!({"id": "minecraft:stick", "count": 99}));
-        assert_eq!(ok.map(|r| r.count), Some(99));
-        assert!(parse_result(&serde_json::json!({"id": "minecraft:stick", "count": 0})).is_none());
-        assert!(
-            parse_result(&serde_json::json!({"id": "minecraft:stick", "count": 100})).is_none()
-        );
-    }
-
-    #[test]
-    fn result_count_must_be_an_integer() {
-        // Vanilla `intRange` rejects a present count that is not a non-negative integer;
-        // the old `as_u64().unwrap_or(1)` silently turned these into a count of 1.
-        assert!(parse_result(&serde_json::json!({"id": "minecraft:stick", "count": -1})).is_none());
-        assert!(
-            parse_result(&serde_json::json!({"id": "minecraft:stick", "count": 2.5})).is_none()
-        );
-        assert!(
-            parse_result(&serde_json::json!({"id": "minecraft:stick", "count": "2"})).is_none()
-        );
-        assert_eq!(
-            parse_result(&serde_json::json!({"id": "minecraft:stick"})).map(|r| r.count),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn cooking_time_and_experience_use_checked_conversion() {
-        let recipe = |cookingtime: &str, experience: &str| {
-            format!(
-                r#"{{
-                    "type": "minecraft:smelting",
-                    "ingredient": "minecraft:raw_iron",
-                    "result": {{"id": "minecraft:iron_ingot"}},
-                    "cookingtime": {cookingtime},
-                    "experience": {experience}
-                }}"#
-            )
-        };
-
-        // In-range values still parse.
-        let ok = recipe("200", "0.7");
-        assert!(parse_recipe("test", "ok", &ok).is_some());
-
-        // A cookingtime outside i32 range is rejected instead of wrapping.
-        let too_big = recipe("2147483648", "0.0");
-        assert!(parse_recipe("test", "too_big", &too_big).is_none());
-        let too_small = recipe("-2147483649", "0.0");
-        assert!(parse_recipe("test", "too_small", &too_small).is_none());
-
-        // A finite f64 that overflows to an infinite f32 is rejected.
-        let overflow = recipe("200", "1e100");
-        assert!(parse_recipe("test", "overflow", &overflow).is_none());
-    }
-
-    #[test]
-    fn category_codecs_are_strict_and_separate() {
-        use serde_json::json;
-
-        assert!(matches!(
-            parse_crafting_category(None),
-            Some(RecipeCategoryTypes::Misc)
-        ));
-        assert!(matches!(
-            parse_crafting_category(Some(&json!("building"))),
-            Some(RecipeCategoryTypes::Building)
-        ));
-        assert!(matches!(
-            parse_crafting_category(Some(&json!("redstone"))),
-            Some(RecipeCategoryTypes::Restone)
-        ));
-        assert!(matches!(
-            parse_crafting_category(Some(&json!("equipment"))),
-            Some(RecipeCategoryTypes::Equipment)
-        ));
-        assert!(matches!(
-            parse_crafting_category(Some(&json!("misc"))),
-            Some(RecipeCategoryTypes::Misc)
-        ));
-        // The old "restone" typo, wrong case, cross-enum values and non-strings are rejected.
-        assert!(parse_crafting_category(Some(&json!("restone"))).is_none());
-        assert!(parse_crafting_category(Some(&json!("Building"))).is_none());
-        assert!(parse_crafting_category(Some(&json!("food"))).is_none());
-        assert!(parse_crafting_category(Some(&json!(123))).is_none());
-
-        assert!(matches!(
-            parse_cooking_category(Some(&json!("food"))),
-            Some(RecipeCategoryTypes::Food)
-        ));
-        assert!(matches!(
-            parse_cooking_category(Some(&json!("blocks"))),
-            Some(RecipeCategoryTypes::Blocks)
-        ));
-        assert!(matches!(
-            parse_cooking_category(Some(&json!("misc"))),
-            Some(RecipeCategoryTypes::Misc)
-        ));
-        assert!(parse_cooking_category(Some(&json!("equipment"))).is_none());
-        assert!(parse_cooking_category(Some(&json!("Building"))).is_none());
-    }
-
-    #[test]
-    fn invalid_category_rejects_the_recipe() {
-        let smelting = r#"{
-            "type": "minecraft:smelting",
-            "category": "equipment",
-            "ingredient": "minecraft:raw_iron",
-            "result": {"id": "minecraft:iron_ingot"}
-        }"#;
-        assert!(parse_recipe("test", "bad_smelting_category", smelting).is_none());
-
-        let shaped = r#"{
-            "type": "minecraft:crafting_shaped",
-            "category": "restone",
-            "pattern": ["X"],
-            "key": {"X": "minecraft:stick"},
-            "result": {"id": "minecraft:stick"}
-        }"#;
-        assert!(parse_recipe("test", "bad_shaped_category", shaped).is_none());
-    }
-
-    #[test]
-    fn crafting_special_rejects_unregistered_suffixes() {
-        let unknown = r#"{"type": "minecraft:crafting_special_bogus"}"#;
-        assert!(parse_recipe("test", "bogus", unknown).is_none());
-
-        let known = r#"{"type": "minecraft:crafting_special_bookcloning"}"#;
-        assert!(matches!(
-            parse_recipe("test", "book_cloning", known),
-            Some(DynamicRecipe::SpecialCrafting(_))
-        ));
-    }
-}
-
-#[cfg(test)]
-mod ingredient_codec_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn ingredient_objects_are_rejected() {
-        assert!(parse_ingredient(&json!({"item": "minecraft:stick"})).is_none());
-        assert!(
-            parse_ingredient(&json!({"item": "minecraft:stick", "tag": "minecraft:planks"}))
-                .is_none()
-        );
-        assert!(parse_ingredient(&json!({"tag": "minecraft:planks"})).is_none());
-    }
-
-    #[test]
-    fn ingredient_list_with_tag_entry_is_rejected() {
-        // Vanilla HolderSetCodec list elements are Item ids only, so a mixed tag list fails as a whole.
-        assert!(
-            parse_ingredient(&json!(["minecraft:stick", {"item": "minecraft:planks"}])).is_none()
-        );
-        assert!(parse_ingredient(&json!(["minecraft:stick", "#minecraft:planks"])).is_none());
-        assert!(parse_ingredient(&json!(["minecraft:stick", "minecraft:bowl"])).is_some());
-    }
-
-    #[test]
-    fn result_requires_id_field() {
-        assert!(parse_result(&json!({"item": "minecraft:stick"})).is_none());
-        assert!(parse_result(&json!({"id": "minecraft:stick"})).is_some());
-    }
-
-    #[test]
-    fn ingredient_string_tag_is_tagged() {
-        use serde_json::json;
-        let parsed = parse_ingredient(&json!("#minecraft:planks"));
-        assert!(matches!(parsed, Some(OwnedRecipeIngredient::Tagged(_))));
     }
 }

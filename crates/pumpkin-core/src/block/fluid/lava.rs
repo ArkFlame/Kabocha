@@ -6,12 +6,13 @@ use crate::{
         fluid::FluidBehaviour,
     },
     entity::EntityBase,
-    plugin::api::events::block::block_form::BlockFormEvent,
     world::World,
 };
+use pumpkin_data::fluid::FlowingFluidProperties;
 use pumpkin_data::{
     Block, BlockDirection, BlockState, BlockStateId,
-    fluid::{Falling, Fluid, FluidProperties, Level},
+    damage::DamageType,
+    fluid::{Falling, Fluid, Level},
     tag::{self, Taggable},
     world::WorldEvent,
 };
@@ -19,7 +20,6 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;
-type FlowingFluidProperties = pumpkin_data::fluid::FlowingWaterLikeFluidProperties;
 
 pub struct FlowingLava;
 
@@ -30,6 +30,33 @@ impl FluidMetadata for FlowingLava {
 }
 
 impl FlowingLava {
+    fn can_spread_fire_around(world: &Arc<World>, pos: &BlockPos) -> bool {
+        let spread_radius = world
+            .level_info
+            .load()
+            .game_rules
+            .fire_spread_radius_around_player;
+
+        if spread_radius == -1 {
+            return true;
+        }
+        if spread_radius <= 0 {
+            return false;
+        }
+
+        let target = Vector3::new(f64::from(pos.0.x), f64::from(pos.0.y), f64::from(pos.0.z));
+        let max_distance_sq = (spread_radius as f64).powi(2);
+        world.players.load().iter().any(|player| {
+            !player.is_spectator()
+                && player
+                    .get_entity()
+                    .pos
+                    .load()
+                    .squared_distance_to_vec(&target)
+                    < max_distance_sq
+        })
+    }
+
     fn is_flammable(world: &Arc<World>, pos: &BlockPos) -> bool {
         world
             .get_block_state_if_loaded(pos)
@@ -66,21 +93,7 @@ impl FlowingLava {
         world.set_block_state(fire_pos, fire_state_id, BlockFlags::NOTIFY_ALL);
     }
 
-    /// Turns the fluid at `block_pos` into `block`, unless a plugin cancels the
-    /// `BlockFormEvent` first. Used by every lava/water conversion (cobble, obsidian,
-    /// stone, basalt) so a plugin can gate all of them the same way.
-    fn form_block(world: &Arc<World>, block_pos: &BlockPos, block: &'static Block) {
-        let expected = Block::from_state_id(world.get_block_state_id(block_pos));
-        let mut event = BlockFormEvent::new(*block_pos, block);
-        if !world.fire_block_event(block_pos, expected, &mut event) {
-            return;
-        }
-
-        world.set_block_state(block_pos, block.default_state.id, BlockFlags::NOTIFY_ALL);
-        world.sync_world_event(WorldEvent::LavaFizz, *block_pos, 0);
-    }
-
-    pub(crate) fn receive_neighbor_fluids(world: &Arc<World>, block_pos: &BlockPos) -> bool {
+    fn receive_neighbor_fluids(world: &Arc<World>, block_pos: &BlockPos) -> bool {
         // Logic to determine if we should replace the fluid with any of (cobble, obsidian, stone, etc.)
         let below_is_soul_soil = world
             .get_block(&block_pos.offset(BlockDirection::Down.to_offset()))
@@ -102,15 +115,33 @@ impl FlowingLava {
                 .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
             {
                 let block = if is_still {
-                    &Block::OBSIDIAN
+                    Block::OBSIDIAN
                 } else {
-                    &Block::COBBLESTONE
+                    Block::COBBLESTONE
                 };
-                Self::form_block(world, block_pos, block);
+                world.set_block_state(block_pos, block.default_state.id, BlockFlags::NOTIFY_ALL);
+                world.sync_world_event(WorldEvent::LavaFizz, *block_pos, 0);
                 return false;
             }
             if below_is_soul_soil && world.get_block(&neighbor_pos) == &Block::BLUE_ICE {
-                Self::form_block(world, block_pos, &Block::BASALT);
+                if let Some(server) = world.server.upgrade() {
+                    let mut event =
+                        crate::plugin::api::events::block::block_form::BlockFormEvent::new(
+                            world.clone(),
+                            *block_pos,
+                            &Block::BASALT,
+                        );
+                    event = server.plugin_manager.fire_blocking(&server, event);
+                    if event.cancelled {
+                        return false;
+                    }
+                }
+                world.set_block_state(
+                    block_pos,
+                    Block::BASALT.default_state.id,
+                    BlockFlags::NOTIFY_ALL,
+                );
+                world.sync_world_event(WorldEvent::LavaFizz, *block_pos, 0);
                 return false;
             }
         }
@@ -118,19 +149,11 @@ impl FlowingLava {
     }
 }
 
-const LAVA_FLOW_SPEED_NETHER: u32 = 10;
-const LAVA_FLOW_SPEED_SLOW: u32 = 30;
-
-/// Vanilla `LavaFluid.getSlopeFindDistance`: 4 in ultrawarm dimensions, 2 otherwise.
-const fn lava_slope_find_distance(fast_lava: bool) -> i32 {
-    if fast_lava { 4 } else { 2 }
-}
-
 impl FluidBehaviour for FlowingLava {
     fn placed(
         &self,
         world: &Arc<World>,
-        fluid: &Fluid,
+        fluid: &'static Fluid,
         state_id: BlockStateId,
         block_pos: &BlockPos,
         old_state_id: BlockStateId,
@@ -142,19 +165,14 @@ impl FluidBehaviour for FlowingLava {
         }
     }
 
-    fn on_scheduled_tick(&self, world: &Arc<World>, _fluid: &Fluid, block_pos: &BlockPos) {
-        // Vanilla runs the neighbor fluid scan on every tick, so lava touching water
-        // turns into cobblestone/obsidian instead of flowing on top of it.
-        if !Self::receive_neighbor_fluids(world, block_pos) {
-            return;
-        }
-        Self.on_scheduled_tick_internal(world, &Fluid::FLOWING_LAVA, block_pos);
+    fn on_scheduled_tick(&self, world: &Arc<World>, _fluid: &'static Fluid, block_pos: &BlockPos) {
+        self.on_scheduled_tick_internal(world, self.fluid(), block_pos);
     }
 
     fn on_neighbor_update(
         &self,
         world: &Arc<World>,
-        fluid: &Fluid,
+        fluid: &'static Fluid,
         block_pos: &BlockPos,
         _notify: bool,
     ) {
@@ -166,12 +184,16 @@ impl FluidBehaviour for FlowingLava {
 
     fn on_entity_collision(&self, entity: &dyn EntityBase) {
         let base_entity = entity.get_entity();
-        base_entity.lava_ignite(entity);
-        base_entity.lava_hurt(entity);
+        if !base_entity.is_fire_immune() {
+            entity.set_on_fire_for(15.0);
+
+            // Also apply lava damage
+            base_entity.damage(entity, 4.0, DamageType::LAVA);
+        }
     }
 
-    fn random_tick(&self, _fluid: &Fluid, world: &Arc<World>, block_pos: &BlockPos) {
-        if !FireBlock::can_spread_fire_around(world, block_pos) {
+    fn random_tick(&self, _fluid: &'static Fluid, world: &Arc<World>, block_pos: &BlockPos) {
+        if !Self::can_spread_fire_around(world, block_pos) {
             return;
         }
 
@@ -226,21 +248,8 @@ impl FluidBehaviour for FlowingLava {
 }
 
 impl FlowingFluid for FlowingLava {
-    fn get_level_decrease_per_block(&self, world: &World) -> i32 {
-        if world.dimension.fast_lava { 1 } else { 2 }
-    }
-
-    fn get_flow_speed(&self, world: &World) -> u32 {
-        // EnvironmentAttributes.FAST_LAVA
-        if world.dimension.fast_lava {
-            LAVA_FLOW_SPEED_NETHER
-        } else {
-            LAVA_FLOW_SPEED_SLOW
-        }
-    }
-
-    fn get_max_flow_distance(&self, world: &World) -> i32 {
-        lava_slope_find_distance(world.dimension.fast_lava)
+    fn fluid(&self) -> &'static Fluid {
+        &Fluid::FLOWING_LAVA
     }
 
     /// Determines if lava can convert to source blocks based on game rules.
@@ -251,31 +260,20 @@ impl FlowingFluid for FlowingLava {
     fn spread_to(
         &self,
         world: &Arc<World>,
-        fluid: &Fluid,
-        from_pos: &BlockPos,
+        fluid: &'static Fluid,
         pos: &BlockPos,
-        state_id: BlockStateId,
+        new_props: FlowingFluidProperties,
     ) {
-        let new_props = FlowingFluidProperties::from_state_id(state_id, fluid);
         let current_state_id = world.get_block_state_id(pos);
         let block = Block::from_state_id(current_state_id);
 
-        let target_is_water = world
-            .get_fluid(pos)
-            .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER);
-
         if new_props.level == Level::L8 && new_props.falling == Falling::True {
             // Stone creation when lava meets water
-            if target_is_water {
-                Self::form_block(world, pos, &Block::STONE);
+            if block == &Block::WATER {
+                world.set_block_state(pos, Block::STONE.default_state.id, BlockFlags::NOTIFY_ALL);
+                world.sync_world_event(WorldEvent::LavaFizz, *pos, 0);
                 return;
             }
-        }
-
-        // Vanilla `LavaFluid#canPassThrough` refuses water: the lava block itself turns
-        // into cobblestone/obsidian in `receive_neighbor_fluids` instead of replacing it.
-        if target_is_water {
-            return;
         }
 
         // Don't flow into waterlogged blocks
@@ -284,17 +282,6 @@ impl FlowingFluid for FlowingLava {
         }
 
         // Delegate quiescence, replacement and scheduling to the shared helper
-        self.apply_spread(world, fluid, from_pos, pos, state_id, new_props);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::lava_slope_find_distance;
-
-    #[test]
-    fn lava_slope_find_distance_matches_vanilla_per_dimension() {
-        assert_eq!(lava_slope_find_distance(false), 2);
-        assert_eq!(lava_slope_find_distance(true), 4);
+        self.apply_spread(world, fluid, pos, new_props);
     }
 }

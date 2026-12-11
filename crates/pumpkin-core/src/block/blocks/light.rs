@@ -15,7 +15,7 @@ pub struct LightBlock;
 impl BlockBehaviour for LightBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = LightLikeProperties::default(args.block);
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
 
@@ -46,7 +46,7 @@ impl BlockBehaviour for LightBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

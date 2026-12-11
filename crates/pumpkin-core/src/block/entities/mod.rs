@@ -1,16 +1,11 @@
 use std::{any::Any, sync::Arc};
 
-use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{Block, block_properties::BLOCK_ENTITY_TYPES};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
 
-use crate::entity::experience_orb::ExperienceOrbEntity;
 use crate::world::World;
-use crate::world::game_event::GameEventContext;
 use pumpkin_data::BlockStateId;
 use pumpkin_inventory::Inventory;
 
@@ -82,32 +77,6 @@ pub trait BlockEntity: Any + Send + Sync {
     fn resource_location(&self) -> &'static str;
     fn get_position(&self) -> BlockPos;
 
-    /// Blocks within which a game event reaches this block entity, vanilla
-    /// `VibrationSystem.Listener`. `None` for block entities that never listen.
-    fn game_event_radius(&self) -> Option<i32> {
-        None
-    }
-
-    /// Called for every game event within [`Self::game_event_radius`], vanilla
-    /// `VibrationSystem.Listener.handleGameEvent`.
-    fn on_game_event(
-        &self,
-        _world: &Arc<World>,
-        _event: GameEvent,
-        _context: &GameEventContext<'_>,
-        _source_position: Vector3<f64>,
-    ) {
-    }
-
-    /// Atomically takes the pending loot-table key and seed from this block entity.
-    ///
-    /// Returns `Some((key, seed))` if a deferred loot table was set, clearing it in the
-    /// process. Returns `None` for entities that do not support loot tables, or if the
-    /// loot has already been generated.
-    fn take_loot_table(&self) -> Option<(String, i64)> {
-        None
-    }
-
     /// Clears the pending loot-table key and runs `generate` with it and the seed.
     /// Implementations reserve the one-time unpack under the loot lock, release both chest locks
     /// before generation, then place into still-empty slots.
@@ -146,23 +115,9 @@ pub trait BlockEntity: Any + Send + Sync {
             .unwrap_or(0) as u32
     }
 
-    /// Obtain the block entity's own NBT for persistence.
+    /// Obtain NBT data for sending to the client in `ChunkData`
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         None
-    }
-
-    /// Returns the tag sent to clients for this block entity, given its saved tag.
-    ///
-    /// This mirrors vanilla's `getUpdateTag`. Container contents only reach the
-    /// client when a window opens, so containers override this with an empty tag.
-    fn client_update_tag(&self, saved: NbtCompound) -> NbtCompound {
-        saved
-    }
-
-    /// Obtain NBT for the block entity update packet sent when the block entity changes, or `None`
-    /// when the client must not receive one (vanilla's `getUpdatePacket` returning null).
-    fn update_packet_nbt(&self) -> Option<NbtCompound> {
-        self.chunk_data_nbt().map(|nbt| self.client_update_tag(nbt))
     }
 
     /// Obtain block actor NBT for fields Bedrock does not include in its block state.
@@ -213,17 +168,7 @@ pub trait BlockEntity: Any + Send + Sync {
     /// applied to a live block entity in a world.
     fn on_nbt_loaded(&self, _world: &Arc<World>, _previous: Option<&dyn BlockEntity>) {}
 
-    /// Runs before the block entity is removed, like vanilla `preRemoveSideEffects`. Drops
-    /// belong here: by the time `BlockBehaviour::broken` runs, the entity is already gone.
     fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
-        if let Some(experience) = self.clone().to_experience_container() {
-            // Vanilla `getRecipesToAwardAndPopExperience` spawns one orb per used recipe.
-            for xp in experience.extract_experience() {
-                if xp > 0 {
-                    ExperienceOrbEntity::spawn(world, position.to_f64(), xp as u32);
-                }
-            }
-        }
         if let Some(inventory) = self.get_inventory() {
             world.scatter_inventory(position, &inventory);
         }
@@ -260,6 +205,33 @@ pub trait BlockEntity: Any + Send + Sync {
     fn to_experience_container(self: Arc<Self>) -> Option<Arc<dyn ExperienceContainer>> {
         None
     }
+}
+
+pub(crate) fn has_unsaved_changes(entity: &dyn BlockEntity, saved: &NbtCompound) -> bool {
+    if entity.is_dirty() {
+        return true;
+    }
+
+    // Compare timers only at save boundaries to keep timer-only ticks off the dirty flush path.
+    let entity = entity.as_any();
+    entity
+        .downcast_ref::<furnace::FurnaceBlockEntity>()
+        .is_some_and(|furnace| furnace.cooking_timers_changed(saved))
+        || entity
+            .downcast_ref::<blasting_furnace::BlastingFurnaceBlockEntity>()
+            .is_some_and(|furnace| furnace.cooking_timers_changed(saved))
+        || entity
+            .downcast_ref::<smoker::SmokerBlockEntity>()
+            .is_some_and(|furnace| furnace.cooking_timers_changed(saved))
+        || entity
+            .downcast_ref::<jukebox::JukeboxBlockEntity>()
+            .is_some_and(|jukebox| jukebox.playback_position_changed(saved))
+        || entity
+            .downcast_ref::<hopper::HopperBlockEntity>()
+            .is_some_and(|hopper| hopper.cooldown_changed(saved))
+        || entity
+            .downcast_ref::<mob_spawner::MobSpawnerBlockEntity>()
+            .is_some_and(|spawner| spawner.delay_changed(saved))
 }
 
 /// Shared `BaseContainerBlockEntity` / `BeaconBlockEntity` `CustomName` + `lock` state (`26.3`).
@@ -406,18 +378,9 @@ pub fn block_entity_from_generic<T: BlockEntity>(nbt: &NbtCompound) -> T {
 #[allow(clippy::too_many_lines)]
 pub fn block_entity_from_nbt(nbt: &NbtCompound) -> Option<Arc<dyn BlockEntity>> {
     let id = nbt.get_string("id")?;
-    // Vanilla reads the id as an identifier, so `chest` means `minecraft:chest`.
-    let namespaced;
-    let id = if id.contains(':') {
-        id
-    } else {
-        namespaced = format!("minecraft:{id}");
-        namespaced.as_str()
-    };
-    // Vanilla `NbtHelper.toBlockPos` reads missing coordinates as 0.
-    let x = nbt.get_int("x").unwrap_or(0);
-    let y = nbt.get_int("y").unwrap_or(0);
-    let z = nbt.get_int("z").unwrap_or(0);
+    let x = nbt.get_int("x")?;
+    let y = nbt.get_int("y")?;
+    let z = nbt.get_int("z")?;
     let pos = BlockPos::new(x, y, z);
     match id {
         barrel::BarrelBlockEntity::ID => {
@@ -557,40 +520,13 @@ pub fn block_entity_from_nbt(nbt: &NbtCompound) -> Option<Arc<dyn BlockEntity>> 
         potent_sulfur::PotentSulfurBlockEntity::ID => Some(Arc::new(
             potent_sulfur::PotentSulfurBlockEntity::from_nbt(nbt, pos),
         )),
-        _ => {
-            // Vanilla `BlockEntity.loadStatic` warns before dropping the record.
-            tracing::warn!(id, ?pos, "Skipping block entity with unknown id");
-            None
-        }
+        _ => None,
     }
-}
-
-/// Name of the block entity Pumpkin keeps for `block`, without namespace. Vanilla 26.3 has no
-/// bed block entity, but Bedrock clients and older Java clients still get their beds from it.
-#[must_use]
-pub fn block_entity_name(block: &Block) -> Option<&'static str> {
-    if block.has_tag(&tag::Block::MINECRAFT_BEDS) || block == &Block::STRAW_BED {
-        return Some("bed");
-    }
-    BLOCK_ENTITY_TYPES
-        .get(block.default_state.block_entity_type as usize)
-        .copied()
-}
-
-/// Whether `block` owns a block entity with `id`, which may omit the `minecraft:` namespace.
-#[must_use]
-pub fn block_owns_block_entity(block: &Block, id: &str) -> bool {
-    block_entity_name(block) == Some(id.strip_prefix("minecraft:").unwrap_or(id))
 }
 
 #[must_use]
 pub fn has_block_block_entity(block: &Block) -> bool {
-    // Vanilla `PistonBlock.isMovable` checks the block state's block entity type,
-    // not the block name: `oak_sign`, `white_banner` and `white_shulker_box` all
-    // declare a block entity even though none of them is named after its type.
-    BLOCK_ENTITY_TYPES
-        .get(block.default_state.block_entity_type as usize)
-        .is_some()
+    BLOCK_ENTITY_TYPES.contains(&block.name)
 }
 
 #[must_use]
@@ -599,8 +535,7 @@ pub fn create_block_entity_for_state(
     position: BlockPos,
 ) -> Option<Arc<dyn BlockEntity>> {
     use pumpkin_data::BlockState;
-    use pumpkin_data::FacingExt;
-    use pumpkin_data::block_properties::{MovingPistonLikeProperties, StructureblockMode};
+    use pumpkin_data::block_properties::StructureblockMode;
 
     let state = BlockState::from_id(state_id);
     if state.block_entity_type == u16::MAX {
@@ -621,23 +556,6 @@ pub fn create_block_entity_for_state(
             true,
             block == &Block::CHAIN_COMMAND_BLOCK,
         ))),
-        "piston" if block == &Block::MOVING_PISTON => {
-            // Vanilla's PistonMovingBlockEntity(pos, state) reads FACING from the state;
-            // the empty-NBT fallback would otherwise leave it facing Down.
-            let facing = MovingPistonLikeProperties::from_state_id(state_id)
-                .facing
-                .to_block_direction();
-            Some(Arc::new(piston::PistonBlockEntity {
-                position,
-                pushed_block_state: Block::AIR.default_state,
-                facing,
-                current_progress: 0.0.into(),
-                last_progress: 0.0.into(),
-                last_ticked: 0.into(),
-                extending: false,
-                source: false,
-            }))
-        }
         _ => create_block_entity(state.block_entity_type, position),
     }
 }
@@ -754,113 +672,12 @@ pub fn create_block_entity(
 
 #[cfg(test)]
 mod test {
-    use super::{
-        BlockEntity, barrel::BarrelBlockEntity, blasting_furnace::BlastingFurnaceBlockEntity,
-        block_entity_from_nbt, block_owns_block_entity, brewing_stand::BrewingStandBlockEntity,
-        chest::ChestBlockEntity, crafter::CrafterBlockEntity,
-        daylight_detector::DaylightDetectorBlockEntity, dispenser::DispenserBlockEntity,
-        dropper::DropperBlockEntity, furnace::FurnaceBlockEntity, has_block_block_entity,
-        hopper::HopperBlockEntity, shulker_box::ShulkerBoxBlockEntity, sign::SignBlockEntity,
-        smoker::SmokerBlockEntity, trapped_chest::TrappedChestBlockEntity,
-    };
-    use pumpkin_data::{Block, item::Item, item_stack::ItemStack};
+    use super::{BlockEntity, block_entity_from_nbt, furnace::FurnaceBlockEntity};
+    use pumpkin_data::{item::Item, item_stack::ItemStack};
     use pumpkin_inventory::Inventory;
     use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_util::math::position::BlockPos;
     use std::sync::Arc;
-
-    #[test]
-    fn container_update_tags_are_empty() {
-        let position = BlockPos::new(0, 0, 0);
-        let mut saved = NbtCompound::new();
-        saved.put_string("CustomName", "stored".to_string());
-
-        let containers: [Arc<dyn BlockEntity>; 12] = [
-            Arc::new(ChestBlockEntity::new(position)),
-            Arc::new(TrappedChestBlockEntity::new(position)),
-            Arc::new(BarrelBlockEntity::new(position)),
-            Arc::new(ShulkerBoxBlockEntity::new(position)),
-            Arc::new(DispenserBlockEntity::new(position)),
-            Arc::new(DropperBlockEntity::new(position)),
-            Arc::new(HopperBlockEntity::new(position)),
-            Arc::new(FurnaceBlockEntity::new(position)),
-            Arc::new(BlastingFurnaceBlockEntity::new(position)),
-            Arc::new(SmokerBlockEntity::new(position)),
-            Arc::new(BrewingStandBlockEntity::new(position)),
-            Arc::new(CrafterBlockEntity::new(position)),
-        ];
-        for container in containers {
-            assert!(
-                container.client_update_tag(saved.clone()).is_empty(),
-                "{} must not send its saved contents",
-                container.resource_location()
-            );
-        }
-
-        let sign = SignBlockEntity::empty(position);
-        assert_eq!(sign.client_update_tag(saved.clone()), saved);
-    }
-
-    #[test]
-    fn block_entity_ids_without_a_namespace_load() {
-        let mut nbt = NbtCompound::new();
-        nbt.put_string("id", "chest".to_string());
-        nbt.put_int("x", 0);
-        nbt.put_int("y", 64);
-        nbt.put_int("z", 0);
-
-        let entity = block_entity_from_nbt(&nbt).map(|entity| entity.resource_location());
-        assert_eq!(entity, Some("minecraft:chest"));
-    }
-
-    /// Vanilla `PistonBlock.isMovable` asks the block state for a block entity
-    /// type, so a sign or banner is immovable even though its name is not the
-    /// type name "sign"/"banner".
-    #[test]
-    fn block_entities_are_found_through_the_block_state() {
-        for block in [&Block::OAK_SIGN, &Block::WHITE_BANNER, &Block::CHEST] {
-            assert!(
-                has_block_block_entity(block),
-                "{} declares a block entity type",
-                block.name
-            );
-        }
-        for block in [&Block::STONE, &Block::OAK_PLANKS] {
-            assert!(
-                !has_block_block_entity(block),
-                "{} must stay piston-movable",
-                block.name
-            );
-        }
-    }
-
-    /// Vanilla `NbtHelper.toBlockPos` reads missing coordinates as 0, so NBT
-    /// without x/y/z must still produce an entity instead of dropping it.
-    #[test]
-    fn block_entity_without_coordinates_loads_at_the_origin() {
-        let mut nbt = NbtCompound::new();
-        nbt.put_string("id", "chest".to_string());
-
-        let position = block_entity_from_nbt(&nbt).map(|entity| entity.get_position());
-        assert_eq!(position, Some(BlockPos::new(0, 0, 0)));
-    }
-
-    #[test]
-    fn a_block_entity_is_only_ticked_against_its_own_block() {
-        let detector = DaylightDetectorBlockEntity::new(BlockPos::new(0, 0, 0));
-        let id = detector.resource_location();
-
-        assert!(block_owns_block_entity(&Block::DAYLIGHT_DETECTOR, id));
-        // Air is what a `fill` over the detector leaves behind, and ticking against it
-        // used to read air as daylight detector properties and panic.
-        for block in [&Block::AIR, &Block::STONE, &Block::CHEST] {
-            assert!(
-                !block_owns_block_entity(block, id),
-                "{} should not tick a daylight detector",
-                block.name
-            );
-        }
-    }
 
     /// A loaded block entity is serialized back into its chunk with
     /// `write_internal`, so whatever it holds has to survive that round trip or
@@ -885,24 +702,5 @@ mod test {
             assert_eq!(stack.get_item().id, Item::DIAMOND.id);
             assert_eq!(stack.item_count, 5);
         }
-    }
-
-    /// A fresh moving-piston entity must take FACING from the block state;
-    /// the empty-NBT fallback always reports Down.
-    #[test]
-    fn moving_piston_state_supplies_the_facing() {
-        use pumpkin_data::block_properties::MovingPistonLikeProperties;
-
-        let mut props = MovingPistonLikeProperties::default(&Block::MOVING_PISTON);
-        props.facing = pumpkin_data::BlockDirection::Up.to_facing();
-        let state_id = props.to_state_id(&Block::MOVING_PISTON);
-
-        let entity = super::create_block_entity_for_state(state_id, BlockPos::new(0, 0, 0));
-        let facing = entity.and_then(|e| {
-            e.as_any()
-                .downcast_ref::<super::piston::PistonBlockEntity>()
-                .map(|p| p.facing)
-        });
-        assert_eq!(facing, Some(pumpkin_data::BlockDirection::Up));
     }
 }

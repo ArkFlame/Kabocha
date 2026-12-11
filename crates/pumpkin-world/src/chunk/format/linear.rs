@@ -23,6 +23,10 @@ const VALID_GRID_SIZES: &[u8] = &[1, 2, 4, 8, 16, 32];
 /// tradeoff for most worlds.
 const DEFAULT_GRID_SIZE: u8 = 2;
 
+/// Upper bound on all decompressed buckets of one region (512 MiB) to guard
+/// against corrupt or crafted files. An open region keeps all of it in memory.
+const MAX_DECOMPRESSED_REGION_BYTES: usize = 512 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Superblock  (26 bytes)
 // ---------------------------------------------------------------------------
@@ -344,21 +348,6 @@ impl LinearV2File {
         CHUNK_COUNT / Self::bucket_count(grid_size)
     }
 
-    /// Decompresses one bucket, within its chunks' limit and what is left of the region budget.
-    fn decompress_bucket(
-        compressed: &[u8],
-        grid_size: u8,
-        region_budget: &mut usize,
-    ) -> Result<Vec<u8>, ChunkReadingError> {
-        let max = super::MAX_DECOMPRESSED_CHUNK_SIZE
-            .saturating_mul(Self::chunks_per_bucket(grid_size))
-            .min(*region_budget);
-        let decompressed = zrip::decompress_with_limit(compressed, max)
-            .map_err(|_| ChunkReadingError::RegionIsInvalid)?;
-        *region_budget -= decompressed.len();
-        Ok(decompressed)
-    }
-
     /// Build the decompressed byte stream for bucket `bucket_idx`.
     fn serialise_bucket(&self, bucket_idx: usize) -> Vec<u8> {
         let cpb = Self::chunks_per_bucket(self.grid_size);
@@ -453,7 +442,7 @@ impl LinearV2File {
         let mut timestamps = vec![0u64; CHUNK_COUNT].into_boxed_slice();
         let mut chunks_data: Box<[Option<Bytes>]> = vec![None; CHUNK_COUNT].into_boxed_slice();
         let mut buckets = vec![None; bucket_count];
-        let mut region_budget = super::MAX_DECOMPRESSED_REGION_SIZE;
+        let mut decompressed_budget = MAX_DECOMPRESSED_REGION_BYTES;
 
         for (bucket_idx, entry) in bucket_entries.iter().enumerate() {
             let compressed_size = entry.size as usize;
@@ -481,8 +470,9 @@ impl LinearV2File {
                 continue;
             }
 
-            let decompressed =
-                Self::decompress_bucket(&buf[..compressed_size], grid_size, &mut region_budget)?;
+            let decompressed = zrip::decompress_with_limit(compressed_slice, decompressed_budget)
+                .map_err(|_| ChunkReadingError::RegionIsInvalid)?;
+            decompressed_budget -= decompressed.len();
             buf.advance(compressed_size);
 
             let mut bucket_buf: Bytes = decompressed.into();
@@ -491,15 +481,6 @@ impl LinearV2File {
             for local in 0..cpb {
                 let chunk_index = Self::global_chunk_index(bucket_idx, local, grid_size);
                 let record = BucketChunkEntry::read_from(&mut bucket_buf)?;
-                if record
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data.len() > super::MAX_DECOMPRESSED_CHUNK_SIZE)
-                {
-                    return Err(ChunkReadingError::IoError(std::io::Error::other(
-                        "chunk exceeds the maximum decompressed size",
-                    )));
-                }
                 timestamps[chunk_index] = record.timestamp;
                 chunks_data[chunk_index] = record.data;
             }

@@ -78,12 +78,12 @@ impl GlassBottleItem {
 }
 
 impl ItemBehaviour for GlassBottleItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: pumpkin_util::Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, pumpkin_util::Hand::Right);
     }
 
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         _item: &Item,
         player: &Player,
@@ -180,11 +180,11 @@ impl ItemBehaviour for GlassBottleItem {
         location: BlockPos,
         _face: BlockDirection,
         _cursor_pos: Vector3<f32>,
-        block: &Block,
+        _block: &Block,
         _server: &Server,
     ) -> BlockActionResult {
         let world = player.world();
-        let state_id = world.get_block_state_id(&location);
+        let (block, state_id) = world.get_block_and_state_id(&location);
 
         if block.id != BlockId::WATER && !block.is_waterlogged(state_id) {
             return BlockActionResult::Pass;

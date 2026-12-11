@@ -2,8 +2,7 @@ use crate::entity::projectile::owner::ProjectileOwner;
 use std::sync::RwLock;
 
 use crate::entity::projectile::splash_potion::{
-    extinguish_fire_if_water_potion, hurt_water_sensitive_entities, rehydrate_axolotls_around,
-    stack_hurts_water_sensitive,
+    affect_entities_around, extinguish_fire_if_water_potion, rehydrate_axolotls_around,
 };
 use crate::{
     entity::{Entity, EntityBase, projectile::ThrownItemEntity},
@@ -102,10 +101,6 @@ impl EntityBase for LingeringPotionEntity {
         self
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single hit handler mirrors vanilla ThrownPotion.onHit"
-    )]
     fn on_hit(&self, hit: crate::entity::projectile::ProjectileHit) {
         let world = self.get_entity().world.load();
         let hit_pos = hit.hit_pos();
@@ -122,10 +117,8 @@ impl EntityBase for LingeringPotionEntity {
 
         let effects = crate::item::potion::PotionContents::read_potion_effects(&stack);
 
-        // Water-sensitive potions hurt mobs even when they carry no effects.
-        if stack_hurts_water_sensitive(&stack) {
-            hurt_water_sensitive_entities(&world, self, &self.thrown);
-        }
+        let owner = self.thrown.owner.get(&world);
+        affect_entities_around(self, &world, &stack, owner.as_deref());
         let search_box = self.get_entity().bounding_box.load().expand(4.0, 2.0, 4.0);
         rehydrate_axolotls_around(&world, &stack, &search_box);
 
@@ -200,7 +193,7 @@ impl EntityBase for LingeringPotionEntity {
                 block_pos,
                 stack.item.registry_key.to_string(),
             );
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return;
             }

@@ -2,6 +2,7 @@ use pumpkin_data::tag::Taggable;
 use std::sync::{Arc, Weak};
 
 use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
@@ -14,12 +15,17 @@ use crate::entity::{
     ai::goal::{
         bow_attack::BowAttackGoal, flee_sun::FleeSunGoal, look_around::RandomLookAroundGoal,
         look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal,
-        restrict_sun::RestrictSunGoal, revenge::RevengeGoal, swim::SwimGoal,
-        wander_around::WanderAroundGoal,
+        restrict_sun::RestrictSunGoal, revenge::RevengeGoal, wander_around::WanderAroundGoal,
     },
     ai::target_match::TargetMatch,
-    mob::{Mob, MobEntity},
+    mob::{
+        Mob, MobEntity,
+        equipment::{RegionalDifficulty, roll_halloween_head},
+        spawn::SpawnGroupData,
+    },
+    projectile::arrow::ArrowEntity,
 };
+use crate::world::World;
 
 pub mod bogged;
 pub mod parched;
@@ -27,10 +33,6 @@ pub mod parched;
 pub mod skeleton;
 pub mod stray;
 pub mod wither;
-
-/// Vanilla `AbstractSkeleton` bow attack interval, 20 on hard.
-const SKELETON_ATTACK_INTERVAL: i32 = 40;
-const SKELETON_HARD_ATTACK_INTERVAL: i32 = 20;
 
 const SKELETON_FLEES: &[Flee] = &[Flee::new(
     3,
@@ -46,17 +48,41 @@ const SKELETON_HUNTS: &[Hunt] = &[
     hunting::baby_turtles(3, true),
 ];
 
+const HARD_ATTACK_INTERVAL: i32 = 20;
+const NORMAL_ATTACK_INTERVAL: i32 = 40;
+const INCREASED_HARD_ATTACK_INTERVAL: i32 = 50;
+const INCREASED_NORMAL_ATTACK_INTERVAL: i32 = 70;
+
 pub struct SkeletonEntityBase {
     pub mob_entity: MobEntity,
 }
 
 impl SkeletonEntityBase {
     pub fn new(entity: Entity) -> Arc<Self> {
-        Self::with_hunts(entity, &[])
+        Self::build(entity, &[], HARD_ATTACK_INTERVAL, NORMAL_ATTACK_INTERVAL)
     }
 
     /// `extra` goes first, like vanilla subclasses adding targets before `super`.
     pub fn with_hunts(entity: Entity, extra: &[Hunt]) -> Arc<Self> {
+        Self::build(entity, extra, HARD_ATTACK_INTERVAL, NORMAL_ATTACK_INTERVAL)
+    }
+
+    /// Bogged and parched shoot slower (vanilla `INCREASED_*_ATTACK_INTERVAL`).
+    pub fn with_increased_attack_interval(entity: Entity) -> Arc<Self> {
+        Self::build(
+            entity,
+            &[],
+            INCREASED_HARD_ATTACK_INTERVAL,
+            INCREASED_NORMAL_ATTACK_INTERVAL,
+        )
+    }
+
+    fn build(
+        entity: Entity,
+        extra: &[Hunt],
+        hard_attack_interval: i32,
+        attack_interval: i32,
+    ) -> Arc<Self> {
         let mob_entity = MobEntity::new(entity);
         let mob = Self { mob_entity };
         let mob_arc = Arc::new(mob);
@@ -68,14 +94,18 @@ impl SkeletonEntityBase {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
             let target_selector = &mob_arc.mob_entity.target_selector;
 
-            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
             goal_selector.add_goal(2, Box::new(RestrictSunGoal::new()));
             goal_selector.add_goal(3, Box::new(FleeSunGoal::new(1.0)));
             fleeing::apply(goal_selector, SKELETON_FLEES);
             // Vanilla `reassessWeaponGoal`: the bow or the melee goal at 4, by the held weapon.
             goal_selector.add_goal(
                 4,
-                Box::new(BowAttackGoal::new(1.0, SKELETON_ATTACK_INTERVAL, 15.0)),
+                Box::new(BowAttackGoal::new(
+                    1.0,
+                    hard_attack_interval,
+                    attack_interval,
+                    15.0,
+                )),
             );
             goal_selector.add_goal(
                 4,
@@ -98,25 +128,39 @@ impl SkeletonEntityBase {
 
         mob_arc
     }
+}
 
-    /// Vanilla `AbstractSkeleton#populateDefaultEquipmentSlots`: a skeleton always spawns with a
-    /// bow in its main hand. Spawns that skip the registry roll still need it, so this is
-    /// idempotent and syncs the slot to nearby clients.
-    pub fn equip_default_bow(&self) {
-        let living = &self.mob_entity.living_entity;
-        let has_bow = living
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&EquipmentSlot::MAIN_HAND)
-            .item
-            .id
-            == Item::BOW.id;
-        if !has_bow {
-            self.mob_entity
-                .set_item_slot(&EquipmentSlot::MAIN_HAND, ItemStack::new(1, &Item::BOW));
-        }
+/// Vanilla `AbstractSkeleton.finalizeSpawn`.
+///
+/// Spawn equipment is rolled later by `equip_mob_on_spawn`. Its helmet replaces a Halloween
+/// head, which matches vanilla skipping the head roll when a helmet was rolled.
+pub fn finalize_skeleton_spawn<M: Mob + ?Sized>(
+    mob: &M,
+    world: &Arc<World>,
+    group_data: Option<SpawnGroupData>,
+) -> Option<SpawnGroupData> {
+    let group_data = mob.default_finalize_spawn(world, group_data);
+    roll_halloween_head(mob.get_mob_entity(), &mut mob.get_random());
+    group_data
+}
+
+/// The `getArrow` override of stray, bogged and parched: a vanilla `Arrow` (plain or tipped)
+/// gets an extra effect, a spectral arrow doesn't.
+pub fn arrow_with_effect(
+    arrow: ArrowEntity,
+    effect: &'static StatusEffect,
+    duration: i32,
+) -> ArrowEntity {
+    if arrow.entity.entity_type.id == EntityType::ARROW.id {
+        arrow.add_effect(effect, duration);
     }
+    arrow
+}
+
+/// Vanilla `AbstractSkeleton.canUseNonMeleeWeapon`.
+#[must_use]
+pub const fn can_use_non_melee_weapon(stack: &ItemStack) -> bool {
+    stack.item.id == Item::BOW.id
 }
 
 pub fn wants_to_pick_up<M: Mob + ?Sized>(mob: &M, stack: &ItemStack) -> bool {
@@ -131,27 +175,55 @@ impl Mob for SkeletonEntityBase {
         &self.mob_entity
     }
 
-    fn get_min_attack_interval(&self) -> Option<i32> {
-        let world = self.mob_entity.living_entity.entity.world.load();
-        Some(if world.level_info.load().difficulty == Difficulty::Hard {
-            SKELETON_HARD_ATTACK_INTERVAL
-        } else {
-            SKELETON_ATTACK_INTERVAL
-        })
-    }
-}
+    fn populate_default_equipment_slots(
+        &self,
+        _world: &Arc<World>,
+        difficulty: &RegionalDifficulty,
+    ) {
+        // Default armor slots (super.populateDefaultEquipmentSlots)
+        if rand::random::<f32>()
+            < MobEntity::MAX_WEARING_ARMOR_CHANCE * difficulty.special_multiplier
+        {
+            let mut armor_type = rand::random_range(0..3);
+            for _ in 1..=3 {
+                if rand::random::<f32>() < MobEntity::WEARING_ARMOR_UPGRADE_MATERIAL_CHANCE {
+                    armor_type += 1;
+                }
+            }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+            let partial_chance = if difficulty.base_difficulty == Difficulty::Hard {
+                0.1f32
+            } else {
+                0.25f32
+            };
 
-    #[test]
-    fn attack_interval_matches_vanilla() {
-        assert_eq!(SKELETON_ATTACK_INTERVAL, 40);
-    }
+            let living = &self.mob_entity.living_entity;
+            let mut equipment = living
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut first = true;
 
-    #[test]
-    fn hard_attack_interval_matches_vanilla() {
-        assert_eq!(SKELETON_HARD_ATTACK_INTERVAL, 20);
+            for slot in &MobEntity::EQUIPMENT_POPULATION_ORDER {
+                let current = equipment.get(slot);
+                if !first && rand::random::<f32>() < partial_chance {
+                    break;
+                }
+                first = false;
+                if current.is_empty()
+                    && let Some(item) = MobEntity::get_equipment_for_slot(slot, armor_type)
+                {
+                    equipment.put(slot, ItemStack::new(1, item));
+                }
+            }
+        }
+
+        // AbstractSkeleton sets BOW on MAIN_HAND
+        let living = &self.mob_entity.living_entity;
+        let mut equipment = living
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        equipment.put(&EquipmentSlot::MAIN_HAND, ItemStack::new(1, &Item::BOW));
     }
 }

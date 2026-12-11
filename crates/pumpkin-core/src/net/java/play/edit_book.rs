@@ -20,32 +20,15 @@ impl JavaClient {
             }
         }
 
-        // Vanilla `handleEditBook`: edits closer than 20 ticks apart kick, checked before the slot.
-        let now = player.tick_counter.load(Ordering::Relaxed);
-        if book_edited_too_quickly(player.last_book_tick.load(Ordering::Relaxed), now) {
-            self.try_kick(&TextComponent::text("Book edited too quickly!"));
-            return;
-        }
-        player.last_book_tick.store(now, Ordering::Relaxed);
-
-        // Vanilla `handleEditBook`: the packet slot must be a hotbar or off-hand slot that holds a writable book.
-        let Ok(slot) = usize::try_from(packet.slot.0) else {
-            return;
-        };
-        if !is_edit_book_slot(slot) {
-            return;
-        }
-        let book_stack = player.inventory().get_slot(slot);
-        if book_stack.item.id != Item::WRITABLE_BOOK.id {
+        let held_stack = player.inventory().held_item();
+        if held_stack.item.id != Item::WRITABLE_BOOK.id {
             return;
         }
 
         let mut pages: Vec<String> = packet.pages.iter().map(|p| (*p).to_string()).collect();
         let mut title = packet.title.map(std::string::ToString::to_string);
         let signing = title.is_some();
-        let Ok(event_slot) = u32::try_from(slot) else {
-            return;
-        };
+        let slot = player.inventory().get_selected_slot() as u32;
 
         if let Some(player_arc) = player.world().get_player_by_uuid(player.gameprofile.id)
             && let Some(server) = player.world().server.upgrade()
@@ -53,13 +36,13 @@ impl JavaClient {
             let mut event =
                 crate::plugin::api::events::player::player_edit_book::PlayerEditBookEvent {
                     player: player_arc,
-                    slot: event_slot,
+                    slot,
                     pages: pages.clone(),
                     title: title.clone(),
                     signing,
                     cancelled: false,
                 };
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return;
             }
@@ -79,9 +62,9 @@ impl JavaClient {
             written_book
                 .patch
                 .push((DataComponent::WrittenBookContent, Some(content.to_dyn())));
-            player.inventory().set_slot(slot, written_book);
+            player.inventory().set_held_item(written_book);
         } else {
-            let mut writable_book = book_stack;
+            let mut writable_book = held_stack;
             let content = WritableBookContentImpl { pages };
             writable_book
                 .patch
@@ -89,33 +72,8 @@ impl JavaClient {
             writable_book
                 .patch
                 .push((DataComponent::WritableBookContent, Some(content.to_dyn())));
-            player.inventory().set_slot(slot, writable_book);
+            player.inventory().set_held_item(writable_book);
         }
-    }
-}
-
-/// Vanilla `handleEditBook` kick threshold: a book edit is refused while fewer than this many ticks have passed.
-const BOOK_EDIT_COOLDOWN_TICKS: i32 = 20;
-
-/// Hotbar slots 0..=8 and the off-hand slot 40 are the only slots a client may edit a book from.
-const fn is_edit_book_slot(slot: usize) -> bool {
-    matches!(slot, 0..=8 | 40)
-}
-
-/// True when `now` is inside the cooldown after `last_edit_tick` (vanilla `lastBookTick + 20 > lastTick`).
-const fn book_edited_too_quickly(last_edit_tick: i32, now: i32) -> bool {
-    last_edit_tick.saturating_add(BOOK_EDIT_COOLDOWN_TICKS) > now
-}
-
-#[cfg(test)]
-mod cooldown_tests {
-    use super::book_edited_too_quickly;
-
-    #[test]
-    fn book_edit_cooldown_is_twenty_ticks() {
-        assert!(book_edited_too_quickly(100, 119));
-        assert!(!book_edited_too_quickly(100, 120));
-        assert!(!book_edited_too_quickly(0, i32::MAX));
     }
 }
 
@@ -166,16 +124,6 @@ mod tests {
     fn accepts_full_pages_of_ascii() {
         let page = "a".repeat(1024);
         assert_eq!(allowance(&page, 100), (102_400, 253_360));
-    }
-
-    #[test]
-    fn edit_book_only_accepts_hotbar_and_offhand_slots() {
-        assert!(is_edit_book_slot(0));
-        assert!(is_edit_book_slot(8));
-        assert!(is_edit_book_slot(40));
-        assert!(!is_edit_book_slot(9));
-        assert!(!is_edit_book_slot(39));
-        assert!(!is_edit_book_slot(41));
     }
 
     #[test]

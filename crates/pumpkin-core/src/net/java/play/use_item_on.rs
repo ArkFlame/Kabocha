@@ -1,6 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::item::registry::should_try_block_placement;
+use pumpkin_data::block_properties::BlockProperties;
 
 impl JavaClient {
     #[allow(clippy::too_many_lines)]
@@ -22,35 +23,8 @@ impl JavaClient {
         let mut should_try_decrement = false;
 
         if !player.can_interact_with_block_at(&position, 1.0) {
+            // TODO: maybe log?
             return Err(BlockPlacingError::BlockOutOfReach);
-        }
-
-        let world = player.get_entity().world.load_full();
-
-        // Vanilla only reaches the block use when the position is below the build limit, no
-        // teleport awaits client confirmation (`awaitingPositionFromClient == null`), and
-        // `ServerLevel.mayInteract` allows it (world border, spawn protection); anything else
-        // resyncs the block to the client and stops. Pumpkin tracks the pending teleport on
-        // `Player.awaiting_teleport` (set by `expect_teleport_confirm`, cleared on `SConfirmTeleport`).
-        let teleport_pending = player
-            .awaiting_teleport
-            .lock()
-            .is_ok_and(|awaiting| awaiting.is_some());
-        if position.0.y > world.get_top_y()
-            || position.0.y < world.get_bottom_y()
-            || teleport_pending
-            || !may_interact(player, &world, &position)
-        {
-            let state_id = world.get_block_state_id(&position);
-            player.try_send_client_packet(&CBlockUpdate::new(
-                position,
-                VarInt(i32::from(state_id.as_u16())),
-            ));
-            return Ok(());
-        }
-
-        if !is_within_block_center_limit(&cursor_pos) {
-            return Ok(());
         }
 
         let Ok(face) = BlockDirection::try_from(use_item_on.face.0) else {
@@ -61,14 +35,9 @@ impl JavaClient {
             return Err(BlockPlacingError::InvalidHand);
         };
 
-        // A vanilla client only sends this packet for a block it actually looked at, with the
-        // hit position clipped to that block. Dropping impossible hits keeps modified clients
-        // from placing blocks in mid air or with a rotation the client could not produce.
-        if world.get_block(&position) == &Block::AIR || !is_valid_hit_position(&cursor_pos) {
-            return Ok(());
-        }
-
         if player.gamemode.load() == GameMode::Spectator {
+            let entity = &player.get_entity();
+            let world = entity.world.load_full();
             let block = world.get_block(&position);
 
             let event = PlayerInteractEvent::new(
@@ -76,6 +45,8 @@ impl JavaClient {
                 InteractAction::RightClickBlock,
                 block,
                 Some(position),
+                Some(face),
+                hand,
             );
 
             send_cancellable_blocking! {{
@@ -108,7 +79,11 @@ impl JavaClient {
 
         let mut item = inventory.get_stack_in_hand(hand);
         let before = item.clone();
+        let item_id = item.item.id;
+        player.increment_stat(StatisticCategory::Used, item_id as i32, 1);
 
+        let entity = &player.get_entity();
+        let world = entity.world.load_full();
         let block = world.get_block(&position);
 
         let event = PlayerInteractEvent::new(
@@ -116,6 +91,8 @@ impl JavaClient {
             InteractAction::RightClickBlock,
             block,
             Some(position),
+            Some(face),
+            hand,
         );
 
         send_cancellable_blocking! {{
@@ -131,7 +108,11 @@ impl JavaClient {
             }
         }}
 
-        let equipment_slot = EquipmentSlot::from_hand(hand);
+        let equipment_slot = if matches!(hand, Hand::Right) {
+            EquipmentSlot::MAIN_HAND
+        } else {
+            EquipmentSlot::OFF_HAND
+        };
 
         let slot_index = if matches!(hand, Hand::Right) {
             inventory.get_selected_slot() as usize
@@ -166,6 +147,7 @@ impl JavaClient {
         }
 
         if item.is_empty() {
+            // TODO item cool down
             // If the hand is empty we stop here
             return Ok(());
         }
@@ -184,36 +166,23 @@ impl JavaClient {
         }
 
         if should_try_decrement {
-            server.item_registry.on_placed_as_block(&mut item, player);
-        }
-
-        // Vanilla awards the item-used statistic only once the item's own use
-        // (including a successful block placement) actually consumes the action;
-        // a plain block interaction or a cancelled use must not count.
-        if item_result.consumes_action() || should_try_decrement {
-            player.increment_stat(StatisticCategory::Used, i32::from(before.item.id), 1);
+            // TODO: Config
+            // Decrease block count
+            if player.gamemode.load() != GameMode::Creative {
+                item.decrement(1);
+            }
         }
 
         if item_result.consumes_action() || !item.are_equal(&before) {
             trigger_item_used_on_block_advancement(player, &world, &position, block, &before);
         }
 
-        // The client predicts the placement, so undo it when the server refuses.
-        if matches!(item_result, BlockActionResult::Fail) {
-            player.reset_block_change(position);
-            player.reset_block_change(position.offset(face.to_offset()));
-            player.sync_hand_slot(slot_index, item.clone());
-        }
-
         if matches!(item_result, BlockActionResult::SuccessServer) {
             player.swing_hand(hand, true);
         }
 
-        sync_used_hand_item(player, hand, slot_index, &before, item.clone());
+        sync_used_hand_item(player, hand, slot_index, &before, item);
 
-        // Vanilla does not re-run Item#use here: Item#useOn defaults to PASS and the client
-        // sends a separate ServerboundUseItemPacket (handled by handle_use_item). A fallback
-        // here would double-fire items such as ender pearls.
         Ok(())
     }
 
@@ -300,19 +269,6 @@ impl JavaClient {
     }
 }
 
-/// Vanilla `ServerLevel.mayInteract`: a position is usable when it lies inside the
-/// world border and outside spawn protection.
-fn may_interact(player: &Player, world: &World, position: &BlockPos) -> bool {
-    let x = f64::from(position.0.x);
-    let z = f64::from(position.0.z);
-    // A poisoned border lock must not block play, so fall back to "inside".
-    let inside_border = world
-        .worldborder
-        .lock()
-        .is_ok_and(|border| border.is_within_bounds(x, z, 0.0));
-    inside_border && !world.is_in_spawn_protection(player, position)
-}
-
 fn trigger_item_used_on_block_advancement(
     player: &Player,
     world: &World,
@@ -320,18 +276,15 @@ fn trigger_item_used_on_block_advancement(
     block: &Block,
     used_item: &ItemStack,
 ) {
-    let state_id = world.get_block_state(position).id;
-    // Vanilla ItemUsedOnLocationTrigger matches a StatePropertiesPredicate against
-    // every property of the clicked block state, not one hardcoded property.
-    let state: Vec<(String, String)> = block
-        .property_values(state_id)
-        .map(|property| {
-            (
-                property.key_str().to_string(),
-                property.value_str().to_string(),
-            )
-        })
-        .collect();
+    let state = pumpkin_data::block_properties::CopperBulbLikeProperties::handles_block_id(
+        block.id,
+    )
+    .then(|| {
+        let props = pumpkin_data::block_properties::CopperBulbLikeProperties::from_state_id(
+            world.get_block_state(position).id,
+        );
+        ("lit".to_string(), props.r#lit.to_string())
+    });
     let is_smokey = crate::block::blocks::campfire::CampfireBlock::is_smokey_pos(world, position);
     let biome = Some(world.get_biome(position).registry_id.to_string());
 
@@ -339,7 +292,7 @@ fn trigger_item_used_on_block_advancement(
         crate::entity::player::advancement::trigger::AdvancementTrigger::ItemUsedOnBlock {
             block_id: format!("minecraft:{}", block.name),
             item_id: used_item.item.registry_key.to_string(),
-            state: Some(state),
+            state,
             smokey: Some(is_smokey),
             biome,
         },
@@ -375,57 +328,4 @@ fn sync_used_hand_item(
 
     player.inventory().set_stack_in_hand(hand, after.clone());
     player.sync_hand_slot(slot_index, after);
-}
-
-/// Vanilla `handleUseItemOn` drops hits whose offset from the clicked block's
-/// center reaches `1.0000001` on any axis.
-fn is_within_block_center_limit(cursor_pos: &Vector3<f32>) -> bool {
-    const LIMIT: f64 = 1.000_000_1;
-    [cursor_pos.x, cursor_pos.y, cursor_pos.z]
-        .into_iter()
-        .all(|coordinate| (f64::from(coordinate) - 0.5).abs() < LIMIT)
-}
-
-/// A vanilla client clips its block hit position to the interacted block, so every component
-/// lies in `0..=1`. Anything outside that range cannot come from a real client view.
-fn is_valid_hit_position(cursor_pos: &Vector3<f32>) -> bool {
-    const EPSILON: f32 = 1.0e-3;
-    [cursor_pos.x, cursor_pos.y, cursor_pos.z]
-        .into_iter()
-        .all(|component| component.is_finite() && (-EPSILON..=1.0 + EPSILON).contains(&component))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{is_valid_hit_position, is_within_block_center_limit};
-    use pumpkin_util::math::vector3::Vector3;
-
-    #[test]
-    fn block_center_hit_limit_matches_vanilla() {
-        assert!(is_within_block_center_limit(&Vector3::new(0.5, 0.5, 0.5)));
-        assert!(is_within_block_center_limit(&Vector3::new(
-            1.49, -0.49, 0.5
-        )));
-        assert!(!is_within_block_center_limit(&Vector3::new(1.6, 0.5, 0.5)));
-        assert!(!is_within_block_center_limit(&Vector3::new(0.5, -0.6, 0.5)));
-        assert!(!is_within_block_center_limit(&Vector3::new(
-            f32::NAN,
-            0.5,
-            0.5
-        )));
-    }
-
-    #[test]
-    fn hit_position_must_be_inside_clicked_block() {
-        assert!(is_valid_hit_position(&Vector3::new(0.5, 1.0, 0.0)));
-        assert!(is_valid_hit_position(&Vector3::new(1.0, 0.25, 0.75)));
-        assert!(!is_valid_hit_position(&Vector3::new(1.5, 0.5, 0.5)));
-        assert!(!is_valid_hit_position(&Vector3::new(0.5, -0.5, 0.5)));
-        assert!(!is_valid_hit_position(&Vector3::new(f32::NAN, 0.5, 0.5)));
-        assert!(!is_valid_hit_position(&Vector3::new(
-            0.5,
-            f32::INFINITY,
-            0.5
-        )));
-    }
 }

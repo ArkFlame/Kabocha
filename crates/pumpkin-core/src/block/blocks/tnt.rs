@@ -85,35 +85,27 @@ impl TNTBlock {
         let mut event = crate::plugin::api::events::block::tnt_prime::TNTPrimeEvent::new(
             *location,
             "REDSTONE".to_string(),
-            world.clone(),
         );
         if let Some(server) = world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
         }
         if event.cancelled {
             return None;
         }
 
         let tnt = TNTEntity::primed(world, location, TNTEntity::DEFAULT_FUSE, source);
-        // Vanilla \`CraftEventFactory.callExplosionPrimeEvent\` uses the entity's real power.
         let mut prime_event =
             crate::plugin::api::events::entity::explosion_prime::ExplosionPrimeEvent::new(
                 tnt.get_entity().entity_id,
-                tnt.power(),
+                TNTEntity::DEFAULT_POWER,
                 false,
             );
         if let Some(server) = world.server.upgrade() {
-            server
-                .plugin_manager
-                .fire_blocking(&server, &mut prime_event);
+            prime_event = server.plugin_manager.fire_blocking(&server, prime_event);
         }
         if prime_event.cancelled {
             return None;
         }
-
-        // Vanilla feeds \`event.getRadius()\` to the explosion; carry a modified radius onto
-        // the entity so detonation uses it.
-        tnt.set_power(prime_event.radius);
 
         Some(tnt)
     }
@@ -182,8 +174,7 @@ impl BlockBehaviour for TNTBlock {
     }
 
     fn on_projectile_hit(&self, args: OnProjectileHitArgs<'_>) {
-        if args.projectile.get_entity().is_on_fire()
-            && may_interact(args.projectile, args.world, args.position)
+        if args.projectile.is_on_fire() && may_interact(args.projectile, args.world, args.position)
         {
             let owner = args
                 .projectile

@@ -1049,13 +1049,7 @@ impl MineShaftCorridor {
             if !chunk_box.contains_pos(&world_pos) {
                 return false;
             }
-            // Vanilla requires a full solid face above (`isFaceSturdy(.., Direction.DOWN)`),
-            // not merely a non-air block, or supports appear under any ceiling block.
-            if !chunk
-                .get_block_state(&world_pos)
-                .to_state()
-                .is_center_solid(BlockDirection::Down.into())
-            {
+            if chunk.get_block_state(&world_pos).to_state().is_air() {
                 return false;
             }
         }
@@ -1166,7 +1160,7 @@ impl MineShaftCorridor {
                 if seed != 0 {
                     nbt.put_long("LootTableSeed", seed);
                 }
-                chunk.add_structure_entity(nbt, false);
+                chunk.add_structure_entity(nbt);
                 return true;
             }
         }
@@ -2062,7 +2056,7 @@ mod tests {
         assert!(created);
         let entities = chunk.take_pending_structure_entities();
         assert_eq!(entities.len(), 1);
-        let entity = &entities[0].nbt;
+        let entity = &entities[0];
         assert_eq!(entity.get_string("id"), Some("minecraft:chest_minecart"));
         assert_eq!(
             entity.get_string("LootTable"),

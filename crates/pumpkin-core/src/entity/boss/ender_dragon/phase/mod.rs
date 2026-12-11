@@ -66,7 +66,11 @@ impl EnderDragonPhase {
     pub const fn is_sitting(self) -> bool {
         matches!(
             self,
-            Self::SitAttacking | Self::SitBreathing | Self::Hovering
+            Self::LandingApproach
+                | Self::Landing
+                | Self::SitAttacking
+                | Self::SitBreathing
+                | Self::TakingOff
         )
     }
 

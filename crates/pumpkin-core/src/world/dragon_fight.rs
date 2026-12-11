@@ -13,12 +13,7 @@ use pumpkin_util::{
     math::{position::BlockPos, vector2::Vector2, vector3::Vector3},
     text::TextComponent,
 };
-use pumpkin_world::chunk::ChunkHeightmapType;
-use pumpkin_world::generation::feature::features::end_spike::JavaRandom;
 use pumpkin_world::world::BlockFlags;
-
-use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_nbt::tag::NbtTag;
 
 use super::{
     World,
@@ -40,10 +35,6 @@ pub const DRAGON_SPAWN_Y: i32 = 128;
 pub const ARENA_RADIUS: f64 = 192.0;
 pub const EVENT_DISPLAY_NAME: &str = "entity.minecraft.ender_dragon";
 
-/// Top-level key for the End dragon fight state in `pumpkin_custom_data.nbt`
-/// (vanilla stores an `EnderDragonFight` `SavedData`).
-pub const DRAGON_FIGHT_SAVE_KEY: &str = "PumpkinDragonFight";
-
 // ── End Spike definition ─────────────────────────────────────────────────────
 
 pub use pumpkin_world::generation::feature::features::end_spike::Spike as EndSpike;
@@ -62,38 +53,6 @@ pub enum DragonRespawnStage {
 
 // ── DragonFight ───────────────────────────────────────────────────────────────
 
-/// Vanilla `Collections.shuffle(gateways, new Random(seed))` over `0..GATEWAY_COUNT`.
-fn shuffled_gateways(seed: u64) -> Vec<i32> {
-    let mut gateways: Vec<i32> = (0..(GATEWAY_COUNT as i32)).collect();
-    let mut rng = JavaRandom::new(seed);
-    for i in (2..=gateways.len()).rev() {
-        let j = rng.next_i32(i as i32) as usize;
-        gateways.swap(i - 1, j);
-    }
-    gateways
-}
-
-const fn stage_name(stage: DragonRespawnStage) -> &'static str {
-    match stage {
-        DragonRespawnStage::Start => "start",
-        DragonRespawnStage::PreparingToSummonPillars => "preparing_to_summon_pillars",
-        DragonRespawnStage::SummoningPillars => "summoning_pillars",
-        DragonRespawnStage::SummoningDragon => "summoning_dragon",
-        DragonRespawnStage::End => "end",
-    }
-}
-
-fn stage_from_name(name: &str) -> Option<DragonRespawnStage> {
-    match name {
-        "start" => Some(DragonRespawnStage::Start),
-        "preparing_to_summon_pillars" => Some(DragonRespawnStage::PreparingToSummonPillars),
-        "summoning_pillars" => Some(DragonRespawnStage::SummoningPillars),
-        "summoning_dragon" => Some(DragonRespawnStage::SummoningDragon),
-        "end" => Some(DragonRespawnStage::End),
-        _ => None,
-    }
-}
-
 pub struct DragonFight {
     // ── Persistent state (SavedData in vanilla) ───────────────────────────────
     pub needs_state_scanning: bool,
@@ -104,7 +63,6 @@ pub struct DragonFight {
     pub dragon_uuid: Option<Uuid>,
     pub exit_portal_location: Option<BlockPos>,
     pub origin: BlockPos,
-    pub seed: u64,
     pub gateways: Vec<i32>,
     pub respawn_crystals: Vec<Uuid>,
 
@@ -134,6 +92,19 @@ impl DragonFight {
 
     #[must_use]
     pub fn new_with_seed(seed: u64, origin: BlockPos) -> Self {
+        let mut gateways: Vec<i32> = (0..(GATEWAY_COUNT as i32)).collect();
+        // Shuffle gateways with seed or thread-local rng
+        if seed != 0 {
+            use rand::SeedableRng;
+            use rand::seq::SliceRandom;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            gateways.shuffle(&mut rng);
+        } else {
+            use rand::seq::SliceRandom;
+            let mut rng = rand::rng();
+            gateways.shuffle(&mut rng);
+        }
+
         Self {
             needs_state_scanning: true,
             dragon_killed: false,
@@ -143,8 +114,7 @@ impl DragonFight {
             dragon_uuid: None,
             exit_portal_location: None,
             origin,
-            seed,
-            gateways: shuffled_gateways(seed),
+            gateways,
             respawn_crystals: Vec::new(),
             skip_arena_loaded_check: false,
             alive_crystals: 0,
@@ -158,77 +128,16 @@ impl DragonFight {
     }
 
     pub fn init(&mut self, seed: u64, origin: BlockPos) {
-        self.seed = seed;
+        use rand::SeedableRng;
+        use rand::seq::SliceRandom;
+
         self.origin = origin;
         if self.gateways.is_empty() {
-            self.gateways = shuffled_gateways(seed);
+            let mut new_gateways: Vec<i32> = (0..(GATEWAY_COUNT as i32)).collect();
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            new_gateways.shuffle(&mut rng);
+            self.gateways = new_gateways;
         }
-    }
-
-    /// Serialises the persistent fight state using the vanilla
-    /// `EnderDragonFight` `SavedData` field names.
-    #[must_use]
-    pub fn write_nbt(&self) -> NbtCompound {
-        let mut nbt = NbtCompound::new();
-        nbt.put_bool("needs_state_scanning", self.needs_state_scanning);
-        nbt.put_bool("dragon_killed", self.dragon_killed);
-        nbt.put_bool("previously_killed", self.previously_killed);
-        nbt.put_string(
-            "respawn_stage",
-            self.respawn_stage
-                .map(stage_name)
-                .unwrap_or_default()
-                .to_owned(),
-        );
-        nbt.put_int("respawn_time", self.respawn_time);
-        if let Some(uuid) = self.dragon_uuid {
-            nbt.put_uuid("dragon_uuid", uuid);
-        }
-        if let Some(pos) = self.exit_portal_location {
-            nbt.put(
-                "exit_portal_location",
-                NbtTag::IntArray(vec![pos.0.x, pos.0.y, pos.0.z]),
-            );
-        }
-        nbt.put("gateways", NbtTag::IntArray(self.gateways.clone()));
-        nbt.put_list(
-            "respawn_crystals",
-            self.respawn_crystals
-                .iter()
-                .copied()
-                .map(NbtTag::uuid)
-                .collect(),
-        );
-        nbt
-    }
-
-    /// Restores the persistent fight state; fields missing from older saves
-    /// keep the fresh-fight defaults from [`Self::new_with_seed`].
-    #[must_use]
-    pub fn from_nbt(nbt: &NbtCompound, seed: u64, origin: BlockPos) -> Self {
-        let mut fight = Self::new_with_seed(seed, origin);
-        fight.needs_state_scanning = nbt.get_bool("needs_state_scanning").unwrap_or(true);
-        fight.dragon_killed = nbt.get_bool("dragon_killed").unwrap_or(false);
-        fight.previously_killed = nbt.get_bool("previously_killed").unwrap_or(false);
-        fight.respawn_stage = nbt.get_string("respawn_stage").and_then(stage_from_name);
-        fight.respawn_time = nbt.get_int("respawn_time").unwrap_or(0);
-        fight.dragon_uuid = nbt.get_uuid("dragon_uuid");
-        fight.exit_portal_location = nbt.get_int_array("exit_portal_location").and_then(|pos| {
-            let [x, y, z] = pos else {
-                return None;
-            };
-            Some(BlockPos::new(*x, *y, *z))
-        });
-        if let Some(gateways) = nbt.get_int_array("gateways")
-            && !gateways.is_empty()
-        {
-            fight.gateways = gateways.to_vec();
-        }
-        fight.respawn_crystals = nbt
-            .get_list("respawn_crystals")
-            .map(|crystals| crystals.iter().filter_map(NbtTag::extract_uuid).collect())
-            .unwrap_or_default();
-        fight
     }
 
     pub const fn skip_arena_loaded_check(&mut self) {
@@ -236,8 +145,8 @@ impl DragonFight {
     }
 
     #[must_use]
-    pub fn get_spikes(&self) -> [EndSpike; 10] {
-        pumpkin_world::generation::feature::features::end_spike::EndSpikeFeature::get_spikes_for_seed(self.seed)
+    pub fn get_spikes() -> [EndSpike; 10] {
+        pumpkin_world::generation::feature::features::end_spike::EndSpikeFeature::get_spikes_for_seed(0)
     }
 
     // ── Main tick ─────────────────────────────────────────────────────────────
@@ -593,14 +502,8 @@ impl DragonFight {
 
         // Place the dragon egg on the first kill.
         if !self.previously_killed {
-            // Vanilla: level.getHeightmapPos(MOTION_BLOCKING, podium location)
             let podium_pos = self.exit_portal_location.unwrap_or(self.origin);
-            let egg_y = world.get_heightmap_height(
-                ChunkHeightmapType::MotionBlocking,
-                podium_pos.0.x,
-                podium_pos.0.z,
-            );
-            let egg_pos = BlockPos::new(podium_pos.0.x, egg_y, podium_pos.0.z);
+            let egg_pos = BlockPos::new(podium_pos.0.x, podium_pos.0.y + 4, podium_pos.0.z);
             world.set_block_state(
                 &egg_pos,
                 Block::DRAGON_EGG.default_state.id,
@@ -617,7 +520,7 @@ impl DragonFight {
         self.ticks_since_crystals_scanned = 0;
         self.alive_crystals = 0;
 
-        let spikes = self.get_spikes();
+        let spikes = Self::get_spikes();
         let entities = world.entities.load();
 
         for spike in &spikes {
@@ -683,8 +586,7 @@ impl DragonFight {
             return;
         };
 
-        // Crystals sit beside the portal block box, not above it.
-        let center = portal_loc;
+        let center = BlockPos::new(portal_loc.0.x, portal_loc.0.y + 1, portal_loc.0.z);
         let offsets = [
             (0, -3), // North
             (0, 3),  // South
@@ -703,7 +605,7 @@ impl DragonFight {
                 }
                 let pos = e.get_entity().pos.load();
                 (pos.x - (target_pos.0.x as f64 + 0.5)).abs() < 1.5
-                    && (pos.y - (target_pos.0.y as f64 + 0.5)).abs() < 1.5
+                    && (pos.y - target_pos.0.y as f64).abs() < 1.5
                     && (pos.z - (target_pos.0.z as f64 + 0.5)).abs() < 1.5
             });
 
@@ -810,7 +712,7 @@ impl DragonFight {
                 let flag = time % 40 == 0;
                 let flag1 = time % 40 == 39;
                 if flag || flag1 {
-                    let spikes = self.get_spikes();
+                    let spikes = Self::get_spikes();
                     let j = (time / 40) as usize;
                     if j < spikes.len() {
                         let spike = &spikes[j];
@@ -878,7 +780,7 @@ impl DragonFight {
                 } else if time >= 80 {
                     world.sync_world_event(WorldEvent::AnimationDragonSummonRoar, origin_target, 0);
                 } else if time == 0 {
-                    let spikes = self.get_spikes();
+                    let spikes = Self::get_spikes();
                     for spike in &spikes {
                         let (min_x, min_y, min_z, max_x, max_y, max_z) = spike.top_bounding_box();
                         for entity in entities.iter() {
@@ -938,10 +840,10 @@ impl DragonFight {
                             pumpkin_data::block_properties::OakFenceLikeProperties::default(
                                 &Block::IRON_BARS,
                             );
-                        props.north = x_edge && dz != -2;
-                        props.south = x_edge && dz != 2;
-                        props.west = z_edge && dx != -2;
-                        props.east = z_edge && dx != 2;
+                        props.north = x_edge && dz != 2;
+                        props.south = x_edge && dz != -2;
+                        props.west = z_edge && dx != 2;
+                        props.east = z_edge && dx != -2;
 
                         let bar_state = props.to_state_id(&Block::IRON_BARS);
                         world.set_block_state(
@@ -968,13 +870,13 @@ impl DragonFight {
             &EntityType::END_CRYSTAL,
         );
         let crystal = Arc::new(EndCrystalEntity::new(entity));
-        crystal.set_show_bottom(spike.guarded);
+        crystal.set_show_bottom(true);
         crystal.set_invulnerable(false);
         world.spawn_entity_non_save(crystal);
     }
 
     pub fn reset_spike_crystals(&self, world: &Arc<World>) {
-        let spikes = self.get_spikes();
+        let spikes = Self::get_spikes();
         let entities = world.entities.load();
 
         for spike in &spikes {
@@ -1005,8 +907,13 @@ impl DragonFight {
     }
 
     pub fn spawn_new_gateway(&mut self, world: &Arc<World>) {
+        use rand::seq::SliceRandom;
+
         if self.gateways.is_empty() {
-            self.gateways = shuffled_gateways(self.seed);
+            let mut new_gateways: Vec<i32> = (0..(GATEWAY_COUNT as i32)).collect();
+            let mut rng = rand::rng();
+            new_gateways.shuffle(&mut rng);
+            self.gateways = new_gateways;
         }
 
         if let Some(gateway) = self.gateways.pop() {
@@ -1065,7 +972,7 @@ impl DragonFight {
     // ── Crystal spawning ──────────────────────────────────────────────────────
 
     pub fn spawn_crystals(&mut self, world: &Arc<World>) {
-        let spikes = self.get_spikes();
+        let spikes = Self::get_spikes();
         let entities = world.entities.load();
         for spike in &spikes {
             let bb = spike.top_bounding_box();
@@ -1107,21 +1014,17 @@ impl DragonFight {
 
     pub fn spawn_exit_portal(&mut self, world: &Arc<World>, active: bool) {
         if self.exit_portal_location.is_none() {
-            // Vanilla: getHeightmapPos(MOTION_BLOCKING_NO_LEAVES, podium).below(), skip
-            // bedrock while y > 63, then clamp to min_y + 1. END_PODIUM_LOCATION is ZERO,
-            // so the podium x/z is the fight origin x/z.
-            let x = self.origin.0.x;
-            let z = self.origin.0.z;
-            let mut portal_y =
-                world.get_heightmap_height(ChunkHeightmapType::MotionBlockingNoLeaves, x, z) - 1;
-            while portal_y > 63
-                && world.get_block(&BlockPos::new(x, portal_y, z)) == &Block::BEDROCK
-            {
-                portal_y -= 1;
+            let mut portal_y = 65;
+            for y in (50..=100).rev() {
+                let b = world.get_block(&BlockPos::new(self.origin.0.x, y, self.origin.0.z));
+                if b == &Block::END_STONE || b == &Block::BEDROCK {
+                    portal_y = y;
+                    break;
+                }
             }
-            portal_y = portal_y.max(world.min_y + 1);
 
-            self.exit_portal_location = Some(BlockPos::new(x, portal_y, z));
+            self.exit_portal_location =
+                Some(BlockPos::new(self.origin.0.x, portal_y, self.origin.0.z));
         }
 
         if let Some(loc) = self.exit_portal_location {
@@ -1236,61 +1139,5 @@ impl DragonFight {
     #[must_use]
     pub const fn dragon_uuid(&self) -> Option<Uuid> {
         self.dragon_uuid
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gateway_shuffle_is_deterministic_per_seed() {
-        let a = shuffled_gateways(12345);
-        let b = shuffled_gateways(12345);
-        assert_eq!(a, b);
-
-        let mut sorted = a;
-        sorted.sort_unstable();
-        let expected: Vec<i32> = (0..GATEWAY_COUNT as i32).collect();
-        assert_eq!(sorted, expected);
-    }
-
-    #[test]
-    fn spikes_follow_fight_seed() {
-        let seed = 24680;
-        let fight = DragonFight::new_with_seed(seed, BlockPos::ZERO);
-        let expected =
-            pumpkin_world::generation::feature::features::end_spike::EndSpikeFeature::get_spikes_for_seed(seed);
-        assert_eq!(fight.get_spikes(), expected);
-    }
-
-    #[test]
-    fn dragon_fight_nbt_round_trip() {
-        let uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
-        let mut fight = DragonFight::new_with_seed(4321, BlockPos::ZERO);
-        fight.dragon_killed = true;
-        fight.previously_killed = true;
-        fight.respawn_stage = Some(DragonRespawnStage::SummoningPillars);
-        fight.respawn_time = 77;
-        fight.dragon_uuid = Some(uuid);
-        fight.exit_portal_location = Some(BlockPos::new(3, 66, -2));
-        fight.respawn_crystals = vec![uuid];
-
-        let saved = fight.write_nbt();
-        let loaded = DragonFight::from_nbt(&saved, 9999, BlockPos::new(7, 8, 9));
-
-        assert!(loaded.dragon_killed);
-        assert!(loaded.previously_killed);
-        assert_eq!(
-            loaded.respawn_stage,
-            Some(DragonRespawnStage::SummoningPillars)
-        );
-        assert_eq!(loaded.respawn_time, 77);
-        assert_eq!(loaded.dragon_uuid, Some(uuid));
-        assert_eq!(loaded.exit_portal_location, Some(BlockPos::new(3, 66, -2)));
-        assert_eq!(loaded.gateways, fight.gateways);
-        assert_eq!(loaded.respawn_crystals, vec![uuid]);
-        assert_eq!(loaded.seed, 9999);
-        assert_eq!(loaded.origin, BlockPos::new(7, 8, 9));
     }
 }

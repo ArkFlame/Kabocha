@@ -1,11 +1,11 @@
-pub mod advancement;
+pub mod advancement_loader;
 pub mod context_provider_loader;
 pub mod damage_type_loader;
+mod dimension_type;
 pub mod dynamic_registry_loader;
 pub mod dynamic_registry_manager;
 pub mod function_loader;
 pub mod item_modifier_loader;
-pub mod item_tag_loader;
 pub mod loot_table_loader;
 pub mod predicate_loader;
 pub mod recipe_loader;
@@ -19,13 +19,17 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+
+use pumpkin_world::world_info::{
+    DEFAULT_ENABLED_DATA_PACK, Dimensions, GeneratorSettings, LevelData, WorldInfoError,
+    feature_flags,
+};
 use std::sync::{Arc, RwLock};
-use tracing::info;
+use tracing::{info, warn};
 
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::registry::RegistryEntryData;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_nbt::{NbtCompound, nbt_compress::read_gzip_compound_tag};
@@ -39,15 +43,10 @@ use crate::world::loot::LootTableHandle;
 
 use self::context_provider_loader::ContextProviderRegistry;
 use self::damage_type_loader::{DamageTypeDefinition, DamageTypeEntry, DamageTypeRegistry};
-use self::dynamic_registry_manager::SyncedRegistry;
-use self::tag_loader::DynamicTagEntry;
 use self::test_loader::{
     TestInstance, TestInstanceRegistry, load_test_instances_from_dir, to_registry_entry,
 };
 use self::trade_loader::{DynamicVillagerTradeSet, TradeRegistry};
-
-/// Data pack format for the current protocol version.
-const CURRENT_DATA_PACK_FORMAT: u32 = CURRENT_MC_VERSION.data_pack_format();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownPackData {
@@ -66,17 +65,6 @@ pub struct LoadedDatapack {
     pub recipe_count: usize,
     pub function_count: usize,
     pub known_packs: Vec<KnownPackData>,
-    /// `features.enabled` from `pack.mcmeta` (`FeatureFlagsMetadataSection`).
-    pub requested_features: Vec<String>,
-}
-
-/// Fields read from one pack's `pack.mcmeta`.
-#[derive(Clone, Debug)]
-struct PackMetadata {
-    description: String,
-    format: PackFormatRange,
-    known_packs: Vec<KnownPackData>,
-    requested_features: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,144 +86,10 @@ pub enum DatapackEnablePosition {
     After(String),
 }
 
-/// Failure of a datapack enable/disable request, kept typed so callers such as
-/// the command can map it to a translation error without parsing prose.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DatapackError {
-    Unknown(String),
-    UnknownAnchor(String),
-    AlreadyEnabled(String),
-    NotEnabled(String),
-    Embedded(String),
-    Incompatible(String),
-}
-
-impl DatapackError {
-    /// The pack id to show in the translated command error.
-    #[must_use]
-    pub fn into_message(self) -> String {
-        match self {
-            Self::Unknown(name)
-            | Self::UnknownAnchor(name)
-            | Self::AlreadyEnabled(name)
-            | Self::NotEnabled(name)
-            | Self::Embedded(name)
-            | Self::Incompatible(name) => name,
-        }
-    }
-}
-
-impl fmt::Display for DatapackError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unknown(name) => write!(f, "Unknown datapack '{name}'"),
-            Self::UnknownAnchor(name) => write!(f, "Unknown existing datapack '{name}'"),
-            Self::AlreadyEnabled(name) => write!(f, "Datapack '{name}' is already enabled"),
-            Self::NotEnabled(name) => write!(f, "Datapack '{name}' is not enabled"),
-            Self::Embedded(name) => write!(f, "Cannot disable required datapack '{name}'"),
-            Self::Incompatible(name) => {
-                write!(f, "Datapack '{name}' has an incompatible pack_format")
-            }
-        }
-    }
-}
-
-/// Outcome of comparing a pack's declared data pack format range to the game's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PackCompatibility {
-    TooOld,
-    TooNew,
-    Compatible,
-}
-
-/// The inclusive range of data pack formats a `pack.mcmeta` declares
-/// (`PackFormat.IntermediaryFormat`): `min_format`/`max_format`, the legacy
-/// `supported_formats`, or a single `pack_format`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PackFormatRange {
-    min: u32,
-    max: u32,
-}
-
-impl PackFormatRange {
-    const fn single(format: u32) -> Self {
-        Self {
-            min: format,
-            max: format,
-        }
-    }
-}
-
-/// Mirrors vanilla `PackCompatibility.forVersion`: the pack is usable when the game's
-/// format lies inside the declared range.
-const fn pack_format_compatibility(
-    declared: PackFormatRange,
-    current_format: u32,
-) -> PackCompatibility {
-    if declared.max < current_format {
-        PackCompatibility::TooOld
-    } else if current_format < declared.min {
-        PackCompatibility::TooNew
-    } else {
-        PackCompatibility::Compatible
-    }
-}
-
-/// Reads one `PackFormat` field, which is either a major version or `[major, minor]`.
-fn pack_format_value(value: &serde_json::Value) -> Option<u32> {
-    let major = match value {
-        serde_json::Value::Array(items) => items.first()?.as_u64()?,
-        other => other.as_u64()?,
-    };
-    u32::try_from(major).ok()
-}
-
-/// Declared format range of a `pack.mcmeta` `pack` section, defaulting to the game's format.
-fn pack_format_range(pack: Option<&serde_json::Value>) -> PackFormatRange {
-    let current = PackFormatRange::single(CURRENT_DATA_PACK_FORMAT);
-    let Some(pack) = pack else {
-        return current;
-    };
-    if let (Some(min), Some(max)) = (
-        pack.get("min_format").and_then(pack_format_value),
-        pack.get("max_format").and_then(pack_format_value),
-    ) {
-        return PackFormatRange {
-            min,
-            max: max.max(min),
-        };
-    }
-    if let Some(range) = pack
-        .get("supported_formats")
-        .and_then(serde_json::Value::as_array)
-        && let (Some(min), Some(max)) = (range.first(), range.get(1))
-        && let (Some(min), Some(max)) = (pack_format_value(min), pack_format_value(max))
-    {
-        return PackFormatRange {
-            min,
-            max: max.max(min),
-        };
-    }
-    if let Some(supported) = pack.get("supported_formats").and_then(pack_format_value) {
-        return PackFormatRange::single(supported);
-    }
-    pack.get("pack_format")
-        .and_then(pack_format_value)
-        .map_or(current, PackFormatRange::single)
-}
-
-/// Maps an index in the exposed enabled list (embedded packs first) onto the
-/// configurable pack slice whose order can actually be changed.
-const fn configurable_index(full_index: usize, embedded_prefix: usize, len: usize) -> usize {
-    let adjusted = full_index.saturating_sub(embedded_prefix);
-    if adjusted < len { adjusted } else { len }
-}
-
 pub struct DatapackManager {
     loaded_packs: RwLock<Vec<LoadedDatapack>>,
     functions: RwLock<HashMap<String, Arc<[String]>>>,
     function_tags: RwLock<HashMap<String, Vec<String>>>,
-    block_tags: RwLock<HashMap<String, function_loader::BlockTagEntry>>,
     test_instances: RwLock<TestInstanceRegistry>,
     context_int_providers: RwLock<ContextProviderRegistry>,
     context_float_providers: RwLock<ContextProviderRegistry>,
@@ -244,15 +98,11 @@ pub struct DatapackManager {
     dynamic_registries: RwLock<HashMap<String, HashMap<String, RegistryEntryData>>>,
     pub dynamic_registry_manager: Arc<dynamic_registry_manager::DynamicRegistryManager>,
     trade_registry: RwLock<TradeRegistry>,
+    advancements: RwLock<HashMap<String, advancement_loader::DynamicAdvancementDefinition>>,
     predicates: RwLock<HashMap<String, serde_json::Value>>,
     item_modifiers: RwLock<HashMap<String, serde_json::Value>>,
     slot_sources: RwLock<HashMap<String, serde_json::Value>>,
     tags: RwLock<HashMap<String, HashMap<String, tag_loader::DynamicTagEntry>>>,
-    pub advancements: advancement::DatapackAdvancements,
-    /// Set when a resource (re)load happened, so the `#minecraft:load` tag runs on the
-    /// next game tick instead of inside the reload, where game ticks are frozen.
-    /// Repeated reloads coalesce into one pending run, like vanilla's post-reload tag.
-    pending_load: AtomicBool,
 }
 
 fn share_function_bodies(
@@ -268,8 +118,8 @@ fn share_function_bodies(
 /// (65536): each level costs stack frames and a Rust stack overflow aborts the process.
 pub const MAX_FUNCTION_CHAIN_DEPTH: usize = 256;
 
-/// Fallback command budget per chain, used when the game rules are unavailable.
-/// Vanilla reads `max_command_sequence_length` (default 65536) when a chain starts.
+/// Maximum dispatched commands per chain (vanilla `maxCommandChainLength` default).
+/// Depth alone cannot bound a fanning chain, which grows exponentially without nesting deep.
 pub const MAX_FUNCTION_CHAIN_COMMANDS: usize = 65536;
 
 thread_local! {
@@ -281,8 +131,6 @@ thread_local! {
     static FUNCTION_CHAIN_HIT_DEPTH_LIMIT: Cell<bool> = const { Cell::new(false) };
     /// Command budget tripped somewhere in the chain; tells every level to stop.
     static FUNCTION_CHAIN_HIT_COMMAND_LIMIT: Cell<bool> = const { Cell::new(false) };
-    /// Budget of the running chain, taken from `max_command_sequence_length` at its start.
-    static FUNCTION_CHAIN_BUDGET: Cell<usize> = const { Cell::new(MAX_FUNCTION_CHAIN_COMMANDS) };
 }
 
 /// Why a function could not be executed.
@@ -292,29 +140,22 @@ pub enum FunctionRunError {
     Unknown(String),
     /// The command chain already nested [`MAX_FUNCTION_CHAIN_DEPTH`] functions.
     ChainLimitExceeded,
-    /// The command chain dispatched its `max_command_sequence_length` budget.
+    /// The command chain dispatched [`MAX_FUNCTION_CHAIN_COMMANDS`] commands.
     CommandChainLimitExceeded,
-    /// A macro function could not be instantiated with the given arguments.
-    Instantiation(String),
-    /// A macro function was run without any arguments.
-    MissingArguments,
-    /// A macro placeholder `$(name)` has no matching argument.
-    MissingArgument(String),
 }
 
 impl fmt::Display for FunctionRunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unknown(reason) | Self::Instantiation(reason) => f.write_str(reason),
-            Self::MissingArguments => f.write_str("Missing arguments to function"),
-            Self::MissingArgument(name) => write!(f, "Missing argument {name}"),
+            Self::Unknown(reason) => f.write_str(reason),
             Self::ChainLimitExceeded => write!(
                 f,
                 "Maximum number of nested function calls reached ({MAX_FUNCTION_CHAIN_DEPTH})"
             ),
-            Self::CommandChainLimitExceeded => {
-                f.write_str("Maximum number of commands in a function chain reached")
-            }
+            Self::CommandChainLimitExceeded => write!(
+                f,
+                "Maximum number of commands in a function chain reached ({MAX_FUNCTION_CHAIN_COMMANDS})"
+            ),
         }
     }
 }
@@ -323,23 +164,11 @@ impl fmt::Display for FunctionRunError {
 struct FunctionChainGuard;
 
 impl FunctionChainGuard {
-    #[cfg(test)]
     fn enter() -> Result<Self, FunctionRunError> {
-        Self::enter_with_budget(MAX_FUNCTION_CHAIN_COMMANDS)
-    }
-
-    /// Starts a chain, taking `budget` for the outermost level only.
-    ///
-    /// Vanilla builds its `ExecutionContext` with `max_command_sequence_length` when the
-    /// outermost command runs, and nested functions reuse that same context.
-    fn enter_with_budget(budget: usize) -> Result<Self, FunctionRunError> {
         FUNCTION_CHAIN_DEPTH.with(|depth| {
             if depth.get() >= MAX_FUNCTION_CHAIN_DEPTH {
                 FUNCTION_CHAIN_HIT_DEPTH_LIMIT.with(|hit| hit.set(true));
                 return Err(FunctionRunError::ChainLimitExceeded);
-            }
-            if depth.get() == 0 {
-                FUNCTION_CHAIN_BUDGET.with(|stored| stored.set(budget));
             }
             depth.set(depth.get() + 1);
             Ok(Self)
@@ -348,11 +177,10 @@ impl FunctionChainGuard {
 
     /// Records one dispatched line against the chain budget; false means stop the chain.
     fn count_command() -> bool {
-        let budget = FUNCTION_CHAIN_BUDGET.with(Cell::get);
         FUNCTION_CHAIN_COMMANDS.with(|commands| {
             let count = commands.get() + 1;
             commands.set(count);
-            if count > budget {
+            if count > MAX_FUNCTION_CHAIN_COMMANDS {
                 FUNCTION_CHAIN_HIT_COMMAND_LIMIT.with(|hit| hit.set(true));
                 return false;
             }
@@ -372,7 +200,6 @@ impl Drop for FunctionChainGuard {
         if outermost == 0 {
             // Outermost chain ended; reset the budget and fail flags for the next chain.
             FUNCTION_CHAIN_COMMANDS.with(|commands| commands.set(0));
-            FUNCTION_CHAIN_BUDGET.with(|budget| budget.set(MAX_FUNCTION_CHAIN_COMMANDS));
             FUNCTION_CHAIN_HIT_DEPTH_LIMIT.with(|hit| hit.set(false));
             FUNCTION_CHAIN_HIT_COMMAND_LIMIT.with(|hit| hit.set(false));
         }
@@ -398,7 +225,6 @@ impl DatapackManager {
             loaded_packs: RwLock::new(Vec::new()),
             functions: RwLock::new(HashMap::new()),
             function_tags: RwLock::new(HashMap::new()),
-            block_tags: RwLock::new(HashMap::new()),
             test_instances: RwLock::new(HashMap::new()),
             context_int_providers: RwLock::new(HashMap::new()),
             context_float_providers: RwLock::new(HashMap::new()),
@@ -411,40 +237,41 @@ impl DatapackManager {
                 ),
             ),
             trade_registry: RwLock::new(TradeRegistry::new()),
+            advancements: RwLock::new(HashMap::new()),
             predicates: RwLock::new(HashMap::new()),
             item_modifiers: RwLock::new(HashMap::new()),
             slot_sources: RwLock::new(HashMap::new()),
             tags: RwLock::new(HashMap::new()),
-            advancements: advancement::DatapackAdvancements::default(),
-            pending_load: AtomicBool::new(false),
         }
     }
 
-    /// Schedules the `#minecraft:load` tag to run on the next game tick.
-    pub fn mark_load_pending(&self) {
-        self.pending_load.store(true, Ordering::Release);
-    }
-
-    /// Consumes the pending `#minecraft:load` run, returning `true` at most once per reload.
-    pub fn take_load_pending(&self) -> bool {
-        self.pending_load.swap(false, Ordering::AcqRel)
-    }
-
-    #[allow(clippy::too_many_lines)]
     pub fn load_all(
         &self,
         world_path: &Path,
         enabled_packs: &[String],
         recipe_manager: &RecipeManager,
-    ) -> Result<(), String> {
+    ) {
+        self.load_all_with_dimensions(world_path, enabled_packs, recipe_manager, None);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn load_all_with_dimensions(
+        &self,
+        world_path: &Path,
+        enabled_packs: &[String],
+        recipe_manager: &RecipeManager,
+        dimension_definitions: Option<&mut HashMap<String, serde_json::Value>>,
+    ) {
         let datapacks_dir = world_path.join("datapacks");
         structure_loader::clear_dynamic_worldgen_data();
         let mut loaded_packs_vec = Vec::new();
         let mut all_recipes: Vec<DynamicRecipe> = Vec::new();
         let mut all_functions: HashMap<String, Vec<String>> = HashMap::new();
+        let function_count = function_loader::load_test_functions(&mut all_functions);
+        if function_count > 0 {
+            info!("Loaded {function_count} function(s)");
+        }
         let mut all_function_tags: HashMap<String, Vec<String>> = HashMap::new();
-        let mut all_block_tags: HashMap<String, function_loader::BlockTagEntry> = HashMap::new();
-        let mut all_item_tags: HashMap<String, Vec<String>> = HashMap::new();
         let mut all_test_instances: TestInstanceRegistry = HashMap::new();
         let mut all_context_int_providers: ContextProviderRegistry = HashMap::new();
         let mut all_context_float_providers: ContextProviderRegistry = HashMap::new();
@@ -469,7 +296,19 @@ impl DatapackManager {
         }
         let mut all_dynamic_registries: HashMap<String, HashMap<String, RegistryEntryData>> =
             HashMap::new();
+        let environment_count = test_loader::load_test_environments(
+            all_dynamic_registries
+                .entry("minecraft:test_environment".to_string())
+                .or_default(),
+        );
+        if environment_count > 0 {
+            info!("Loaded {environment_count} environment(s)");
+        }
         let mut all_trade_registry = TradeRegistry::new();
+        let mut all_advancements: HashMap<
+            String,
+            advancement_loader::DynamicAdvancementDefinition,
+        > = HashMap::new();
         let mut all_predicates: HashMap<String, serde_json::Value> = HashMap::new();
         let mut all_item_modifiers: HashMap<String, serde_json::Value> = HashMap::new();
         let mut all_slot_sources: HashMap<String, serde_json::Value> = HashMap::new();
@@ -480,25 +319,22 @@ impl DatapackManager {
             recipes: &mut all_recipes,
             functions: &mut all_functions,
             function_tags: &mut all_function_tags,
-            block_tags: &mut all_block_tags,
-            item_tags: &mut all_item_tags,
             test_instances: &mut all_test_instances,
             damage_types: &mut all_damage_type_defs,
             context_int_providers: &mut all_context_int_providers,
             context_float_providers: &mut all_context_float_providers,
             loot_tables: &mut all_loot_tables,
             dynamic_registries: &mut all_dynamic_registries,
+            dimension_definitions,
             trade_registry: &mut all_trade_registry,
+            advancements: &mut all_advancements,
             predicates: &mut all_predicates,
             item_modifiers: &mut all_item_modifiers,
             slot_sources: &mut all_slot_sources,
             tags: &mut all_tags,
         };
 
-        // Vanilla keeps built-in packs at the bottom of the selected list, so world
-        // packs loaded later override them.
-        load_bundled_datapacks(enabled_packs, &mut acc, &mut loaded_packs_vec);
-        let reload_result = scan_datapacks_dir(
+        load_enabled_packs(
             &datapacks_dir,
             enabled_packs,
             &mut acc,
@@ -506,15 +342,6 @@ impl DatapackManager {
         );
 
         let damage_type_registry = build_damage_type_registry(all_damage_type_defs);
-
-        let mut all_advancements = HashMap::new();
-        for pack in &loaded_packs_vec {
-            advancement::load_advancements_from_pack(&pack.root_path, &mut all_advancements);
-        }
-        if !all_advancements.is_empty() {
-            info!("Loaded {} datapack advancement(s)", all_advancements.len());
-        }
-        self.advancements.set(all_advancements);
 
         recipe_manager.set_recipes(all_recipes);
         *self
@@ -530,21 +357,6 @@ impl DatapackManager {
             .function_tags
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = all_function_tags;
-        pumpkin_data::dynamic_tag::replace_datapack_tags(
-            pumpkin_data::tag::RegistryKey::Item,
-            all_item_tags,
-        );
-        *self
-            .block_tags
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = all_block_tags;
-        // RegistrySynchronization encodes test_instance entries with GameTestInstance.CODEC,
-        // while the generic dynamic registry loader forwards raw JSON-as-NBT. Replace that
-        // duplicate with the typed codec-canonical payloads so sync matches vanilla bytes.
-        all_dynamic_registries.insert(
-            "minecraft:test_instance".to_string(),
-            test_loader::synced_test_instance_registry(&all_test_instances),
-        );
         *self
             .test_instances
             .write()
@@ -584,6 +396,10 @@ impl DatapackManager {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = all_trade_registry;
         *self
+            .advancements
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = all_advancements;
+        *self
             .predicates
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = all_predicates;
@@ -599,7 +415,6 @@ impl DatapackManager {
             .tags
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = all_tags;
-        reload_result
     }
 
     #[must_use]
@@ -691,26 +506,16 @@ impl DatapackManager {
             .tags
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let category = category.strip_prefix("minecraft:").unwrap_or(category);
-        // Vanilla treats a leading # as a tag reference in every tag query.
-        let raw_id = tag_id.strip_prefix('#').unwrap_or(tag_id);
-        let full_id = normalize_id(raw_id);
-        if let Some(cat_map) = guard.get(category)
-            && (cat_map.contains_key(&full_id) || cat_map.contains_key(raw_id))
-        {
-            let mut values = Vec::new();
-            let mut visited = Vec::new();
-            collect_generic_tag_values(cat_map, raw_id, &mut values, &mut visited);
-            return Some(values);
-        }
-        // Builtin tags ship with the data pack, so a tag with no datapack definition
-        // still resolves, and datapack-defined tags expand their nested references.
-        category_registry_key(category)
-            .and_then(|key| {
-                pumpkin_data::tag::get_tag_values(key, &full_id)
-                    .or_else(|| pumpkin_data::tag::get_tag_values(key, raw_id))
-            })
-            .map(|values| values.iter().map(|v| (*v).to_string()).collect())
+        let cat_map = guard.get(category)?;
+        let full_id = if tag_id.contains(':') {
+            tag_id.to_string()
+        } else {
+            format!("minecraft:{tag_id}")
+        };
+        cat_map
+            .get(&full_id)
+            .or_else(|| cat_map.get(tag_id))
+            .map(|e| e.values.clone())
     }
 
     #[must_use]
@@ -725,6 +530,26 @@ impl DatapackManager {
                 .map(|(k, v)| (k.clone(), v.values.clone()))
                 .collect()
         })
+    }
+
+    pub fn get_advancement(
+        &self,
+        id: &str,
+    ) -> Option<advancement_loader::DynamicAdvancementDefinition> {
+        self.advancements
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
+    }
+
+    pub fn get_advancement_ids(&self) -> Vec<String> {
+        self.advancements
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn get_loaded_packs(&self) -> Vec<LoadedDatapack> {
@@ -853,6 +678,13 @@ impl DatapackManager {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, table);
+    }
+
+    pub fn remove_loot_table(&self, key: &str) {
+        self.loot_tables
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
     }
 
     #[must_use]
@@ -985,6 +817,52 @@ impl DatapackManager {
         })
     }
 
+    /// Applies datapack generator overrides to the dimensions opened at startup.
+    pub(crate) fn resolve_dimensions(
+        mut dimensions: Dimensions,
+        mut dimension_definitions: HashMap<String, serde_json::Value>,
+        enabled: &[pumpkin_data::dimension::Dimension],
+    ) -> Result<Dimensions, WorldInfoError> {
+        for dimension in enabled {
+            let id = dimension.minecraft_name;
+            let Some(definition) = dimension_definitions.remove(id) else {
+                continue;
+            };
+            if definition
+                .pointer("/generator/type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|generator_type| generator_type != "minecraft:flat")
+            {
+                continue;
+            }
+            let invalid = |message| {
+                WorldInfoError::DeserializationError(format!(
+                    "Datapack dimension '{id}': {message}"
+                ))
+            };
+            let resolved: pumpkin_world::world_info::Dimension =
+                serde_json::from_value(definition).map_err(|error| invalid(error.to_string()))?;
+
+            if resolved.dimension_type != id {
+                return Err(invalid(format!(
+                    "expected dimension type '{id}', found '{}'",
+                    resolved.dimension_type
+                )));
+            }
+            if resolved
+                .generator
+                .settings
+                .as_ref()
+                .and_then(GeneratorSettings::as_flat_settings)
+                .is_none()
+            {
+                return Err(invalid("expected valid minecraft:flat settings".to_owned()));
+            }
+            dimensions.insert(id.to_owned(), resolved);
+        }
+        Ok(dimensions)
+    }
+
     #[must_use]
     pub fn get_dynamic_registry_ids(&self) -> Vec<String> {
         let guard = self
@@ -1031,8 +909,15 @@ impl DatapackManager {
     }
 
     #[must_use]
-    pub fn get_all_synced_registries(&self) -> Vec<SyncedRegistry> {
-        self.dynamic_registry_manager.get_synced_registries()
+    pub fn get_all_synced_registries(&self) -> Vec<pumpkin_data::registry::Registry> {
+        let mut registries = self.dynamic_registry_manager.get_synced_registries();
+        if let Some(test_instances) = registries
+            .iter_mut()
+            .find(|registry| registry.registry_id == "minecraft:test_instance")
+        {
+            test_instances.registry_entries = self.get_test_instance_registry_entries();
+        }
+        registries
     }
 
     #[must_use]
@@ -1042,28 +927,44 @@ impl DatapackManager {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let category = category.strip_prefix("minecraft:").unwrap_or(category);
-        let full_entry = normalize_id(entry_id);
-        let key = category_registry_key(category);
-        let found = guard.get(category).is_some_and(|cat_tags| {
-            tag_contains_entry(
-                cat_tags,
-                tag_id,
-                &full_entry,
-                entry_id,
-                key,
-                &mut Vec::new(),
-            )
-        });
-        // Builtin tags are part of the data pack, so a tag with no datapack file
-        // still has the vanilla members.
-        found || builtin_tag_contains(key, tag_id, &full_entry)
+        if let Some(cat_tags) = guard.get(category) {
+            let tag_id = tag_id.strip_prefix('#').unwrap_or(tag_id);
+            let full_tag = if tag_id.contains(':') {
+                tag_id.to_string()
+            } else {
+                format!("minecraft:{tag_id}")
+            };
+            if let Some(tag_entry) = cat_tags.get(&full_tag).or_else(|| cat_tags.get(tag_id)) {
+                let full_entry = if entry_id.contains(':') {
+                    entry_id.to_string()
+                } else {
+                    format!("minecraft:{entry_id}")
+                };
+                return tag_entry
+                    .values
+                    .iter()
+                    .any(|v| v == &full_entry || v == entry_id);
+            }
+        }
+        false
     }
 
     #[must_use]
     pub fn get_tag_entries(&self, category: &str, tag_id: &str) -> Option<Vec<String>> {
-        // Builtin tags are part of the vanilla data pack, so a tag that only exists in
-        // `pumpkin_data` still has entries; `get_tag_values` owns that fallback.
-        self.get_tag_values(category, tag_id)
+        let guard = self
+            .tags
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let category = category.strip_prefix("minecraft:").unwrap_or(category);
+        let cat_tags = guard.get(category)?;
+        let tag_id = tag_id.strip_prefix('#').unwrap_or(tag_id);
+        let full_tag = if tag_id.contains(':') {
+            tag_id.to_string()
+        } else {
+            format!("minecraft:{tag_id}")
+        };
+        let tag_entry = cat_tags.get(&full_tag).or_else(|| cat_tags.get(tag_id))?;
+        Some(tag_entry.values.clone())
     }
 
     #[must_use]
@@ -1132,18 +1033,18 @@ impl DatapackManager {
             version: server_version,
         });
 
-        // 2. Built-in feature packs that are enabled
+        // 2. Built-in feature packs that are enabled, vanilla `KnownPack.vanilla(id)`
         let enabled_packs = Self::get_enabled_packs(server);
         for pack_name in &enabled_packs {
-            let id: &'static str = match pack_name.as_str() {
-                "trade_rebalance" => "trade_rebalance",
-                "minecart_improvements" => "minecart_improvements",
-                "redstone_experiments" => "redstone_experiments",
-                _ => continue,
+            let Some(feature_pack) = loaded_packs
+                .iter()
+                .find(|pack| pack.id == *pack_name && !pack.id.starts_with("file/"))
+            else {
+                continue;
             };
             let pack = KnownPack {
                 namespace: "minecraft",
-                id,
+                id: &feature_pack.id,
                 version: server_version,
             };
             if !known_packs
@@ -1175,163 +1076,261 @@ impl DatapackManager {
         known_packs
     }
 
-    /// Returns the enabled world feature flags (e.g. `minecraft:vanilla`, `minecraft:trade_rebalance`,
-    /// `minecraft:minecart_improvements`, `minecraft:redstone_experiments`).
-    ///
-    /// Vanilla `PackRepository#getRequestedFeatureFlags` unions `features.enabled` from the
-    /// selected packs' `pack.mcmeta`, so metadata is the source of truth; the id-based
-    /// fallback only covers bundled packs whose metadata directory is missing.
+    /// Vanilla `WorldDataConfiguration.enabledFeatures`: fixed when the world loads.
     #[must_use]
-    pub fn get_enabled_features(&self, server: &Server) -> Vec<&'static str> {
-        let enabled_packs = Self::get_enabled_packs(server);
-        let mut features = Self::resolve_enabled_features(&enabled_packs);
-        let requested: Vec<&'static str> = {
-            let loaded = self
-                .loaded_packs
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loaded
-                .iter()
-                .flat_map(|pack| pack.requested_features.iter())
-                .filter_map(|flag| known_feature_flag(flag))
-                .collect()
+    pub fn get_enabled_features(server: &Server) -> Vec<&'static str> {
+        server
+            .level_info
+            .load()
+            .enabled_features
+            .iter()
+            .filter_map(|feature| feature_flags::ALL.iter().find(|flag| **flag == feature))
+            .copied()
+            .collect()
+    }
+
+    #[must_use]
+    pub fn is_feature_enabled(server: &Server, feature: &str) -> bool {
+        server.level_info.load().is_feature_enabled(feature)
+    }
+
+    /// The flags `pack` requests that this world doesn't have; vanilla won't enable it then.
+    /// `None` when vanilla can't read the pack at all.
+    #[must_use]
+    pub fn missing_features(server: &Server, pack: &str) -> Option<Vec<&'static str>> {
+        if Self::is_embedded_pack(pack) {
+            return Some(Vec::new());
+        }
+        let available = available_packs(&server.basic_config.get_world_path(), false);
+        let pack = available.iter().find(|available| available.id == pack)?;
+        Some(missing_flags(
+            &pack.requested_features,
+            &server.level_info.load().enabled_features,
+        ))
+    }
+
+    /// Vanilla `DataPackCommand.getPack`: a feature pack that requests flags can't be disabled.
+    #[must_use]
+    pub fn is_feature_pack(pack: &str) -> bool {
+        feature_packs().iter().any(|feature_pack| {
+            feature_pack.id == pack && !feature_pack.requested_features.is_empty()
+        })
+    }
+
+    /// Vanilla `MinecraftServer.configurePackRepository`: the packs and features `level` runs
+    /// with. A new world allows every feature, an existing one only the features it was saved
+    /// with, which it also keeps.
+    pub fn configure_world_packs(world_path: &Path, level: &mut LevelData, new_world: bool) {
+        let available = available_packs(world_path, true);
+        let legacy = !new_world && level.enabled_features_missing;
+        if legacy {
+            enable_legacy_pack_features(level, &available);
+        }
+        let saved: Vec<&'static str> = level
+            .enabled_features
+            .iter()
+            .filter_map(|feature| {
+                let flag = feature_flags::ALL.iter().find(|flag| **flag == feature);
+                if flag.is_none() {
+                    warn!("Unknown feature flag: {feature}");
+                }
+                flag.copied()
+            })
+            .collect();
+        let allowed: Vec<&'static str> = if new_world {
+            feature_flags::ALL.to_vec()
+        } else {
+            saved.clone()
         };
-        for feature in requested {
-            if !features.contains(&feature) {
+        let forced = if new_world { Vec::new() } else { saved };
+
+        let features_of = |id: &str| {
+            available
+                .iter()
+                .find(|pack| pack.id == id)
+                .map(|pack| pack.requested_features.as_slice())
+        };
+        let mut selected: Vec<String> = Vec::new();
+        for id in &level.data_packs.enabled {
+            if selected.contains(id) {
+                continue;
+            }
+            if features_of(id).is_some() {
+                selected.push(id.clone());
+            } else if let Some(pack) = legacy_feature_pack(id, &available).filter(|_| legacy) {
+                // Takes the alias's place, so the pack keeps its load order.
+                if !selected.contains(&pack.id) {
+                    info!("Using feature pack {} for data pack {id}", pack.id);
+                    selected.push(pack.id.clone());
+                }
+            } else if is_world_archive_pack(world_path, id) {
+                warn!("Can't load data pack {id}, Pumpkin only loads folder packs");
+                selected.push(id.clone());
+            } else if !Self::is_embedded_pack(id) {
+                warn!("Missing data pack {id}");
+            }
+        }
+        for pack in &available {
+            let id = &pack.id;
+            if level.data_packs.disabled.contains(id) {
+                continue;
+            }
+            let is_selected = selected.contains(id);
+            let missing = missing_flags(&pack.requested_features, &allowed);
+            if !is_selected && pack.source.should_add_automatically() {
+                if missing.is_empty() {
+                    info!("Found new data pack {id}, loading it automatically");
+                    selected.push(id.clone());
+                } else {
+                    info!(
+                        "Found new data pack {id}, but can't load it due to missing features {}",
+                        missing.join(", ")
+                    );
+                }
+            }
+            if is_selected && !missing.is_empty() {
+                warn!(
+                    "Pack {id} requires features {} that are not enabled for this world, disabling pack.",
+                    missing.join(", ")
+                );
+                selected.retain(|pack| pack != id);
+            }
+        }
+        if selected.is_empty() {
+            info!("No datapacks selected, forcing vanilla");
+            selected.push(DEFAULT_ENABLED_DATA_PACK.to_owned());
+        }
+
+        enable_forced_feature_packs(&mut selected, &forced, &available);
+
+        let mut features = vec![feature_flags::VANILLA];
+        for feature in selected
+            .iter()
+            .filter_map(|id| features_of(id))
+            .flatten()
+            .chain(&forced)
+        {
+            if !features.contains(feature) {
                 features.push(feature);
             }
         }
-        features
+        level.data_packs.disabled = disabled_packs(
+            world_path,
+            &available,
+            &selected,
+            &level.data_packs.disabled,
+        );
+        level.data_packs.enabled = selected;
+        level.enabled_features = features.into_iter().map(str::to_owned).collect();
     }
 
-    /// Resolves feature flags from bundled pack ids when their metadata is unavailable.
-    ///
-    /// World packs (`file/...`) never imply a flag; only their `pack.mcmeta` can.
-    #[must_use]
-    pub fn resolve_enabled_features(enabled_packs: &[String]) -> Vec<&'static str> {
-        let mut features = vec!["minecraft:vanilla"];
-
-        for pack_name in enabled_packs {
-            if pack_name.starts_with("file/") {
-                continue;
-            }
-            let Some(feature) = known_feature_flag(pack_name) else {
-                continue;
-            };
-            if !features.contains(&feature) {
-                features.push(feature);
-            }
-        }
-
-        features
-    }
-
-    #[must_use]
-    pub fn is_feature_enabled(&self, server: &Server, feature: &str) -> bool {
-        self.get_enabled_features(server).contains(&feature)
-    }
-
-    /// Loads a Java Edition structure NBT from the currently enabled datapacks.
+    /// Loads a Java Edition structure NBT from generated data or enabled datapacks.
     ///
     /// Structure identifiers are resource locations such as
     /// `minecraft:village/plains/houses/plains_small_house_1`. Both the current
     /// `structure` directory and the legacy `structures` directory are checked.
-    pub async fn load_structure(&self, resource_location: &str) -> Result<NbtCompound, String> {
+    pub async fn load_structure(
+        &self,
+        world_path: &Path,
+        resource_location: &str,
+    ) -> Result<NbtCompound, String> {
         let (namespace, path) = parse_structure_resource_location(resource_location)?;
-
-        let nbt_path = {
+        let generated_root = world_path.join("generated");
+        let pack_roots = {
             let loaded_packs = self
                 .loaded_packs
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loaded_packs
+                .iter()
+                .rev()
+                .map(|pack| pack.root_path.clone())
+                .collect::<Vec<_>>()
+        };
+        let namespace = namespace.to_string();
+        let path = path.to_string();
+        let resource_location = resource_location.to_string();
 
-            let mut nbt_path = None;
-
+        tokio::task::spawn_blocking(move || {
+            let candidate = generated_root
+                .join(&namespace)
+                .join("structure")
+                .join(format!("{path}.nbt"));
+            if candidate.is_file() {
+                let display_path = candidate.display();
+                let file = fs::File::open(&candidate).map_err(|error| {
+                    format!("Failed to open structure '{display_path}': {error}")
+                })?;
+                return read_gzip_compound_tag(file).map_err(|error| {
+                    format!("Failed to parse structure '{display_path}': {error}")
+                });
+            }
             // Runtime datapacks override embedded resources.
-            'packs: for pack in loaded_packs.iter().rev() {
+            for root in pack_roots {
                 for structure_dir in ["structure", "structures"] {
-                    let candidate = pack
-                        .root_path
+                    let candidate = root
                         .join("data")
-                        .join(namespace)
+                        .join(&namespace)
                         .join(structure_dir)
                         .join(format!("{path}.nbt"));
 
                     if candidate.is_file() {
-                        nbt_path = Some(candidate);
-                        break 'packs;
+                        let display_path = candidate.display();
+                        let file = fs::File::open(&candidate).map_err(|error| {
+                            format!("Failed to open structure '{display_path}': {error}")
+                        })?;
+
+                        return read_gzip_compound_tag(file).map_err(|error| {
+                            format!("Failed to parse structure '{display_path}': {error}")
+                        });
                     }
                 }
             }
 
-            nbt_path
-        };
+            // Fall back to compile-time embedded structures.
+            let structure_id = format!("{namespace}:{path}");
+            if let Some(template) =
+                pumpkin_world::generation::structure::template::get_template(&structure_id)
+            {
+                return Ok(template.save());
+            }
 
-        if let Some(nbt_path) = nbt_path {
-            let display_path = nbt_path.display().to_string();
-
-            return tokio::task::spawn_blocking(move || {
-                let file = fs::File::open(&nbt_path).map_err(|error| {
-                    format!("Failed to open structure '{display_path}': {error}")
-                })?;
-
-                read_gzip_compound_tag(file)
-                    .map_err(|error| format!("Failed to parse structure '{display_path}': {error}"))
-            })
-            .await
-            .map_err(|error| format!("Structure loader task failed: {error}"))?;
-        }
-
-        // Fall back to compile-time embedded structures.
-        let structure_id = format!("{namespace}:{path}");
-
-        if let Some(template) =
-            pumpkin_world::generation::structure::template::get_template(&structure_id)
-        {
-            return Ok(template.save());
-        }
-
-        Err(format!(
-            "Structure '{resource_location}' was not found in any enabled datapack or embedded resources"
-        ))
+            Err(format!(
+                "Structure '{resource_location}' was not found in any enabled datapack or embedded resources"
+            ))
+        })
+        .await
+        .map_err(|error| format!("Structure loader task failed: {error}"))?
     }
 
-    /// Resolves a block tag to block ids, merging datapack entries with the built-in tag.
-    #[must_use]
-    pub fn resolve_block_tag(&self, tag: &str) -> Vec<u16> {
-        let tags = self
-            .block_tags
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ids = Vec::new();
-        let mut visited = Vec::new();
-        collect_block_tag(&tags, tag, &mut ids, &mut visited);
-        // Vanilla tags are holder sets: a block reached directly and through a nested
-        // tag must appear once, in first-seen order.
-        let mut seen = std::collections::HashSet::with_capacity(ids.len());
-        ids.retain(|id| seen.insert(*id));
-        ids
-    }
-
-    /// Every datapack block tag resolved to block ids, for syncing tags to clients.
-    #[must_use]
-    pub fn resolved_block_tags(&self) -> Vec<(String, Vec<u16>)> {
-        let tags = self
-            .block_tags
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut resolved: Vec<_> = tags
-            .keys()
-            .map(|name| {
-                let mut ids = Vec::new();
-                collect_block_tag(&tags, name, &mut ids, &mut Vec::new());
-                ids.sort_unstable();
-                ids.dedup();
-                (name.clone(), ids)
-            })
-            .collect();
-        resolved.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        resolved
+    /// Saves a structure NBT under the world's generated data directory.
+    pub async fn save_generated_structure(
+        &self,
+        world_path: &Path,
+        resource_location: &str,
+        structure: NbtCompound,
+    ) -> Result<PathBuf, String> {
+        let (namespace, path) = parse_structure_resource_location(resource_location)?;
+        let file_path = world_path
+            .join("generated")
+            .join(namespace)
+            .join("structure")
+            .join(format!("{path}.nbt"));
+        tokio::task::spawn_blocking(move || {
+            let parent = file_path
+                .parent()
+                .ok_or_else(|| "Structure has no parent directory".to_string())?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            let file = fs::File::create(&file_path).map_err(|error| error.to_string())?;
+            pumpkin_nbt::nbt_compress::write_gzip_compound_tag(
+                structure,
+                std::io::BufWriter::new(file),
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(file_path)
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub fn get_function_names(&self) -> Vec<String> {
@@ -1348,20 +1347,7 @@ impl DatapackManager {
         for tag in tags.keys() {
             names.push(format!("#{tag}"));
         }
-        // Vanilla suggests function names alphabetically; HashMap order is arbitrary.
-        names.sort_unstable();
         names
-    }
-
-    /// Returns the functions a `#tag` name expands to, or `None` for a plain function name or an
-    /// unknown tag.
-    pub fn function_tag_members(&self, name: &str) -> Option<Vec<String>> {
-        let tag_name = name.strip_prefix('#')?;
-        self.function_tags
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(tag_name)
-            .cloned()
     }
 
     /// Runs every line of a function or function tag; also the single place chains are bounded.
@@ -1371,85 +1357,63 @@ impl DatapackManager {
         source: &CommandSource,
         name: &str,
     ) -> Result<usize, FunctionRunError> {
-        self.execute_function_with(server, source, name, None)
-            .map(|result| result.executed)
-    }
-
-    /// Runs a function (or function tag), substituting macro lines with `arguments`.
-    ///
-    /// Each function runs in its own frame so `return` only stops that function.
-    pub fn execute_function_with(
-        &self,
-        server: &Arc<Server>,
-        source: &CommandSource,
-        name: &str,
-        arguments: Option<&NbtCompound>,
-    ) -> Result<FunctionResult, FunctionRunError> {
-        let Ok(_guard) = FunctionChainGuard::enter_with_budget(Self::chain_budget(server)) else {
+        let Ok(_guard) = FunctionChainGuard::enter() else {
             return Err(FunctionRunError::ChainLimitExceeded);
         };
-        let functions = self.resolve_functions(name)?;
-        let dispatcher = server.command_dispatcher.load();
-        // Vanilla runs function bodies with suppressed output (`withSuppressedOutput`).
-        let source = &source.clone().with_silent();
-        let mut result = FunctionResult::default();
-        for lines in functions {
-            if lines.iter().any(|line| line.starts_with('$')) && arguments.is_none() {
-                return Err(FunctionRunError::MissingArguments);
-            }
-            let mut substituted = Vec::with_capacity(lines.len());
-            for line in lines.iter() {
-                match (line.strip_prefix('$'), arguments) {
-                    (Some(template), Some(arguments)) => {
-                        substituted.push(substitute_macro(template, arguments)?);
-                    }
-                    _ => substituted.push(line.clone()),
-                }
-            }
 
-            FUNCTION_FRAMES.with_borrow_mut(|frames| frames.push(FunctionFrame::default()));
-            let outcome = (|| {
-                for line in &substituted {
-                    if let Some(error) = Self::boundary_limit() {
-                        return Err(error);
-                    }
-                    if !FunctionChainGuard::count_command() {
-                        return Err(FunctionRunError::CommandChainLimitExceeded);
-                    }
-                    let line_result = dispatcher.execute_input(line, source);
-                    result.executed += 1;
-                    let returned = FUNCTION_FRAMES.with_borrow_mut(|frames| {
-                        let frame = frames.last_mut()?;
-                        if frame.return_run {
-                            frame.return_run = false;
-                            frame.returned = Some(*line_result.as_ref().unwrap_or(&0));
-                        }
-                        frame.returned
-                    });
-                    if let Some(value) = returned {
-                        result.returned = Some(result.returned.unwrap_or(0) + value);
-                        break;
-                    }
-                    if let Some(error) = Self::boundary_limit() {
-                        return Err(error);
-                    }
-                }
-                Ok(())
-            })();
-            FUNCTION_FRAMES.with_borrow_mut(Vec::pop);
-            outcome?;
-        }
-        Ok(result)
+        self.visit_function_lines(name, |line| {
+            server
+                .command_dispatcher
+                .load()
+                .handle_command(source, line);
+        })
     }
 
-    #[cfg(test)]
     fn visit_function_lines(
         &self,
         name: &str,
         mut visit: impl FnMut(&str),
     ) -> Result<usize, FunctionRunError> {
+        let (functions_to_run, is_tag) = if let Some(tag_name) = name.strip_prefix('#') {
+            let tags = self
+                .function_tags
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(fns) = tags.get(tag_name) else {
+                return Err(FunctionRunError::Unknown(format!(
+                    "Unknown function tag: #{tag_name}"
+                )));
+            };
+            (fns.clone(), true)
+        } else {
+            (vec![name.to_string()], false)
+        };
+
+        let functions = {
+            let all_fns = self
+                .functions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut functions = Vec::with_capacity(functions_to_run.len());
+            for fn_id in functions_to_run {
+                let Some(lines) = all_fns.get(&fn_id) else {
+                    if !is_tag {
+                        return Err(FunctionRunError::Unknown(format!(
+                            "Unknown function: {fn_id}"
+                        )));
+                    }
+                    continue;
+                };
+                functions.push(Arc::clone(lines));
+            }
+            functions
+        };
+
         let mut total_executed = 0;
-        for lines in self.resolve_functions(name)? {
+        for lines in functions {
+            if let Some(error) = Self::boundary_limit() {
+                return Err(error);
+            }
             for line in lines.iter() {
                 if let Some(error) = Self::boundary_limit() {
                     return Err(error);
@@ -1468,85 +1432,6 @@ impl DatapackManager {
         Ok(total_executed)
     }
 
-    fn resolve_functions(&self, name: &str) -> Result<Vec<Arc<[String]>>, FunctionRunError> {
-        if let Some(tag_name) = name.strip_prefix('#') {
-            let functions_to_run = {
-                let tags = self
-                    .function_tags
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(members) = tags.get(tag_name) else {
-                    return Err(FunctionRunError::Unknown(format!(
-                        "Unknown function tag: #{tag_name}"
-                    )));
-                };
-                let mut names = Vec::new();
-                Self::collect_function_tag_members(
-                    &tags,
-                    members,
-                    &mut names,
-                    &mut vec![tag_name.to_string()],
-                );
-                names
-            };
-            let all_fns = self
-                .functions
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut functions = Vec::with_capacity(functions_to_run.len());
-            for fn_id in functions_to_run {
-                // Tag entries are optional in vanilla: unknown functions are skipped.
-                if let Some(lines) = all_fns.get(&fn_id) {
-                    functions.push(Arc::clone(lines));
-                }
-            }
-            return Ok(functions);
-        }
-
-        let all_fns = self
-            .functions
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(lines) = all_fns.get(name) else {
-            return Err(FunctionRunError::Unknown(format!(
-                "Unknown function: {name}"
-            )));
-        };
-        Ok(vec![Arc::clone(lines)])
-    }
-
-    /// Flattens a function tag's members, following `#tag` references and skipping cycles.
-    fn collect_function_tag_members<S: std::hash::BuildHasher>(
-        tags: &HashMap<String, Vec<String>, S>,
-        members: &[String],
-        names: &mut Vec<String>,
-        visited: &mut Vec<String>,
-    ) {
-        for member in members {
-            if let Some(nested) = member.strip_prefix('#') {
-                if visited.iter().any(|tag| tag == nested) {
-                    continue;
-                }
-                visited.push(nested.to_string());
-                if let Some(inner) = tags.get(nested) {
-                    Self::collect_function_tag_members(tags, inner, names, visited);
-                }
-            } else if !names.iter().any(|existing| existing == member) {
-                names.push(member.clone());
-            }
-        }
-    }
-
-    /// Vanilla `Commands#executeCommandInContext`: `Math.max(1, max_command_sequence_length)`.
-    fn chain_budget(server: &Server) -> usize {
-        let limit = server
-            .level_info
-            .load()
-            .game_rules
-            .max_command_sequence_length;
-        usize::try_from(limit.max(1)).unwrap_or(MAX_FUNCTION_CHAIN_COMMANDS)
-    }
-
     fn boundary_limit() -> Option<FunctionRunError> {
         if FUNCTION_CHAIN_HIT_COMMAND_LIMIT.with(Cell::get) {
             return Some(FunctionRunError::CommandChainLimitExceeded);
@@ -1558,127 +1443,76 @@ impl DatapackManager {
     }
 
     #[must_use]
-    /// The core pack every world requires; other embedded packs may be disabled.
-    pub fn is_required_pack(name: &str) -> bool {
-        name == "vanilla"
-    }
-
-    #[must_use]
     pub fn is_embedded_pack(name: &str) -> bool {
         pumpkin_world::generation::structure::template::all_embedded_datapack_names()
             .contains(&name)
-    }
-
-    /// The compile-time gametest pack is internal infrastructure with no vanilla
-    /// equivalent: vanilla's `PackRepository` only holds the core pack and real
-    /// world datapacks. Hide it from user-facing pack lists in release builds;
-    /// debug builds keep it visible for gametests.
-    #[must_use]
-    fn is_hidden_test_pack(name: &str) -> bool {
-        !cfg!(debug_assertions) && name == "pumpkin-unit-test"
     }
 
     pub fn get_all_known_packs(server: &Server) -> Vec<String> {
         let mut packs: Vec<String> =
             pumpkin_world::generation::structure::template::all_embedded_datapack_names()
                 .iter()
-                .filter(|name| !Self::is_hidden_test_pack(name))
                 .map(|name| (*name).to_owned())
                 .collect();
 
-        // Bundled feature packs that are known to the server independently of
-        // the compile-time structure/test resource embeddings.
-        for bundled in [
-            "trade_rebalance",
-            "minecart_improvements",
-            "redstone_experiments",
-        ] {
-            if !packs.iter().any(|p| p == bundled) {
-                packs.push(bundled.to_string());
+        for pack in available_packs(&server.basic_config.get_world_path(), false) {
+            if !packs.contains(&pack.id) {
+                packs.push(pack.id);
             }
         }
-
-        // World datapacks directory.
-        let datapacks_dir = server.basic_config.get_world_path().join("datapacks");
-        if let Ok(entries) = fs::read_dir(datapacks_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let file_name = entry.file_name().to_string_lossy().to_string();
-
-                if file_name.starts_with('.') {
-                    continue;
-                }
-
-                if path.is_dir()
-                    || path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-                {
-                    let pack_name = format!("file/{file_name}");
-                    if !packs.iter().any(|p| p == &pack_name) {
-                        packs.push(pack_name);
-                    }
-                }
-            }
-        }
-
-        let level_info = server.level_info.load();
-
-        for pack in &level_info.data_packs.enabled {
-            if !packs.iter().any(|p| p == pack) {
-                packs.push(pack.clone());
-            }
-        }
-
-        for pack in &level_info.data_packs.disabled {
-            if !packs.iter().any(|p| p == pack) {
-                packs.push(pack.clone());
-            }
-        }
-
-        packs
-    }
-
-    /// Builds the exposed enabled-pack list from the embedded, disabled and
-    /// world-enabled sets. Pure so the filtering can be unit tested without a
-    /// running server.
-    fn compute_enabled_packs(disabled: &[String], world_enabled: &[String]) -> Vec<String> {
-        // Only the required core pack (`vanilla`) is always enabled; other
-        // compile-time embedded packs follow the disabled list.
-        let mut packs: Vec<String> =
-            pumpkin_world::generation::structure::template::all_embedded_datapack_names()
-                .iter()
-                .copied()
-                .filter(|name| !Self::is_hidden_test_pack(name))
-                .filter(|name| Self::is_required_pack(name) || !disabled.iter().any(|d| d == name))
-                .map(str::to_owned)
-                .collect();
-
-        for pack in world_enabled {
-            if !packs.iter().any(|existing| existing == pack) {
-                packs.push(pack.clone());
-            }
-        }
-
         packs
     }
 
     pub fn get_enabled_packs(server: &Server) -> Vec<String> {
-        let level_info = server.level_info.load();
-        Self::compute_enabled_packs(
-            &level_info.data_packs.disabled,
-            &level_info.data_packs.enabled,
-        )
+        // Compile-time embedded datapacks cannot be disabled at runtime, so
+        // expose them as permanently enabled.
+        let mut packs: Vec<String> =
+            pumpkin_world::generation::structure::template::all_embedded_datapack_names()
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect();
+
+        // Zip packs stay in `level.dat` for vanilla, but Pumpkin can't load them.
+        let world_path = server.basic_config.get_world_path();
+        for pack in &server.level_info.load().data_packs.enabled {
+            if !is_world_archive_pack(&world_path, pack)
+                && !packs.iter().any(|existing| existing == pack)
+            {
+                packs.push(pack.clone());
+            }
+        }
+
+        packs
     }
 
     pub fn get_available_packs(server: &Server) -> Vec<String> {
         let enabled = Self::get_enabled_packs(server);
-        let all = Self::get_all_known_packs(server);
-        all.into_iter().filter(|p| !enabled.contains(p)).collect()
+        let level_info = server.level_info.load();
+        // Vanilla lists only packs this world's features allow.
+        available_packs(&server.basic_config.get_world_path(), false)
+            .into_iter()
+            .filter(|pack| {
+                !enabled.contains(&pack.id)
+                    && missing_flags(&pack.requested_features, &level_info.enabled_features)
+                        .is_empty()
+            })
+            .map(|pack| pack.id)
+            .collect()
     }
 
     pub fn find_pack_name(server: &Server, input: &str) -> Option<String> {
-        let known = Self::get_all_known_packs(server);
+        Self::resolve_pack_name(&Self::get_all_known_packs(server), input)
+    }
+
+    /// The pack `/datapack disable` targets. Vanilla drops a pack that became unreadable from the
+    /// selection on reload, but Pumpkin keeps it in `DataPacks.Enabled`, so it stays removable.
+    pub fn find_pack_to_disable(server: &Server, input: &str) -> Option<String> {
+        Self::find_pack_name(server, input)
+            .or_else(|| Self::resolve_pack_name(&Self::get_enabled_packs(server), input))
+    }
+
+    /// Resolves `input` to one of `known`, also matching a world pack's name without `file/`.
+    fn resolve_pack_name(known: &[String], input: &str) -> Option<String> {
         if let Some(p) = known.iter().find(|p| *p == input) {
             return Some(p.clone());
         }
@@ -1698,14 +1532,25 @@ impl DatapackManager {
     pub fn get_pack_info(server: &Server, name_or_id: &str) -> Option<DatapackInfo> {
         let resolved_name = Self::find_pack_name(server, name_or_id)?;
         let enabled_packs = Self::get_enabled_packs(server);
-        let is_enabled = enabled_packs.contains(&resolved_name);
-
         let loaded = server.datapack_manager.get_loaded_packs();
-        if let Some(pack) = loaded
-            .iter()
-            .find(|p| p.id == resolved_name || p.name == resolved_name)
-        {
-            return Some(DatapackInfo {
+        Some(Self::pack_info(
+            server,
+            &resolved_name,
+            &enabled_packs,
+            &loaded,
+        ))
+    }
+
+    /// Details of the known pack `resolved_name`.
+    fn pack_info(
+        server: &Server,
+        resolved_name: &str,
+        enabled_packs: &[String],
+        loaded: &[LoadedDatapack],
+    ) -> DatapackInfo {
+        let is_enabled = enabled_packs.iter().any(|pack| pack == resolved_name);
+        if let Some(pack) = loaded.iter().find(|p| p.id == resolved_name) {
+            return DatapackInfo {
                 id: pack.id.clone(),
                 name: pack.name.clone(),
                 description: pack.description.clone(),
@@ -1713,7 +1558,7 @@ impl DatapackManager {
                 is_enabled,
                 recipe_count: pack.recipe_count,
                 function_count: pack.function_count,
-            });
+            };
         }
 
         let (id, name, description, pack_format) = if resolved_name == "vanilla" {
@@ -1721,14 +1566,14 @@ impl DatapackManager {
                 "vanilla".to_string(),
                 "vanilla".to_string(),
                 "The default data pack".to_string(),
-                CURRENT_DATA_PACK_FORMAT,
+                61,
             )
-        } else if Self::is_embedded_pack(&resolved_name) {
+        } else if Self::is_embedded_pack(resolved_name) {
             (
-                resolved_name.clone(),
-                resolved_name.clone(),
+                resolved_name.to_owned(),
+                resolved_name.to_owned(),
                 format!("Embedded datapack: {resolved_name}"),
-                CURRENT_DATA_PACK_FORMAT,
+                61,
             )
         } else if let Some(stripped) = resolved_name.strip_prefix("file/") {
             let pack_path = server
@@ -1736,23 +1581,18 @@ impl DatapackManager {
                 .get_world_path()
                 .join("datapacks")
                 .join(stripped);
-            let metadata = read_pack_mcmeta(&pack_path);
-            (
-                resolved_name.clone(),
-                stripped.to_string(),
-                metadata.description,
-                metadata.format.max,
-            )
+            let (desc, format, _) = read_pack_mcmeta(&pack_path);
+            (resolved_name.to_owned(), stripped.to_string(), desc, format)
         } else {
             (
-                resolved_name.clone(),
-                resolved_name.clone(),
+                resolved_name.to_owned(),
+                resolved_name.to_owned(),
                 format!("Bundled datapack: {resolved_name}"),
-                CURRENT_DATA_PACK_FORMAT,
+                61,
             )
         };
 
-        Some(DatapackInfo {
+        DatapackInfo {
             id,
             name,
             description,
@@ -1760,30 +1600,29 @@ impl DatapackManager {
             is_enabled,
             recipe_count: 0,
             function_count: 0,
-        })
+        }
+    }
+
+    /// Details of `packs`, already resolved ids, without rescanning the packs per entry.
+    fn pack_infos(server: &Server, packs: &[String]) -> Vec<DatapackInfo> {
+        let enabled_packs = Self::get_enabled_packs(server);
+        let loaded = server.datapack_manager.get_loaded_packs();
+        packs
+            .iter()
+            .map(|pack| Self::pack_info(server, pack, &enabled_packs, &loaded))
+            .collect()
     }
 
     pub fn list_all_packs(server: &Server) -> Vec<DatapackInfo> {
-        let all = Self::get_all_known_packs(server);
-        all.into_iter()
-            .filter_map(|p| Self::get_pack_info(server, &p))
-            .collect()
+        Self::pack_infos(server, &Self::get_all_known_packs(server))
     }
 
     pub fn list_enabled_packs(server: &Server) -> Vec<DatapackInfo> {
-        let enabled = Self::get_enabled_packs(server);
-        enabled
-            .into_iter()
-            .filter_map(|p| Self::get_pack_info(server, &p))
-            .collect()
+        Self::pack_infos(server, &Self::get_enabled_packs(server))
     }
 
     pub fn list_available_packs(server: &Server) -> Vec<DatapackInfo> {
-        let available = Self::get_available_packs(server);
-        available
-            .into_iter()
-            .filter_map(|p| Self::get_pack_info(server, &p))
-            .collect()
+        Self::pack_infos(server, &Self::get_available_packs(server))
     }
 
     pub fn is_pack_enabled(server: &Server, name: &str) -> bool {
@@ -1793,134 +1632,129 @@ impl DatapackManager {
         Self::get_enabled_packs(server).contains(&resolved)
     }
 
-    /// Returns the declared format range of an on-disk `file/<name>` pack.
-    fn pack_file_format(server: &Server, name: &str) -> Option<PackFormatRange> {
-        let stripped = name.strip_prefix("file/")?;
-        let pack_path = server
-            .basic_config
-            .get_world_path()
-            .join("datapacks")
-            .join(stripped);
-        Some(read_pack_mcmeta(&pack_path).format)
-    }
-
-    /// Enables a pack and returns its resolved id plus the reload result, with a
-    /// typed error so command callers can map it to the matching translation error.
-    pub fn enable_pack_checked(
-        server: &Arc<Server>,
-        name: &str,
-        position: DatapackEnablePosition,
-    ) -> Result<(String, Result<(), String>), DatapackError> {
-        let Some(resolved_name) = Self::find_pack_name(server, name) else {
-            return Err(DatapackError::Unknown(name.to_string()));
-        };
-
-        let enabled = Self::get_enabled_packs(server);
-        if enabled.contains(&resolved_name) {
-            return Err(DatapackError::AlreadyEnabled(resolved_name));
-        }
-
-        // Vanilla refuses to enable a pack whose declared data pack format does
-        // not match the game's (PackCompatibility.forVersion). Embedded packs
-        // have no on-disk mcmeta and are always treated as current.
-        if let Some(pack_format) = Self::pack_file_format(server, &resolved_name) {
-            let current = CURRENT_DATA_PACK_FORMAT;
-            if pack_format_compatibility(pack_format, current) != PackCompatibility::Compatible {
-                tracing::warn!(
-                    "Refusing to enable datapack '{resolved_name}': formats {}-{} are incompatible with the game's format {current}",
-                    pack_format.min,
-                    pack_format.max
-                );
-                return Err(DatapackError::Incompatible(resolved_name));
-            }
-        }
-
-        // Resolve a before/after anchor up front; an invalid anchor must not
-        // mutate world info.
-        let after = matches!(&position, DatapackEnablePosition::After(_));
-        let (fixed_index, anchor) = match position {
-            DatapackEnablePosition::First => (Some(0), None),
-            DatapackEnablePosition::Last => (None, None),
-            DatapackEnablePosition::Before(existing) | DatapackEnablePosition::After(existing) => {
-                let Some(existing_pack) = Self::find_pack_name(server, &existing) else {
-                    return Err(DatapackError::UnknownAnchor(existing));
-                };
-                if !enabled.contains(&existing_pack) {
-                    return Err(DatapackError::NotEnabled(existing_pack));
-                }
-                (None, Some((existing_pack, after)))
-            }
-        };
-
-        let embedded_prefix = enabled
-            .iter()
-            .take_while(|p| Self::is_embedded_pack(p.as_str()))
-            .count();
-
-        let target = resolved_name;
-        server.level_info.rcu(|level_info| {
-            let mut new_info = (**level_info).clone();
-            new_info.data_packs.disabled.retain(|p| p != &target);
-            new_info.data_packs.enabled.retain(|p| p != &target);
-
-            let insert_at = match (fixed_index, &anchor) {
-                (Some(idx), _) => idx,
-                (None, Some((anchor_pack, after))) => {
-                    let exposed_index = enabled.iter().position(|p| p == anchor_pack).unwrap_or(0);
-                    let insert_index = exposed_index + usize::from(*after);
-                    configurable_index(
-                        insert_index,
-                        embedded_prefix,
-                        new_info.data_packs.enabled.len(),
-                    )
-                }
-                (None, None) => new_info.data_packs.enabled.len(),
-            };
-            new_info
-                .data_packs
-                .enabled
-                .insert(insert_at, target.clone());
-            new_info
-        });
-
-        if let Err(err) = server.save_world_info() {
-            tracing::error!("Failed to save world info: {err}");
-        }
-
-        let reload = server.reload_datapacks();
-        if let Err(err) = &reload {
-            tracing::warn!("Datapack reload failed after enable: {err}");
-        }
-        Ok((target, reload))
-    }
-
     pub fn enable_pack(
         server: &Arc<Server>,
         name: &str,
         position: DatapackEnablePosition,
     ) -> Result<(), String> {
-        Self::enable_pack_checked(server, name, position)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let Some(resolved_name) = Self::find_pack_name(server, name) else {
+            return Err(format!("Unknown datapack '{name}'"));
+        };
+
+        let enabled = Self::get_enabled_packs(server);
+        if enabled.contains(&resolved_name) {
+            return Err(format!("Datapack '{resolved_name}' is already enabled"));
+        }
+        let Some(missing) = Self::missing_features(server, &resolved_name) else {
+            return Err(format!("Unknown datapack '{resolved_name}'"));
+        };
+        if !missing.is_empty() {
+            return Err(no_flags_error(&resolved_name, &missing));
+        }
+
+        let target = resolved_name;
+        match position {
+            DatapackEnablePosition::First => {
+                server.level_info.rcu(|level_info| {
+                    let mut new_info = (**level_info).clone();
+                    new_info.data_packs.disabled.retain(|p| p != &target);
+                    new_info.data_packs.enabled.retain(|p| p != &target);
+                    new_info.data_packs.enabled.insert(0, target.clone());
+                    new_info
+                });
+            }
+            DatapackEnablePosition::Last => {
+                server.level_info.rcu(|level_info| {
+                    let mut new_info = (**level_info).clone();
+                    new_info.data_packs.disabled.retain(|p| p != &target);
+                    new_info.data_packs.enabled.retain(|p| p != &target);
+                    new_info.data_packs.enabled.push(target.clone());
+                    new_info
+                });
+            }
+            DatapackEnablePosition::Before(existing_name) => {
+                let Some(existing_pack) = Self::find_pack_name(server, &existing_name) else {
+                    return Err(format!("Unknown existing datapack '{existing_name}'"));
+                };
+                if !enabled.contains(&existing_pack) {
+                    return Err(format!("Datapack '{existing_pack}' is not enabled"));
+                }
+                server.level_info.rcu(|level_info| {
+                    let mut new_info = (**level_info).clone();
+                    new_info.data_packs.disabled.retain(|p| p != &target);
+                    new_info.data_packs.enabled.retain(|p| p != &target);
+                    if let Some(idx) = new_info
+                        .data_packs
+                        .enabled
+                        .iter()
+                        .position(|p| p == &existing_pack)
+                    {
+                        new_info.data_packs.enabled.insert(idx, target.clone());
+                    } else {
+                        new_info.data_packs.enabled.push(target.clone());
+                    }
+                    new_info
+                });
+            }
+            DatapackEnablePosition::After(existing_name) => {
+                let Some(existing_pack) = Self::find_pack_name(server, &existing_name) else {
+                    return Err(format!("Unknown existing datapack '{existing_name}'"));
+                };
+                if !enabled.contains(&existing_pack) {
+                    return Err(format!("Datapack '{existing_pack}' is not enabled"));
+                }
+                server.level_info.rcu(|level_info| {
+                    let mut new_info = (**level_info).clone();
+                    new_info.data_packs.disabled.retain(|p| p != &target);
+                    new_info.data_packs.enabled.retain(|p| p != &target);
+                    if let Some(idx) = new_info
+                        .data_packs
+                        .enabled
+                        .iter()
+                        .position(|p| p == &existing_pack)
+                    {
+                        new_info.data_packs.enabled.insert(idx + 1, target.clone());
+                    } else {
+                        new_info.data_packs.enabled.push(target.clone());
+                    }
+                    new_info
+                });
+            }
+        }
+
+        if let Err(err) = server.save_world_info() {
+            tracing::error!("Failed to save world info: {err}");
+        }
+
+        server.reload_datapacks(server);
+        Ok(())
     }
 
-    /// Disables a pack and returns its resolved id plus the reload result.
-    pub fn disable_pack_checked(
-        server: &Arc<Server>,
-        name: &str,
-    ) -> Result<(String, Result<(), String>), DatapackError> {
-        let Some(target_pack) = Self::find_pack_name(server, name) else {
-            return Err(DatapackError::Unknown(name.to_string()));
+    pub fn disable_pack(server: &Arc<Server>, name: &str) -> Result<(), String> {
+        let Some(target_pack) = Self::find_pack_to_disable(server, name) else {
+            return Err(format!("Unknown datapack '{name}'"));
         };
 
         let enabled = Self::get_enabled_packs(server);
         if !enabled.contains(&target_pack) {
-            return Err(DatapackError::NotEnabled(name.to_string()));
+            return Err(format!("Datapack '{target_pack}' is not enabled"));
         }
 
-        // Embedded packs are re-enabled on every load, so they cannot be disabled.
         if Self::is_embedded_pack(&target_pack) {
-            return Err(DatapackError::Embedded(target_pack));
+            return Err(format!(
+                "Cannot disable embedded datapack '{target_pack}' because it is compiled into the server"
+            ));
+        }
+        if Self::is_feature_pack(&target_pack) {
+            return Err(format!(
+                "Pack '{target_pack}' cannot be disabled, since it is part of an enabled flag!"
+            ));
+        }
+        // Vanilla `DataPackCommand.getPack` checks the flags when disabling too.
+        if let Some(missing) = Self::missing_features(server, &target_pack)
+            && !missing.is_empty()
+        {
+            return Err(no_flags_error(&target_pack, &missing));
         }
 
         let target = target_pack;
@@ -1937,161 +1771,24 @@ impl DatapackManager {
             tracing::error!("Failed to save world info: {err}");
         }
 
-        let reload = server.reload_datapacks();
-        if let Err(err) = &reload {
-            tracing::warn!("Datapack reload failed after disable: {err}");
-        }
-        Ok((target, reload))
-    }
-
-    pub fn disable_pack(server: &Arc<Server>, name: &str) -> Result<(), String> {
-        Self::disable_pack_checked(server, name)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        server.reload_datapacks(server);
+        Ok(())
     }
 
     pub fn reload(server: &Arc<Server>) -> Result<(), String> {
-        server.reload_datapacks()
+        server.reload_datapacks(server);
+        Ok(())
     }
 
     pub fn execute_function_from_console(
         server: &Arc<Server>,
         name: &str,
     ) -> Result<usize, String> {
-        let source = crate::command::CommandSender::Console
-            .into_source(server)
-            .ok_or_else(|| "no overworld is loaded".to_string())?;
+        let source = crate::command::CommandSender::Console.into_source(server);
         server
             .datapack_manager
             .execute_function(server, &source, name)
             .map_err(|error| error.to_string())
-    }
-}
-
-/// Outcome of running a function or function tag.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FunctionResult {
-    /// Number of command lines that ran.
-    pub executed: usize,
-    /// Sum of the values passed to `return`, if any function returned.
-    pub returned: Option<i32>,
-}
-
-#[derive(Default)]
-struct FunctionFrame {
-    returned: Option<i32>,
-    return_run: bool,
-}
-
-thread_local! {
-    // Functions run synchronously on the calling thread, nested calls included.
-    static FUNCTION_FRAMES: std::cell::RefCell<Vec<FunctionFrame>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Makes the innermost running function stop after the current line with `value`.
-pub fn return_from_function(value: i32) {
-    FUNCTION_FRAMES.with_borrow_mut(|frames| {
-        if let Some(frame) = frames.last_mut() {
-            frame.returned = Some(value);
-        }
-    });
-}
-
-/// Makes the innermost running function return the result of the current line.
-pub fn return_run_from_function() {
-    FUNCTION_FRAMES.with_borrow_mut(|frames| {
-        if let Some(frame) = frames.last_mut() {
-            frame.return_run = true;
-        }
-    });
-}
-
-/// Mirrors `MacroFunction.stringify`.
-fn stringify_macro_argument(tag: &NbtTag) -> String {
-    fn decimal(value: f64) -> String {
-        let text = format!("{value:.15}");
-        let text = text.trim_end_matches('0').trim_end_matches('.');
-        if text == "-0" {
-            "-0".to_string()
-        } else {
-            text.to_string()
-        }
-    }
-    match tag {
-        NbtTag::Float(v) => decimal(f64::from(*v)),
-        NbtTag::Double(v) => decimal(*v),
-        NbtTag::Byte(v) => v.to_string(),
-        NbtTag::Short(v) => v.to_string(),
-        NbtTag::Long(v) => v.to_string(),
-        NbtTag::String(v) => v.to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn substitute_macro(template: &str, arguments: &NbtCompound) -> Result<String, FunctionRunError> {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find("$(") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find(')') else {
-            return Err(FunctionRunError::Instantiation(format!(
-                "Unterminated macro argument in: {template}"
-            )));
-        };
-        let key = &after[..end];
-        let Some(value) = arguments.get(key) else {
-            return Err(FunctionRunError::MissingArgument(key.to_string()));
-        };
-        out.push_str(&stringify_macro_argument(value));
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
-}
-
-/// Mirrors vanilla StringTemplate#fromString: every $(name) must be closed and have
-/// a non-empty name of letters, digits or underscores, and a macro line needs one.
-fn validate_macro_template(template: &str) -> Result<(), String> {
-    let mut cursor = 0usize;
-    let mut variables = 0usize;
-    while let Some(offset) = template[cursor..].find("$(") {
-        let open = cursor + offset;
-        let name_start = open + 2;
-        let Some(close_offset) = template[name_start..].find(')') else {
-            return Err("Unterminated macro variable".to_string());
-        };
-        let close = name_start + close_offset;
-        let name = &template[name_start..close];
-        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err(format!("Invalid macro variable name '{name}'"));
-        }
-        variables += 1;
-        cursor = close + 1;
-    }
-    if variables == 0 {
-        return Err("No variables in macro".to_string());
-    }
-    Ok(())
-}
-
-/// Rejects invalid macro lines at load time, as vanilla FunctionBuilder#addMacro does.
-fn validate_macro_functions(functions: &mut HashMap<String, Vec<String>>) {
-    let mut invalid = Vec::new();
-    for (id, lines) in functions.iter_mut() {
-        lines.retain(|line| {
-            line.strip_prefix('$')
-                .is_none_or(|template| match validate_macro_template(template) {
-                    Ok(()) => true,
-                    Err(reason) => {
-                        invalid.push((id.clone(), reason));
-                        false
-                    }
-                })
-        });
-    }
-    for (id, reason) in invalid {
-        tracing::warn!("Invalid macro in function '{id}': {reason}");
     }
 }
 
@@ -2101,6 +1798,7 @@ fn parse_structure_resource_location(resource_location: &str) -> Result<(&str, &
         .unwrap_or(("minecraft", resource_location));
 
     if namespace.is_empty()
+        || namespace.bytes().all(|byte| byte == b'.')
         || !namespace.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
         })
@@ -2114,7 +1812,7 @@ fn parse_structure_resource_location(resource_location: &str) -> Result<(&str, &
     if path.is_empty()
         || path
             .split('/')
-            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+            .any(|segment| segment.is_empty() || segment.bytes().all(|byte| byte == b'.'))
         || !path.bytes().all(|byte| {
             byte.is_ascii_lowercase()
                 || byte.is_ascii_digit()
@@ -2131,10 +1829,7 @@ fn build_damage_type_registry(
     mut all_damage_type_defs: HashMap<String, DamageTypeDefinition>,
 ) -> DamageTypeRegistry {
     let mut damage_type_registry: DamageTypeRegistry = HashMap::new();
-    // Vanilla assigns int registry ids; Pumpkin's generated DamageType id is a u8, so a pack
-    // adding more custom types than the id space holds gets an explicit skip instead of a
-    // silent id collision.
-    let mut next_custom_id: u16 = 51;
+    let mut next_custom_id = 51u8;
     let mut static_map: HashMap<String, &'static DamageType> = HashMap::new();
     let mut names = Vec::new();
 
@@ -2146,18 +1841,16 @@ fn build_damage_type_registry(
             continue;
         };
         let path = id.split_once(':').map_or(id.as_str(), |(_, p)| p);
-        let numeric_id = if let Some(vanilla_dt) = pumpkin_data::damage::DamageType::from_name(path)
+        let numeric_id = pumpkin_data::damage::DamageType::from_name(path)
             .or_else(|| pumpkin_data::damage::DamageType::from_name(&id))
-        {
-            vanilla_dt.id
-        } else {
-            let Ok(numeric_id) = u8::try_from(next_custom_id) else {
-                tracing::error!("Skipping datapack damage type '{id}': no registry id left");
-                continue;
-            };
-            next_custom_id += 1;
-            numeric_id
-        };
+            .map_or_else(
+                || {
+                    let nid = next_custom_id;
+                    next_custom_id = next_custom_id.saturating_add(1);
+                    nid
+                },
+                |vanilla_dt| vanilla_dt.id,
+            );
 
         let dt = damage_type_loader::to_damage_type(numeric_id, &def);
         let nbt_data = damage_type_loader::to_registry_nbt_bytes(&def);
@@ -2186,162 +1879,19 @@ fn build_damage_type_registry(
     damage_type_registry
 }
 
-fn normalize_id(id: &str) -> String {
-    if id.contains(':') {
-        id.to_string()
-    } else {
-        format!("minecraft:{id}")
-    }
-}
-
-fn collect_block_tag(
-    tags: &HashMap<String, function_loader::BlockTagEntry>,
-    tag: &str,
-    ids: &mut Vec<u16>,
-    visited: &mut Vec<String>,
-) {
-    let tag = normalize_id(tag);
-    if visited.contains(&tag) {
-        return;
-    }
-    visited.push(tag.clone());
-    let entry = tags.get(&tag);
-    if !entry.is_some_and(|e| e.replace)
-        && let Some(builtin) =
-            pumpkin_data::tag::get_tag_ids(pumpkin_data::tag::RegistryKey::Block, &tag).or_else(
-                || {
-                    pumpkin_data::tag::get_tag_ids(
-                        pumpkin_data::tag::RegistryKey::Block,
-                        tag.strip_prefix("minecraft:").unwrap_or(&tag),
-                    )
-                },
-            )
-    {
-        ids.extend_from_slice(builtin);
-    }
-    let Some(entry) = entry else {
-        return;
-    };
-    for value in &entry.values {
-        if let Some(nested) = value.strip_prefix('#') {
-            collect_block_tag(tags, nested, ids, visited);
-        } else if let Some(block) = pumpkin_data::Block::from_name(&normalize_id(value)) {
-            ids.push(block.id.as_u16());
-        }
-    }
-}
-
-/// True when `tag_id` lists the entry directly or through a nested `#tag` reference.
-///
-/// Vanilla expands tag references when it builds a tag, so membership must follow them.
-/// `visited` stops reference cycles.
-fn tag_contains_entry<S: std::hash::BuildHasher>(
-    tags: &HashMap<String, DynamicTagEntry, S>,
-    tag_id: &str,
-    full_entry: &str,
-    raw_entry: &str,
-    key: Option<pumpkin_data::tag::RegistryKey>,
-    visited: &mut Vec<String>,
-) -> bool {
-    let tag = normalize_id(tag_id.strip_prefix('#').unwrap_or(tag_id));
-    if visited.contains(&tag) {
-        return false;
-    }
-    visited.push(tag.clone());
-    let Some(entry) = tags.get(&tag) else {
-        return builtin_tag_contains(key, &tag, full_entry);
-    };
-    entry.values.iter().any(|value| {
-        value.strip_prefix('#').map_or_else(
-            || value == full_entry || value == raw_entry,
-            |nested| tag_contains_entry(tags, nested, full_entry, raw_entry, key, visited),
-        )
-    })
-}
-
-/// True when the builtin tag `tag_id` lists `full_entry`, whose members are bare names.
-fn builtin_tag_contains(
-    key: Option<pumpkin_data::tag::RegistryKey>,
-    tag_id: &str,
-    full_entry: &str,
-) -> bool {
-    let tag = normalize_id(tag_id.strip_prefix('#').unwrap_or(tag_id));
-    let Some(key) = key else {
-        return false;
-    };
-    pumpkin_data::tag::get_tag_values(key, &tag).is_some_and(|members| {
-        members
-            .iter()
-            .any(|member| normalize_id(member) == full_entry)
-    })
-}
-
-/// Expands a generic datapack tag into a flat, first-seen-ordered list of members,
-/// following nested #tag references like vanilla TagLoader#tryBuildTag's `LinkedHashSet`.
-fn collect_generic_tag_values<S: std::hash::BuildHasher>(
-    tags: &HashMap<String, DynamicTagEntry, S>,
-    tag_id: &str,
-    values: &mut Vec<String>,
-    visited: &mut Vec<String>,
-) {
-    let tag = normalize_id(tag_id.strip_prefix('#').unwrap_or(tag_id));
-    if visited.contains(&tag) {
-        return;
-    }
-    visited.push(tag.clone());
-    let Some(entry) = tags.get(&tag).or_else(|| tags.get(tag_id)) else {
-        return;
-    };
-    for value in &entry.values {
-        if let Some(nested) = value.strip_prefix('#') {
-            collect_generic_tag_values(tags, nested, values, visited);
-        } else if !values.contains(value) {
-            values.push(value.clone());
-        }
-    }
-}
-
-/// Maps a feature flag id or bundled pack name onto the known vanilla flags
-/// (`FeatureFlags.REGISTRY`). Unknown ids are ignored, like the registry does.
-fn known_feature_flag(id: &str) -> Option<&'static str> {
-    let bare = id.strip_prefix("minecraft:").unwrap_or(id);
-    Some(match bare {
-        "vanilla" => "minecraft:vanilla",
-        "trade_rebalance" => "minecraft:trade_rebalance",
-        "minecart_improvements" => "minecraft:minecart_improvements",
-        "redstone_experiments" => "minecraft:redstone_experiments",
-        _ => return None,
-    })
-}
-
-fn category_registry_key(category: &str) -> Option<pumpkin_data::tag::RegistryKey> {
-    use pumpkin_data::tag::RegistryKey;
-    Some(match category {
-        "block" => RegistryKey::Block,
-        "item" => RegistryKey::Item,
-        "entity_type" => RegistryKey::EntityType,
-        "fluid" => RegistryKey::Fluid,
-        "game_event" => RegistryKey::GameEvent,
-        "enchantment" => RegistryKey::Enchantment,
-        "damage_type" => RegistryKey::DamageType,
-        "worldgen/biome" => RegistryKey::WorldgenBiome,
-        _ => return None,
-    })
-}
-
 struct PackContentAccumulators<'a> {
     recipes: &'a mut Vec<DynamicRecipe>,
     functions: &'a mut HashMap<String, Vec<String>>,
     function_tags: &'a mut HashMap<String, Vec<String>>,
-    block_tags: &'a mut HashMap<String, function_loader::BlockTagEntry>,
-    item_tags: &'a mut HashMap<String, Vec<String>>,
     test_instances: &'a mut TestInstanceRegistry,
     damage_types: &'a mut HashMap<String, DamageTypeDefinition>,
     context_int_providers: &'a mut ContextProviderRegistry,
     context_float_providers: &'a mut ContextProviderRegistry,
     loot_tables: &'a mut HashMap<String, Arc<DynamicLootTable>>,
     dynamic_registries: &'a mut HashMap<String, HashMap<String, RegistryEntryData>>,
+    dimension_definitions: Option<&'a mut HashMap<String, serde_json::Value>>,
     trade_registry: &'a mut TradeRegistry,
+    advancements: &'a mut HashMap<String, advancement_loader::DynamicAdvancementDefinition>,
     predicates: &'a mut HashMap<String, serde_json::Value>,
     item_modifiers: &'a mut HashMap<String, serde_json::Value>,
     slot_sources: &'a mut HashMap<String, serde_json::Value>,
@@ -2364,132 +1914,103 @@ struct PackContentCounts {
     trade_sets: usize,
     trades: usize,
     trade_tags: usize,
+    advancements: usize,
     predicates: usize,
     item_modifiers: usize,
     slot_sources: usize,
     tags: usize,
 }
 
-fn find_bundled_datapack_dir(pack_name: &str) -> Option<PathBuf> {
-    let sub = format!("assets/datapack/data/minecraft/datapacks/{pack_name}");
-    let candidates = [
-        PathBuf::from(&sub),
+/// The bundled copies of the vanilla jar's `data/minecraft/datapacks`, which hold the feature
+/// packs, in lookup order.
+fn bundled_datapacks_dirs() -> Vec<PathBuf> {
+    let sub = "assets/datapack/data/minecraft/datapacks";
+    let mut dirs = vec![
+        PathBuf::from(sub),
         PathBuf::from(format!("../{sub}")),
         PathBuf::from(format!("../../{sub}")),
     ];
-    for candidate in candidates {
-        if candidate.is_dir() {
-            return Some(candidate);
-        }
-    }
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let path = Path::new(&manifest_dir).join(format!("../../{sub}"));
-        if path.is_dir() {
-            return Some(path);
-        }
+        dirs.push(Path::new(&manifest_dir).join(format!("../../{sub}")));
     }
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_dir) = exe_path.parent()
     {
-        for ancestor in exe_dir.ancestors().take(5) {
-            let path = ancestor.join(&sub);
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
+        dirs.extend(
+            exe_dir
+                .ancestors()
+                .take(5)
+                .map(|ancestor| ancestor.join(sub)),
+        );
     }
-    None
+    dirs.retain(|dir| dir.is_dir());
+    dirs
 }
 
-fn load_bundled_datapacks(
-    enabled_packs: &[String],
-    acc: &mut PackContentAccumulators<'_>,
-    loaded_packs_vec: &mut Vec<LoadedDatapack>,
-) {
-    for bundled in [
-        "trade_rebalance",
-        "minecart_improvements",
-        "redstone_experiments",
-    ] {
-        let is_enabled = enabled_packs.iter().any(|p| {
-            p == bundled
-                || p == &format!("minecraft:{bundled}")
-                || p == &format!("file/{bundled}")
-                || p.strip_prefix("file/") == Some(bundled)
-                || p.strip_prefix("minecraft:") == Some(bundled)
-        });
-        let already_loaded = loaded_packs_vec.iter().any(|p| {
-            p.id == bundled || p.id == format!("minecraft:{bundled}") || p.name == bundled
-        });
-        if is_enabled
-            && !already_loaded
-            && let Some(pack_path) = find_bundled_datapack_dir(bundled)
-        {
-            let metadata = read_pack_mcmeta(&pack_path);
-            let counts = load_pack_contents(&pack_path, acc);
-            info!(
-                "Loaded bundled datapack '{bundled}': {} recipe(s), {} function(s), {} test instance(s), {} damage type(s), {} int provider(s), {} float provider(s), {} loot table(s), {} structure(s), {} template pool(s), {} processor list(s), {} dynamic registry entry/entries, {} trade set(s), {} trade(s), {} predicate(s), {} tag(s)",
-                counts.recipes,
-                counts.functions,
-                counts.test_instances,
-                counts.damage_types,
-                counts.int_providers,
-                counts.float_providers,
-                counts.loot_tables,
-                counts.structures,
-                counts.template_pools,
-                counts.processor_lists,
-                counts.dynamic_registries,
-                counts.trade_sets,
-                counts.trades,
-                counts.predicates,
-                counts.tags,
+/// The folder packs in a world's `datapacks` directory, by folder name.
+fn world_pack_dirs(datapacks_dir: &Path) -> Vec<(String, PathBuf)> {
+    if !datapacks_dir.is_dir() {
+        return Vec::new();
+    }
+    let entries = match fs::read_dir(datapacks_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warn!(
+                "Failed to read datapacks directory '{}': {error}",
+                datapacks_dir.display()
             );
-            loaded_packs_vec.push(LoadedDatapack {
-                id: format!("minecraft:{bundled}"),
-                name: bundled.to_string(),
-                description: metadata.description,
-                pack_format: metadata.format.max,
-                root_path: pack_path,
-                recipe_count: counts.recipes,
-                function_count: counts.functions,
-                known_packs: metadata.known_packs,
-                requested_features: metadata.requested_features,
-            });
+            return Vec::new();
         }
-    }
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .filter(|(name, path)| !name.starts_with('.') && path.is_dir())
+        .collect()
 }
 
-fn scan_datapacks_dir(
+/// Loads the enabled world and feature packs in `DataPacks.Enabled` order, so a later pack
+/// overrides an earlier one like in vanilla `MultiPackResourceManager`.
+// TODO: recipes don't follow that yet: every pack's recipes are appended and lookups take the
+// first match, so an earlier pack wins a duplicate recipe id.
+fn load_enabled_packs(
     datapacks_dir: &Path,
     enabled_packs: &[String],
     acc: &mut PackContentAccumulators<'_>,
     loaded_packs_vec: &mut Vec<LoadedDatapack>,
-) -> Result<(), String> {
-    if !datapacks_dir.is_dir() {
-        return Ok(());
-    }
-
-    let mut first_failure: Option<String> = None;
-    for file_name in enabled_world_pack_dirs(datapacks_dir, enabled_packs) {
-        let pack_path = datapacks_dir.join(&file_name);
-        let pack_id = format!("file/{file_name}");
-
-        // Vanilla fails the whole reload when a selected pack has malformed metadata,
-        // rather than silently loading the rest. Skip the bad pack and remember why.
-        if let Some(err) = pack_metadata_error(&pack_path) {
-            tracing::warn!("Skipping invalid datapack '{file_name}': {err}");
-            if first_failure.is_none() {
-                first_failure = Some(format!("datapack '{file_name}': {err}"));
+) {
+    let world_packs = world_pack_dirs(datapacks_dir);
+    let feature_packs = feature_packs();
+    for id in enabled_packs {
+        // Vanilla ids: `minecart_improvements` is a feature pack, `file/minecart_improvements`
+        // a world pack.
+        let (name, pack_path, kind) = if let Some(name) = id.strip_prefix("file/") {
+            let Some((_, path)) = world_packs.iter().find(|(dir, _)| dir == name) else {
+                continue;
+            };
+            if read_pack_features(id, path).is_none() {
+                continue;
             }
+            (name, path.clone(), "datapack")
+        } else if let Some(path) = feature_packs
+            .iter()
+            .find(|pack| pack.id == *id)
+            .and_then(|pack| pack.path.clone())
+        {
+            (id.as_str(), path, "bundled datapack")
+        } else {
             continue;
-        }
+        };
 
-        let metadata = read_pack_mcmeta(&pack_path);
+        let (description, pack_format, known_packs) = read_pack_mcmeta(&pack_path);
         let counts = load_pack_contents(&pack_path, acc);
-
         info!(
-            "Loaded datapack '{file_name}': {} recipe(s), {} function(s), {} test instance(s), {} damage type(s), {} int provider(s), {} float provider(s), {} loot table(s), {} structure(s), {} template pool(s), {} processor list(s), {} dynamic registry entry/entries, {} trade set(s), {} trade(s), {} predicate(s), {} tag(s)",
+            "Loaded {kind} '{name}': {} recipe(s), {} function(s), {} test instance(s), {} damage type(s), {} int provider(s), {} float provider(s), {} loot table(s), {} structure(s), {} template pool(s), {} processor list(s), {} dynamic registry entry/entries, {} trade set(s), {} trade(s), {} advancement(s), {} predicate(s), {} tag(s)",
             counts.recipes,
             counts.functions,
             counts.test_instances,
@@ -2503,46 +2024,21 @@ fn scan_datapacks_dir(
             counts.dynamic_registries,
             counts.trade_sets,
             counts.trades,
+            counts.advancements,
             counts.predicates,
             counts.tags,
         );
-
         loaded_packs_vec.push(LoadedDatapack {
-            id: pack_id,
-            name: file_name,
-            description: metadata.description,
-            pack_format: metadata.format.max,
+            id: id.clone(),
+            name: name.to_owned(),
+            description,
+            pack_format,
             root_path: pack_path,
             recipe_count: counts.recipes,
             function_count: counts.functions,
-            known_packs: metadata.known_packs,
-            requested_features: metadata.requested_features,
+            known_packs,
         });
     }
-
-    first_failure.map_or(Ok(()), Err)
-}
-
-/// Enabled world datapack directories, in the order recorded in the level.
-///
-/// Vanilla applies selected packs in level order, so a later pack overrides an earlier one.
-/// Directory iteration order is arbitrary and must not decide which pack wins.
-fn enabled_world_pack_dirs(datapacks_dir: &Path, enabled_packs: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for pack in enabled_packs {
-        let name = pack.strip_prefix("file/").unwrap_or(pack);
-        // Namespaced and bundled packs are not world datapack directories.
-        if name.is_empty() || name.contains(':') || name.starts_with('.') {
-            continue;
-        }
-        if names.iter().any(|existing| existing == name) {
-            continue;
-        }
-        if datapacks_dir.join(name).is_dir() {
-            names.push(name.to_string());
-        }
-    }
-    names
 }
 
 /// Loads recipes, functions, function tags, test instances, damage types, context number providers,
@@ -2596,9 +2092,7 @@ fn load_pack_contents(
                     &tags_dir,
                     acc.function_tags,
                 );
-                function_loader::load_block_tags_from_dir(&namespace, &tags_dir, acc.block_tags);
                 counts.tags += tag_loader::load_tags_from_dir(&namespace, &tags_dir, acc.tags);
-                item_tag_loader::load_item_tags_from_dir(&namespace, &tags_dir, acc.item_tags);
             }
             // Load game test instances
             let test_instance_dir = ns_path.join("test_instance");
@@ -2656,6 +2150,18 @@ fn load_pack_contents(
                         &namespace,
                         &lt_dir,
                         acc.loot_tables,
+                    );
+                }
+            }
+
+            // Load advancements
+            for adv_sub in ["advancement", "advancements"] {
+                let adv_dir = ns_path.join(adv_sub);
+                if adv_dir.is_dir() {
+                    counts.advancements += advancement_loader::load_advancements_from_dir(
+                        &namespace,
+                        &adv_dir,
+                        acc.advancements,
                     );
                 }
             }
@@ -2726,6 +2232,7 @@ fn load_pack_contents(
                 &namespace,
                 &ns_path,
                 acc.dynamic_registries,
+                acc.dimension_definitions.as_deref_mut(),
             );
 
             // Load trade sets
@@ -2769,7 +2276,6 @@ fn load_pack_contents(
         }
     }
 
-    validate_macro_functions(&mut *acc.functions);
     counts
 }
 
@@ -2827,56 +2333,372 @@ pub fn merge_damage_type_entries<S: std::hash::BuildHasher>(
     merged
 }
 
-/// Returns a reason when an enabled pack's `pack.mcmeta` exists but cannot be read or parsed.
-///
-/// A missing file is not an error: many internal packs have no metadata file. Vanilla rejects a
-/// selected pack whose metadata is malformed, which is the one failure this loader can surface.
-fn pack_metadata_error(pack_path: &Path) -> Option<String> {
-    let mcmeta_path = pack_path.join("pack.mcmeta");
-    let content = match fs::read_to_string(&mcmeta_path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(err) => return Some(format!("failed to read {}: {err}", mcmeta_path.display())),
-    };
-    serde_json::from_str::<serde_json::Value>(&content)
-        .err()
-        .map(|err| format!("invalid pack.mcmeta in {}: {err}", mcmeta_path.display()))
+fn read_json_file(path: impl AsRef<Path>) -> std::io::Result<String> {
+    let mut json = fs::read_to_string(path)?;
+    strip_json_bom(&mut json);
+    Ok(json)
 }
 
-fn read_pack_mcmeta(pack_path: &Path) -> PackMetadata {
+// Gson's `JsonReader` skips one leading byte order mark.
+fn strip_json_bom(json: &mut String) {
+    if json.starts_with('\u{feff}') {
+        json.remove(0);
+    }
+}
+
+/// Vanilla `PackSource` of the packs a world can select.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackSource {
+    BuiltIn,
+    Feature,
+    World,
+}
+
+impl PackSource {
+    const fn should_add_automatically(self) -> bool {
+        !matches!(self, Self::Feature)
+    }
+}
+
+/// A vanilla `Pack` in `PackRepository.available`.
+struct AvailablePack {
+    id: String,
+    source: PackSource,
+    requested_features: Vec<&'static str>,
+    /// Where the pack's files are, `None` for the built-in `vanilla` pack.
+    path: Option<PathBuf>,
+}
+
+/// The flags of `requested` that `allowed` lacks, vanilla `FeatureFlags.printMissingFlags`.
+fn missing_flags<S: AsRef<str>>(requested: &[&'static str], allowed: &[S]) -> Vec<&'static str> {
+    requested
+        .iter()
+        .filter(|feature| !allowed.iter().any(|allowed| allowed.as_ref() == **feature))
+        .copied()
+        .collect()
+}
+
+/// Vanilla zip packs are `file/<name>.zip`. Pumpkin keeps them in `level.dat` but doesn't load
+/// them.
+// TODO: read and load zip data packs like vanilla `FilePackResources`.
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "vanilla `PackDetector` matches `.zip` case-sensitively"
+)]
+fn is_archive_pack(id: &str) -> bool {
+    id.strip_prefix("file/")
+        .is_some_and(|name| name.ends_with(".zip"))
+}
+
+fn is_world_archive_pack(world_path: &Path, id: &str) -> bool {
+    is_archive_pack(id)
+        && id
+            .strip_prefix("file/")
+            .is_some_and(|name| world_path.join("datapacks").join(name).is_file())
+}
+
+/// Vanilla `MinecraftServer.getSelectedPacks` with `disableInactive`: every available pack that
+/// isn't selected, plus the zip packs `previous` disabled.
+fn disabled_packs(
+    world_path: &Path,
+    available: &[AvailablePack],
+    selected: &[String],
+    previous: &[String],
+) -> Vec<String> {
+    let mut disabled: Vec<String> = available
+        .iter()
+        .map(|pack| &pack.id)
+        .filter(|id| !selected.contains(id))
+        .cloned()
+        .collect();
+    for id in previous {
+        if !disabled.contains(id) && !selected.contains(id) && is_world_archive_pack(world_path, id)
+        {
+            disabled.push(id.clone());
+        }
+    }
+    disabled
+}
+
+/// Older Pumpkin took flags from these pack names without saving `enabled_features`, so a
+/// feature pack id, or its `file/` or `minecraft:` alias, in `DataPacks.Enabled` keeps its flags.
+fn enable_legacy_pack_features(level: &mut LevelData, available: &[AvailablePack]) {
+    for id in &level.data_packs.enabled {
+        let name = legacy_pack_name(id);
+        // Without the bundled pack, the name maps to its flag like it did in those versions, so
+        // the saved flag brings the pack back once it's installed.
+        let flags: Vec<&'static str> = legacy_feature_pack(id, available).map_or_else(
+            || {
+                feature_flags::ALL
+                    .iter()
+                    .copied()
+                    .filter(|flag| flag.strip_prefix("minecraft:") == Some(name))
+                    .collect()
+            },
+            |pack| pack.requested_features.clone(),
+        );
+        for flag in missing_flags(&flags, &level.enabled_features) {
+            info!("Keeping feature {flag} that data pack {id} enabled in an older Pumpkin version");
+            level.enabled_features.push(flag.to_owned());
+        }
+    }
+}
+
+/// The feature pack name in an older Pumpkin pack id.
+fn legacy_pack_name(id: &str) -> &str {
+    id.strip_prefix("file/")
+        .or_else(|| id.strip_prefix("minecraft:"))
+        .unwrap_or(id)
+}
+
+/// The feature pack an older Pumpkin pack id stood for.
+fn legacy_feature_pack<'a>(id: &str, available: &'a [AvailablePack]) -> Option<&'a AvailablePack> {
+    let name = legacy_pack_name(id);
+    available
+        .iter()
+        .find(|pack| pack.source == PackSource::Feature && pack.id == name)
+}
+
+/// Vanilla `MinecraftServer.enableForcedFeaturePacks`: a saved flag no selected pack provides
+/// selects the feature pack for it.
+fn enable_forced_feature_packs(
+    selected: &mut Vec<String>,
+    forced: &[&'static str],
+    available: &[AvailablePack],
+) {
+    let provided: Vec<&'static str> = available
+        .iter()
+        .filter(|pack| selected.contains(&pack.id))
+        .flat_map(|pack| pack.requested_features.iter().copied())
+        .collect();
+    let mut missing = missing_flags(forced, &provided);
+    for pack in available
+        .iter()
+        .filter(|pack| pack.source == PackSource::Feature)
+    {
+        if missing.is_empty() {
+            break;
+        }
+        let flags = &pack.requested_features;
+        if !flags.is_empty()
+            && flags.iter().any(|flag| missing.contains(flag))
+            && missing_flags(flags, forced).is_empty()
+            && !selected.contains(&pack.id)
+        {
+            info!(
+                "Found feature pack ('{}') for requested feature, forcing to enabled",
+                pack.id
+            );
+            selected.push(pack.id.clone());
+            missing.retain(|feature| !flags.contains(feature));
+        }
+    }
+}
+
+/// Vanilla `ServerPacksSource` feature packs: the bundled `data/minecraft/datapacks/*`. None
+/// when the bundled assets are missing.
+fn feature_packs() -> Vec<AvailablePack> {
+    // The first copy of each pack wins, so an incomplete copy doesn't hide a later one.
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for dir in bundled_datapacks_dirs() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if path.join("pack.mcmeta").is_file() && !found.iter().any(|(known, _)| *known == id) {
+                found.push((id, path));
+            }
+        }
+    }
+    let mut packs: Vec<AvailablePack> = found
+        .into_iter()
+        .filter_map(|(id, path)| {
+            let requested_features = read_pack_features(&id, &path)?;
+            Some(AvailablePack {
+                id,
+                source: PackSource::Feature,
+                requested_features,
+                path: Some(path),
+            })
+        })
+        .collect();
+    packs.sort_by(|a, b| a.id.cmp(&b.id));
+    packs
+}
+
+/// Every pack a world can select, vanilla `PackRepository.available`, sorted by id like its
+/// `TreeMap`. Unreadable ones are left out, with a warning when `warn_unreadable`.
+fn available_packs(world_path: &Path, warn_unreadable: bool) -> Vec<AvailablePack> {
+    let mut packs = vec![AvailablePack {
+        id: DEFAULT_ENABLED_DATA_PACK.to_owned(),
+        source: PackSource::BuiltIn,
+        requested_features: Vec::new(),
+        path: None,
+    }];
+    packs.extend(feature_packs());
+    if let Ok(entries) = fs::read_dir(world_path.join("datapacks")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            // `PackDetector`: a folder is a pack only with a `pack.mcmeta`.
+            if name.starts_with('.') || !path.join("pack.mcmeta").is_file() {
+                continue;
+            }
+            let id = format!("file/{name}");
+            let requested_features = if warn_unreadable {
+                read_pack_features(&id, &path)
+            } else {
+                mcmeta_features(&path).ok()
+            };
+            if let Some(requested_features) = requested_features {
+                packs.push(AvailablePack {
+                    id,
+                    source: PackSource::World,
+                    requested_features,
+                    path: Some(path),
+                });
+            }
+        }
+    }
+    packs.sort_by(|a, b| a.id.cmp(&b.id));
+    packs
+}
+
+/// Vanilla `commands.datapack.enable.no_flags`, which it uses for disabling as well.
+fn no_flags_error(pack: &str, missing: &[&str]) -> String {
+    format!(
+        "Pack '{pack}' cannot be enabled, since required flags are not enabled in this world: {}!",
+        missing.join(", ")
+    )
+}
+
+/// Why vanilla `Pack.readPackMetadata` refuses a pack.
+enum PackMetaError {
+    /// No `pack.mcmeta` or no `pack` section in it.
+    Missing,
+    /// Unreadable or malformed metadata.
+    Invalid(String),
+    UnknownFeatures(Vec<String>),
+}
+
+/// Vanilla `FeatureFlagsMetadataSection` of a `pack.mcmeta`, `None` when vanilla can't load the
+/// pack.
+fn read_pack_features(pack_id: &str, pack_path: &Path) -> Option<Vec<&'static str>> {
+    match mcmeta_features(pack_path) {
+        Ok(features) => Some(features),
+        Err(PackMetaError::Missing) => {
+            warn!("Missing metadata in pack {pack_id}");
+            None
+        }
+        Err(PackMetaError::Invalid(error)) => {
+            warn!("Failed to read pack {pack_id} metadata: {error}");
+            None
+        }
+        Err(PackMetaError::UnknownFeatures(unknown)) => {
+            warn!("Failed to read pack {pack_id} metadata: unknown feature ids {unknown:?}");
+            None
+        }
+    }
+}
+
+/// Bounds reading a `pack.mcmeta`, far above any real one.
+const MAX_PACK_MCMETA_BYTES: u64 = 1024 * 1024;
+
+/// The flags a `pack.mcmeta` requests; no `features` section requests none.
+fn mcmeta_features(pack_path: &Path) -> Result<Vec<&'static str>, PackMetaError> {
+    let file = match fs::File::open(pack_path.join("pack.mcmeta")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PackMetaError::Missing);
+        }
+        Err(error) => return Err(PackMetaError::Invalid(error.to_string())),
+    };
+    let mut content = String::new();
+    file.take(MAX_PACK_MCMETA_BYTES + 1)
+        .read_to_string(&mut content)
+        .map_err(|error| PackMetaError::Invalid(error.to_string()))?;
+    if content.len() as u64 > MAX_PACK_MCMETA_BYTES {
+        return Err(PackMetaError::Invalid(format!(
+            "pack.mcmeta is larger than {MAX_PACK_MCMETA_BYTES} bytes"
+        )));
+    }
+    strip_json_bom(&mut content);
+    let meta: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|error| PackMetaError::Invalid(error.to_string()))?;
+    let meta = meta
+        .as_object()
+        .ok_or_else(|| PackMetaError::Invalid("pack.mcmeta is not a JSON object".to_owned()))?;
+    let Some(pack) = meta.get("pack") else {
+        return Err(PackMetaError::Missing);
+    };
+    // Vanilla `PackMetadataSection.FALLBACK_CODEC` needs only a `description` component, so a
+    // bad format range alone doesn't reject the pack.
+    // TODO: check the whole component, not just that it is a string, list or object.
+    let has_description = pack
+        .get("description")
+        .is_some_and(|description| match description {
+            serde_json::Value::String(_) | serde_json::Value::Object(_) => true,
+            serde_json::Value::Array(parts) => !parts.is_empty(),
+            _ => false,
+        });
+    if !has_description {
+        return Err(PackMetaError::Invalid(
+            "pack.description is missing or not a text component".to_owned(),
+        ));
+    }
+    let Some(section) = meta.get("features") else {
+        return Ok(Vec::new());
+    };
+    let requested = section
+        .get("enabled")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| PackMetaError::Invalid("features.enabled is not a list".to_owned()))?;
+    let mut features = Vec::new();
+    let mut unknown = Vec::new();
+    for id in requested {
+        let id = id
+            .as_str()
+            .ok_or_else(|| PackMetaError::Invalid("feature id is not a string".to_owned()))?;
+        let full = if id.contains(':') {
+            id.to_owned()
+        } else {
+            format!("minecraft:{id}")
+        };
+        match feature_flags::ALL.iter().find(|flag| **flag == full) {
+            Some(flag) => features.push(*flag),
+            None => unknown.push(id.to_owned()),
+        }
+    }
+    if unknown.is_empty() {
+        Ok(features)
+    } else {
+        Err(PackMetaError::UnknownFeatures(unknown))
+    }
+}
+
+fn read_pack_mcmeta(pack_path: &Path) -> (String, u32, Vec<KnownPackData>) {
     let mcmeta_path = pack_path.join("pack.mcmeta");
-    if let Ok(content) = fs::read_to_string(mcmeta_path)
+    if let Ok(content) = read_json_file(mcmeta_path)
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
     {
         let pack = val.get("pack");
-        // Vanilla renders the description as a text component: a plain string, or a
-        // component object that is flattened to its English text.
         let description = pack
             .and_then(|p| p.get("description"))
-            .map(|d| match d {
-                serde_json::Value::String(text) => text.clone(),
-                component => {
-                    serde_json::from_value::<pumpkin_util::text::TextComponent>(component.clone())
-                        .map_or_else(
-                            |_| {
-                                component
-                                    .get("text")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(ToString::to_string)
-                                    .or_else(|| {
-                                        component
-                                            .get("translate")
-                                            .and_then(serde_json::Value::as_str)
-                                            .map(ToString::to_string)
-                                    })
-                                    .unwrap_or_else(|| component.to_string())
-                            },
-                            pumpkin_util::text::TextComponent::get_text,
-                        )
-                }
+            .map(|d| {
+                d.as_str()
+                    .map_or_else(|| d.to_string(), ToString::to_string)
             })
             .unwrap_or_default();
-        let format = pack_format_range(pack);
+        let pack_format = pack
+            .and_then(|p| {
+                p.get("pack_format")
+                    .or_else(|| p.get("max_format"))
+                    .or_else(|| p.get("min_format"))
+            })
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(61) as u32;
 
         let mut known_packs = Vec::new();
         let parse_item = |item: &serde_json::Value| -> Option<KnownPackData> {
@@ -2917,35 +2739,9 @@ fn read_pack_mcmeta(pack_path: &Path) -> PackMetadata {
             }
         }
 
-        // Vanilla reads FeatureFlagsMetadataSection#flags from the pack root.
-        let mut requested_features = Vec::new();
-        if let Some(enabled) = val
-            .get("features")
-            .and_then(|features| features.get("enabled"))
-            .and_then(serde_json::Value::as_array)
-        {
-            for flag in enabled {
-                if let Some(flag) = flag.as_str()
-                    && !requested_features.iter().any(|existing| existing == flag)
-                {
-                    requested_features.push(flag.to_string());
-                }
-            }
-        }
-
-        return PackMetadata {
-            description,
-            format,
-            known_packs,
-            requested_features,
-        };
+        return (description, pack_format, known_packs);
     }
-    PackMetadata {
-        description: String::new(),
-        format: PackFormatRange::single(CURRENT_DATA_PACK_FORMAT),
-        known_packs: Vec::new(),
-        requested_features: Vec::new(),
-    }
+    (String::new(), 61, Vec::new())
 }
 
 fn load_recipes_recursive(
@@ -2960,14 +2756,11 @@ fn load_recipes_recursive(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        // Vanilla walks the pack with Files.find, which follows symlinks; testing the
-        // path (not the directory entry type) reproduces that.
         if path.is_dir() {
             load_recipes_recursive(namespace, base_dir, &path, all_recipes, count);
-        } else if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
         {
             let Ok(relative_path) = path.strip_prefix(base_dir) else {
                 continue;
@@ -2978,7 +2771,7 @@ fn load_recipes_recursive(
                 .to_string_lossy()
                 .replace('\\', "/");
 
-            if let Ok(content) = fs::read_to_string(&path)
+            if let Ok(content) = read_json_file(&path)
                 && let Some(recipe) = recipe_loader::parse_recipe(namespace, &recipe_name, &content)
             {
                 all_recipes.push(recipe);
@@ -2998,133 +2791,10 @@ fn load_recipes_from_dir(
 }
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use super::CURRENT_DATA_PACK_FORMAT;
     use super::{
         DatapackManager, FunctionChainGuard, FunctionRunError, MAX_FUNCTION_CHAIN_COMMANDS,
-        MAX_FUNCTION_CHAIN_DEPTH, stringify_macro_argument, substitute_macro,
-        validate_macro_template,
+        MAX_FUNCTION_CHAIN_DEPTH, enable_legacy_pack_features,
     };
-    use pumpkin_nbt::NbtCompound;
-    use pumpkin_nbt::tag::NbtTag;
-
-    #[test]
-    fn embedded_anchor_clamps_to_configurable_front() {
-        assert_eq!(super::configurable_index(0, 2, 3), 0);
-        assert_eq!(super::configurable_index(1, 2, 3), 0);
-        assert_eq!(super::configurable_index(4, 2, 3), 2);
-        assert_eq!(super::configurable_index(9, 2, 3), 3);
-    }
-
-    #[test]
-    fn pack_format_compatibility_matches_vanilla() {
-        let current = CURRENT_DATA_PACK_FORMAT;
-        let single = super::PackFormatRange::single;
-        assert_eq!(
-            super::pack_format_compatibility(single(current), current),
-            super::PackCompatibility::Compatible
-        );
-        assert_eq!(
-            super::pack_format_compatibility(single(current.saturating_sub(1)), current),
-            super::PackCompatibility::TooOld
-        );
-        assert_eq!(
-            super::pack_format_compatibility(single(current.saturating_add(1)), current),
-            super::PackCompatibility::TooNew
-        );
-        // A declared range that covers the game's format is compatible, like
-        // PackCompatibility.forVersion over PackFormat.IntermediaryFormat.
-        let range = super::PackFormatRange {
-            min: current.saturating_sub(3),
-            max: current.saturating_add(2),
-        };
-        assert_eq!(
-            super::pack_format_compatibility(range, current),
-            super::PackCompatibility::Compatible
-        );
-    }
-
-    #[test]
-    fn substitute_macro_reports_missing_argument_by_name() {
-        let arguments = NbtCompound::new();
-        assert_eq!(
-            substitute_macro("say $(name)", &arguments),
-            Err(FunctionRunError::MissingArgument("name".to_string()))
-        );
-    }
-
-    #[test]
-    fn stringify_macro_matches_vanilla_decimal_format() {
-        // Vanilla MacroFunction uses DecimalFormat("#", Locale.ROOT) with 15 max fraction
-        // digits: whole numbers drop the separator and trailing zeros are never shown.
-        let cases = [
-            (NbtTag::Double(1.0), "1"),
-            (NbtTag::Double(-0.0), "-0"),
-            (NbtTag::Double(0.1), "0.1"),
-            (NbtTag::Double(1.2345678901234567), "1.234567890123457"),
-            (NbtTag::Double(1e-16), "0"),
-            (NbtTag::Double(1e15), "1000000000000000"),
-            (NbtTag::Float(0.1), "0.100000001490116"),
-        ];
-        for (tag, expected) in cases {
-            assert_eq!(stringify_macro_argument(&tag), expected);
-        }
-    }
-
-    #[test]
-    fn macro_templates_are_validated_like_vanilla() {
-        assert!(validate_macro_template("say $(name)").is_ok());
-        assert_eq!(
-            validate_macro_template("say $()"),
-            Err("Invalid macro variable name ''".to_string())
-        );
-        assert_eq!(
-            validate_macro_template("say $(a b)"),
-            Err("Invalid macro variable name 'a b'".to_string())
-        );
-        assert_eq!(
-            validate_macro_template("say $(name"),
-            Err("Unterminated macro variable".to_string())
-        );
-        assert_eq!(
-            validate_macro_template("say hello"),
-            Err("No variables in macro".to_string())
-        );
-    }
-
-    #[test]
-    fn generic_tag_queries_expand_nested_references_and_strip_hash() {
-        let manager = DatapackManager::new();
-        let mut tags = HashMap::new();
-        let entry = |values: &[&str]| super::tag_loader::DynamicTagEntry {
-            id: String::new(),
-            values: values.iter().map(|s| (*s).to_string()).collect(),
-        };
-        tags.insert(
-            "minecraft:base".to_string(),
-            entry(&["minecraft:stone", "minecraft:dirt"]),
-        );
-        tags.insert(
-            "minecraft:nested".to_string(),
-            entry(&["#minecraft:base", "minecraft:stone", "#minecraft:missing"]),
-        );
-        *manager
-            .tags
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            HashMap::from([("block".to_string(), tags)]);
-
-        let expected = Some(vec![
-            "minecraft:stone".to_string(),
-            "minecraft:dirt".to_string(),
-        ]);
-        assert_eq!(
-            manager.get_tag_entries("block", "#minecraft:nested"),
-            expected
-        );
-        assert_eq!(manager.get_tag_values("block", "#nested"), expected);
-    }
 
     #[test]
     fn function_chain_depth_is_bounded_instead_of_recursing_forever() {
@@ -3155,17 +2825,6 @@ mod tests {
         recurse(100).expect("bounded recursion must succeed");
         // The depth has to be released again, or later chains would inherit it.
         assert!(FunctionChainGuard::enter().is_ok());
-    }
-
-    #[test]
-    fn load_tag_runs_once_per_pending_reload() {
-        let manager = DatapackManager::new();
-        assert!(!manager.take_load_pending());
-        // Reloads while frozen coalesce into a single pending run.
-        manager.mark_load_pending();
-        manager.mark_load_pending();
-        assert!(manager.take_load_pending());
-        assert!(!manager.take_load_pending());
     }
 
     #[test]
@@ -3203,26 +2862,24 @@ mod tests {
     }
 
     #[test]
-    fn function_chain_budget_uses_the_outermost_limit() {
-        // Vanilla reads max_command_sequence_length when the outermost command runs;
-        // nested functions share that budget instead of restoring the default.
-        let manager = DatapackManager::new();
-        manager
-            .functions
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                "test:short".to_string(),
-                vec!["say hi".to_string(); 5].into(),
+    fn structure_resource_locations_reject_dot_only_components() {
+        for name in [
+            "..:foo",
+            ".:foo",
+            "...:foo",
+            "minecraft:../foo",
+            "minecraft:foo/../bar",
+            "minecraft:foo/.../bar",
+        ] {
+            assert!(
+                super::parse_structure_resource_location(name).is_err(),
+                "accepted {name}"
             );
-
-        let _guard = FunctionChainGuard::enter_with_budget(2).expect("chain must start");
-        let mut visited = 0;
-        let error = manager
-            .visit_function_lines("test:short", |_| visited += 1)
-            .expect_err("a budget of 2 must stop the third command");
-        assert_eq!(error, FunctionRunError::CommandChainLimitExceeded);
-        assert_eq!(visited, 2);
+        }
+        assert_eq!(
+            super::parse_structure_resource_location("namespace.with.dots:foo.bar/baz"),
+            Ok(("namespace.with.dots", "foo.bar/baz"))
+        );
     }
 
     #[test]
@@ -3338,6 +2995,92 @@ mod tests {
         .expect("the test server must start")
     }
 
+    #[test]
+    fn noise_datapack_override_preserves_saved_overworld_generator() {
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::world_seed::Seed;
+        use pumpkin_world::world_info::WorldGenSettings;
+        use std::collections::HashMap;
+
+        let saved = WorldGenSettings::new(Seed(0)).dimensions;
+        let overworld = Dimension::OVERWORLD;
+        let id = overworld.minecraft_name;
+        let amplified = WorldGenSettings::from_preset_name("minecraft:amplified", Seed(0))
+            .expect("amplified preset");
+        let override_definition =
+            serde_json::to_value(&amplified.dimensions[id]).expect("serialize noise definition");
+        let resolved = DatapackManager::resolve_dimensions(
+            saved.clone(),
+            HashMap::from([(id.to_owned(), override_definition)]),
+            &[overworld],
+        )
+        .expect("ignore unsupported noise override");
+
+        assert_eq!(resolved, saved);
+    }
+
+    #[tokio::test]
+    async fn overworld_uses_the_datapack_generator_until_the_pack_is_removed() {
+        use pumpkin_data::{Block, chunk::Biome, dimension::Dimension};
+        use pumpkin_util::math::vector2::Vector2;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pack = dir.path().join("datapacks/pumpkin-void");
+        let dimension = pack.join("data/minecraft/dimension");
+        std::fs::create_dir_all(&dimension).expect("create pack");
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/tests/worldgen-datapacks/pumpkin-void/pack.mcmeta"
+            )),
+        )
+        .expect("write pack metadata");
+        std::fs::write(
+            dimension.join("overworld.json"),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/tests/worldgen-datapacks/pumpkin-void/data/minecraft/dimension/overworld.json"
+            )),
+        )
+        .expect("write Overworld definition");
+
+        let server = test_server(dir.path()).await;
+        let overworld = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        assert!(overworld.is_flat());
+        overworld
+            .level
+            .get_or_fetch_chunk(Vector2::new(0, 0), |chunk| {
+                assert!(
+                    chunk
+                        .section
+                        .block_sections
+                        .read()
+                        .expect("read chunk blocks")
+                        .iter()
+                        .flat_map(|section| section.iter())
+                        .all(|block| block == Block::AIR.default_state.id)
+                );
+                assert_eq!(
+                    chunk
+                        .section
+                        .get_rough_biome_absolute_y(0, Dimension::OVERWORLD.min_y, 0),
+                    Some(Biome::THE_VOID.id)
+                );
+            })
+            .await;
+        server.shutdown().await;
+
+        std::fs::remove_dir_all(pack).expect("remove void pack");
+        let restarted = test_server(dir.path()).await;
+        assert!(
+            !restarted
+                .get_world_from_dimension(&Dimension::OVERWORLD)
+                .is_flat()
+        );
+        restarted.shutdown().await;
+    }
+
     #[tokio::test]
     async fn fans_out_through_dispatcher_and_hits_the_command_chain_limit() {
         let world_dir = tempfile::tempdir().expect("tempdir");
@@ -3354,9 +3097,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert("test:fanout".to_string(), lines.into());
 
-        let source = crate::command::CommandSender::Console
-            .into_source(&server)
-            .expect("test server has an overworld");
+        let source = crate::command::CommandSender::Console.into_source(&server);
         let error = server
             .datapack_manager
             .execute_function(&server, &source, "test:fanout")
@@ -3364,23 +3105,8 @@ mod tests {
         assert_eq!(error, FunctionRunError::CommandChainLimitExceeded);
     }
 
-    /// Debug-build dispatcher frames are large; 256 nested calls need more than the 2 MiB test stack.
-    #[test]
-    fn recurse_through_dispatcher_and_hit_the_depth_limit() {
-        let handle = std::thread::Builder::new()
-            .stack_size(256 * 1024 * 1024)
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("runtime");
-                runtime.block_on(recurse_through_dispatcher_and_hit_the_depth_limit_body());
-            })
-            .expect("spawn test thread");
-        handle.join().expect("depth limit test panicked");
-    }
-
-    async fn recurse_through_dispatcher_and_hit_the_depth_limit_body() {
+    #[tokio::test]
+    async fn recurse_through_dispatcher_and_hit_the_depth_limit() {
         let world_dir = tempfile::tempdir().expect("tempdir");
         let server = test_server(world_dir.path()).await;
 
@@ -3394,9 +3120,7 @@ mod tests {
                 vec!["function test:self".to_string()].into(),
             );
 
-        let source = crate::command::CommandSender::Console
-            .into_source(&server)
-            .expect("test server has an overworld");
+        let source = crate::command::CommandSender::Console.into_source(&server);
         let error = server
             .datapack_manager
             .execute_function(&server, &source, "test:self")
@@ -3410,146 +3134,280 @@ mod tests {
         let pack_path = temp_dir.path();
 
         // 1. Test root known_packs array
-        let current_format = CURRENT_DATA_PACK_FORMAT;
-        let mcmeta_content = format!(
-            r#"{{
-            "pack": {{
+        let mcmeta_content = r#"{
+            "pack": {
                 "description": "Test Pack",
-                "pack_format": {current_format}
-            }},
+                "pack_format": 61
+            },
             "known_packs": [
-                {{
+                {
                     "namespace": "example",
                     "id": "content",
                     "version": "1.0.0"
-                }}
+                }
             ]
-        }}"#
-        );
+        }"#;
         std::fs::write(pack_path.join("pack.mcmeta"), mcmeta_content).unwrap();
 
-        let metadata = super::read_pack_mcmeta(pack_path);
-        assert_eq!(metadata.description, "Test Pack");
-        assert_eq!(
-            (metadata.format.min, metadata.format.max),
-            (current_format, current_format)
-        );
-        let known_packs = &metadata.known_packs;
+        let (desc, format, known_packs) = super::read_pack_mcmeta(pack_path);
+        assert_eq!(desc, "Test Pack");
+        assert_eq!(format, 61);
         assert_eq!(known_packs.len(), 1);
         assert_eq!(known_packs[0].namespace, "example");
         assert_eq!(known_packs[0].id, "content");
         assert_eq!(known_packs[0].version, "1.0.0");
-        assert!(metadata.requested_features.is_empty());
 
         // 2. Test nested pack.known_packs
-        let current_format = CURRENT_DATA_PACK_FORMAT;
-        let mcmeta_content_nested = format!(
-            r#"{{
-            "pack": {{
+        let mcmeta_content_nested = r#"{
+            "pack": {
                 "description": "Nested Pack",
-                "pack_format": {current_format},
+                "pack_format": 61,
                 "known_packs": [
-                    {{
+                    {
                         "namespace": "nested",
                         "id": "pack",
                         "version": "2.0.0"
-                    }}
+                    }
                 ]
-            }}
-        }}"#
-        );
+            }
+        }"#;
         std::fs::write(pack_path.join("pack.mcmeta"), mcmeta_content_nested).unwrap();
 
-        let metadata = super::read_pack_mcmeta(pack_path);
-        let known_packs = &metadata.known_packs;
+        let (_, _, known_packs) = super::read_pack_mcmeta(pack_path);
         assert_eq!(known_packs.len(), 1);
         assert_eq!(known_packs[0].namespace, "nested");
         assert_eq!(known_packs[0].id, "pack");
         assert_eq!(known_packs[0].version, "2.0.0");
-
-        // 3. Component descriptions are flattened instead of leaking raw JSON.
-        let current_format = CURRENT_DATA_PACK_FORMAT;
-        std::fs::write(
-            pack_path.join("pack.mcmeta"),
-            format!(
-                r#"{{"pack":{{"description":{{"text":"Hi ","extra":[{{"text":"there"}}]}},"pack_format":{current_format}}}}}"#
-            ),
-        )
-        .unwrap();
-
-        let desc = super::read_pack_mcmeta(pack_path).description;
-        assert!(desc.contains("Hi"), "component text is kept: {desc}");
-        assert!(!desc.contains('{'), "raw JSON is not shown: {desc}");
     }
 
     #[test]
-    fn read_pack_mcmeta_reads_format_range_and_features() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let pack_path = temp_dir.path();
+    fn world_packs_follow_the_saved_features() {
+        let world = tempfile::tempdir().unwrap();
+        let write_pack = |name: &str, features: &str| {
+            let dir = world.path().join("datapacks").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("pack.mcmeta"),
+                format!(
+                    r#"{{"features":{{"enabled":[{features}]}},"pack":{{"description":"","min_format":121,"max_format":121}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_pack("carts", r#""minecraft:minecart_improvements""#);
+        write_pack("broken", r#""minecraft:no_such_flag""#);
+        let level =
+            || pumpkin_world::world_info::LevelData::default(pumpkin_util::world_seed::Seed(0));
+        let pack = |name: &str| name.to_owned();
 
-        // min_format/max_format declare an inclusive range, and features.enabled
-        // is the FeatureFlagsMetadataSection vanilla unions over selected packs.
-        std::fs::write(
-            pack_path.join("pack.mcmeta"),
-            r#"{
-                "features": {"enabled": ["minecraft:trade_rebalance", "unknown:flag"]},
-                "pack": {"description": "Range Pack", "min_format": [100, 1], "max_format": 110}
-            }"#,
-        )
-        .unwrap();
-
-        let metadata = super::read_pack_mcmeta(pack_path);
-        assert_eq!((metadata.format.min, metadata.format.max), (100, 110));
+        // A new world allows every flag and picks up its own packs.
+        let mut created = level();
+        DatapackManager::configure_world_packs(world.path(), &mut created, true);
+        assert!(created.data_packs.enabled.contains(&pack("file/carts")));
         assert_eq!(
-            metadata.requested_features,
-            ["minecraft:trade_rebalance", "unknown:flag"]
-        );
-
-        // Legacy single pack_format stays a one-format range.
-        let current_format = CURRENT_DATA_PACK_FORMAT;
-        std::fs::write(
-            pack_path.join("pack.mcmeta"),
-            format!(r#"{{"pack": {{"description": "Legacy", "pack_format": {current_format}}}}}"#),
-        )
-        .unwrap();
-        let metadata = super::read_pack_mcmeta(pack_path);
-        assert_eq!(
-            (metadata.format.min, metadata.format.max),
-            (current_format, current_format)
-        );
-    }
-
-    #[test]
-    fn resolve_enabled_features_works() {
-        // Default only vanilla
-        let default_features = DatapackManager::resolve_enabled_features(&[]);
-        assert_eq!(default_features, ["minecraft:vanilla"]);
-
-        // A world pack only enables flags through its pack.mcmeta, never by its name.
-        let world_pack =
-            DatapackManager::resolve_enabled_features(&["file/minecart_improvements".to_string()]);
-        assert_eq!(world_pack, ["minecraft:vanilla"]);
-
-        let bundled_features =
-            DatapackManager::resolve_enabled_features(&["minecart_improvements".to_string()]);
-        assert_eq!(
-            bundled_features,
+            created.enabled_features,
             ["minecraft:vanilla", "minecraft:minecart_improvements"]
         );
+        // An unreadable pack is neither enabled nor disabled.
+        assert!(!created.data_packs.enabled.contains(&pack("file/broken")));
+        assert!(!created.data_packs.disabled.contains(&pack("file/broken")));
+        // Packs compiled into Pumpkin aren't saved.
+        assert!(
+            !created
+                .data_packs
+                .enabled
+                .contains(&pack("pumpkin-unit-test"))
+        );
 
-        // Multiple experimental features
-        let multi_features = DatapackManager::resolve_enabled_features(&[
-            "trade_rebalance".to_string(),
-            "redstone_experiments".to_string(),
-        ]);
-        // Bundles left the experimental list when vanilla merged them in 1.21.2.
+        // A world saved without the flag disables a pack that needs it, and keeps a zip pack
+        // Pumpkin can't read.
+        std::fs::write(world.path().join("datapacks").join("old.zip"), b"").unwrap();
+        let mut plain = level();
+        plain.data_packs.enabled.push(pack("file/carts"));
+        plain.data_packs.enabled.push(pack("file/old.zip"));
+        DatapackManager::configure_world_packs(world.path(), &mut plain, false);
+        assert!(plain.data_packs.disabled.contains(&pack("file/carts")));
+        assert!(plain.data_packs.enabled.contains(&pack("file/old.zip")));
+        assert_eq!(plain.enabled_features, ["minecraft:vanilla"]);
+
+        // Older Pumpkin enabled a feature from the pack name alone, but only saves without
+        // `enabled_features` get it back.
+        let mut saved = level();
+        saved
+            .data_packs
+            .enabled
+            .push(pack("file/minecart_improvements"));
+        saved.data_packs.disabled.push(pack("file/carts"));
+        let mut migrated = saved.clone();
+        DatapackManager::configure_world_packs(world.path(), &mut saved, false);
+        assert_eq!(saved.enabled_features, ["minecraft:vanilla"]);
+        migrated.enabled_features_missing = true;
+        DatapackManager::configure_world_packs(world.path(), &mut migrated, false);
+        assert!(
+            migrated
+                .data_packs
+                .enabled
+                .contains(&pack("minecart_improvements"))
+        );
         assert_eq!(
-            multi_features,
-            [
-                "minecraft:vanilla",
-                "minecraft:trade_rebalance",
-                "minecraft:redstone_experiments",
-            ]
+            migrated.enabled_features,
+            ["minecraft:vanilla", "minecraft:minecart_improvements"]
+        );
+        // The alias keeps its place, even when another pack provides the same flag.
+        let mut aliased = level();
+        aliased.enabled_features_missing = true;
+        aliased
+            .data_packs
+            .enabled
+            .extend([pack("file/minecart_improvements"), pack("file/carts")]);
+        DatapackManager::configure_world_packs(world.path(), &mut aliased, false);
+        assert_eq!(
+            aliased.data_packs.enabled,
+            ["vanilla", "minecart_improvements", "file/carts"]
+        );
+
+        // A saved flag no pack provides brings its feature pack back.
+        let mut kept = level();
+        kept.data_packs.disabled.push(pack("file/carts"));
+        kept.enabled_features
+            .push("minecraft:minecart_improvements".to_owned());
+        DatapackManager::configure_world_packs(world.path(), &mut kept, false);
+        assert!(
+            kept.data_packs
+                .enabled
+                .contains(&pack("minecart_improvements"))
+        );
+        assert_eq!(
+            kept.enabled_features,
+            ["minecraft:vanilla", "minecraft:minecart_improvements"]
+        );
+    }
+
+    /// An older save keeps its feature flag even when the bundled feature packs are missing.
+    #[test]
+    fn legacy_features_survive_missing_bundled_packs() {
+        let mut level =
+            pumpkin_world::world_info::LevelData::default(pumpkin_util::world_seed::Seed(0));
+        level.data_packs.enabled.extend([
+            "file/minecart_improvements".to_owned(),
+            "file/carts".to_owned(),
+        ]);
+        enable_legacy_pack_features(&mut level, &[]);
+        assert_eq!(
+            level.enabled_features,
+            ["minecraft:vanilla", "minecraft:minecart_improvements"]
+        );
+    }
+
+    #[test]
+    fn pack_metadata_needs_a_described_pack_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let features = |meta: &str| {
+            std::fs::write(dir.path().join("pack.mcmeta"), meta).unwrap();
+            super::mcmeta_features(dir.path())
+        };
+        // A bad format range falls back to the description alone, and no `features` is fine.
+        assert!(matches!(
+            features(r#"{"pack":{"description":"x","min_format":"bad"}}"#),
+            Ok(requested) if requested.is_empty()
+        ));
+        assert!(matches!(
+            features("\u{feff}{\"pack\":{\"description\":\"x\"}}"),
+            Ok(requested) if requested.is_empty()
+        ));
+        assert!(matches!(
+            features(r#"{"features":{"enabled":[]}}"#),
+            Err(super::PackMetaError::Missing)
+        ));
+        for invalid in [
+            r#"{"pack":null}"#,
+            r#"{"pack":{}}"#,
+            r#"{"pack":{"description":[]}}"#,
+            "[]",
+        ] {
+            assert!(
+                matches!(features(invalid), Err(super::PackMetaError::Invalid(_))),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_packs_load_in_saved_order() {
+        let world = tempfile::tempdir().unwrap();
+        let datapacks = world.path().join("datapacks");
+        for name in ["a", "b"] {
+            let dir = datapacks.join(name);
+            std::fs::create_dir_all(dir.join("data/test/function")).unwrap();
+            std::fs::create_dir_all(dir.join("data/minecraft/dimension")).unwrap();
+            std::fs::write(dir.join("pack.mcmeta"), r#"{"pack":{"description":""}}"#).unwrap();
+            std::fs::write(
+                dir.join("data/test/function/f.mcfunction"),
+                format!("say {name}"),
+            )
+            .unwrap();
+            let definition = serde_json::json!({
+                "type": "minecraft:overworld",
+                "generator": {
+                    "type": "minecraft:flat",
+                    "settings": {
+                        "biome": "minecraft:the_void",
+                        "features": name == "a",
+                        "layers": []
+                    }
+                }
+            });
+            std::fs::write(
+                dir.join("data/minecraft/dimension/overworld.json"),
+                definition.to_string(),
+            )
+            .unwrap();
+        }
+
+        let mut recipes = Vec::new();
+        let mut functions = std::collections::HashMap::new();
+        let mut function_tags = std::collections::HashMap::new();
+        let mut test_instances = std::collections::HashMap::new();
+        let mut damage_types = std::collections::HashMap::new();
+        let mut context_int_providers = std::collections::HashMap::new();
+        let mut context_float_providers = std::collections::HashMap::new();
+        let mut loot_tables = std::collections::HashMap::new();
+        let mut dynamic_registries = std::collections::HashMap::new();
+        let mut dimensions = std::collections::HashMap::new();
+        let mut trade_registry = super::TradeRegistry::new();
+        let mut advancements = std::collections::HashMap::new();
+        let mut predicates = std::collections::HashMap::new();
+        let mut item_modifiers = std::collections::HashMap::new();
+        let mut slot_sources = std::collections::HashMap::new();
+        let mut tags = std::collections::HashMap::new();
+        let mut acc = super::PackContentAccumulators {
+            recipes: &mut recipes,
+            functions: &mut functions,
+            function_tags: &mut function_tags,
+            test_instances: &mut test_instances,
+            damage_types: &mut damage_types,
+            context_int_providers: &mut context_int_providers,
+            context_float_providers: &mut context_float_providers,
+            loot_tables: &mut loot_tables,
+            dynamic_registries: &mut dynamic_registries,
+            dimension_definitions: Some(&mut dimensions),
+            trade_registry: &mut trade_registry,
+            advancements: &mut advancements,
+            predicates: &mut predicates,
+            item_modifiers: &mut item_modifiers,
+            slot_sources: &mut slot_sources,
+            tags: &mut tags,
+        };
+        let mut loaded = Vec::new();
+        let enabled = ["file/b".to_owned(), "file/a".to_owned()];
+        super::load_enabled_packs(&datapacks, &enabled, &mut acc, &mut loaded);
+
+        let ids: Vec<&str> = loaded.iter().map(|pack| pack.id.as_str()).collect();
+        assert_eq!(ids, ["file/b", "file/a"]);
+        assert_eq!(functions["test:f"], ["say a"]);
+        assert_eq!(
+            dimensions["minecraft:overworld"]["generator"]["settings"]["features"].as_bool(),
+            Some(true)
         );
     }
 
@@ -3571,8 +3429,6 @@ mod tests {
         let mut recipes = Vec::new();
         let mut functions = std::collections::HashMap::new();
         let mut function_tags = std::collections::HashMap::new();
-        let mut block_tags = std::collections::HashMap::new();
-        let mut item_tags = std::collections::HashMap::new();
         let mut test_instances = std::collections::HashMap::new();
         let mut damage_types = std::collections::HashMap::new();
         let mut context_int_providers = std::collections::HashMap::new();
@@ -3580,6 +3436,7 @@ mod tests {
         let mut loot_tables = std::collections::HashMap::new();
         let mut dynamic_registries = std::collections::HashMap::new();
         let mut trade_registry = super::TradeRegistry::new();
+        let mut advancements = std::collections::HashMap::new();
         let mut predicates = std::collections::HashMap::new();
         let mut item_modifiers = std::collections::HashMap::new();
         let mut slot_sources = std::collections::HashMap::new();
@@ -3589,15 +3446,15 @@ mod tests {
             recipes: &mut recipes,
             functions: &mut functions,
             function_tags: &mut function_tags,
-            block_tags: &mut block_tags,
-            item_tags: &mut item_tags,
             test_instances: &mut test_instances,
             damage_types: &mut damage_types,
             context_int_providers: &mut context_int_providers,
             context_float_providers: &mut context_float_providers,
             loot_tables: &mut loot_tables,
             dynamic_registries: &mut dynamic_registries,
+            dimension_definitions: None,
             trade_registry: &mut trade_registry,
+            advancements: &mut advancements,
             predicates: &mut predicates,
             item_modifiers: &mut item_modifiers,
             slot_sources: &mut slot_sources,
@@ -3605,15 +3462,14 @@ mod tests {
         };
 
         let counts = super::load_pack_contents(&datapack_path, &mut acc);
-        // map_cloning (`result: {}`, copies the matched map) is the one vanilla recipe the loader
-        // cannot represent yet, so it is the only one missing from the 2042 shipped files.
-        assert_eq!(
-            counts.recipes, 2041,
-            "all vanilla recipes except map_cloning must load"
-        );
+        assert_eq!(counts.recipes, 2042, "all vanilla recipes must load");
         assert_eq!(
             counts.loot_tables, 1447,
             "all vanilla loot tables must load"
+        );
+        assert_eq!(
+            counts.advancements, 1866,
+            "all vanilla advancements must load"
         );
         assert_eq!(counts.structures, 1511, "all vanilla structures must load");
         assert_eq!(
@@ -3640,17 +3496,8 @@ mod tests {
             counts.test_instances, 1,
             "all vanilla test instances must load"
         );
-        // These registry entries are split between the generic dynamic loader and the
-        // dedicated typed loaders (item modifiers, slot sources, trades, template pools,
-        // processor lists); together they must still cover every vanilla registry entry.
-        let dedicated_registry_entries = counts.item_modifiers
-            + counts.slot_sources
-            + counts.trade_sets
-            + counts.trades
-            + counts.template_pools
-            + counts.processor_lists;
         assert!(
-            counts.dynamic_registries + dedicated_registry_entries >= 2080,
+            counts.dynamic_registries >= 2080,
             "all vanilla dynamic registry entries must load"
         );
         assert!(counts.tags >= 1406, "all vanilla tags must load");
@@ -3659,12 +3506,14 @@ mod tests {
 
     #[test]
     fn bundled_trade_rebalance_coverage_test() {
-        if let Some(pack_path) = super::find_bundled_datapack_dir("trade_rebalance") {
+        if let Some(pack_path) = super::feature_packs()
+            .into_iter()
+            .find(|pack| pack.id == "trade_rebalance")
+            .and_then(|pack| pack.path)
+        {
             let mut recipes = Vec::new();
             let mut functions = std::collections::HashMap::new();
             let mut function_tags = std::collections::HashMap::new();
-            let mut block_tags = std::collections::HashMap::new();
-            let mut item_tags = std::collections::HashMap::new();
             let mut test_instances = std::collections::HashMap::new();
             let mut damage_types = std::collections::HashMap::new();
             let mut context_int_providers = std::collections::HashMap::new();
@@ -3672,6 +3521,7 @@ mod tests {
             let mut loot_tables = std::collections::HashMap::new();
             let mut dynamic_registries = std::collections::HashMap::new();
             let mut trade_registry = super::TradeRegistry::new();
+            let mut advancements = std::collections::HashMap::new();
             let mut predicates = std::collections::HashMap::new();
             let mut item_modifiers = std::collections::HashMap::new();
             let mut slot_sources = std::collections::HashMap::new();
@@ -3681,15 +3531,15 @@ mod tests {
                 recipes: &mut recipes,
                 functions: &mut functions,
                 function_tags: &mut function_tags,
-                block_tags: &mut block_tags,
-                item_tags: &mut item_tags,
                 test_instances: &mut test_instances,
                 damage_types: &mut damage_types,
                 context_int_providers: &mut context_int_providers,
                 context_float_providers: &mut context_float_providers,
                 loot_tables: &mut loot_tables,
                 dynamic_registries: &mut dynamic_registries,
+                dimension_definitions: None,
                 trade_registry: &mut trade_registry,
+                advancements: &mut advancements,
                 predicates: &mut predicates,
                 item_modifiers: &mut item_modifiers,
                 slot_sources: &mut slot_sources,
@@ -3729,314 +3579,6 @@ mod tests {
             synced
                 .iter()
                 .any(|r| r.registry_id == "minecraft:wolf_variant")
-        );
-    }
-
-    #[test]
-    fn load_recipes_follows_symlinks_and_loads_regular_files() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path();
-        let recipes_dir = root.join("recipes");
-        let sub_dir = recipes_dir.join("sub");
-        std::fs::create_dir_all(&sub_dir).expect("create sub dir");
-
-        let valid_recipe_json = r#"{
-            "type": "minecraft:crafting_shapeless",
-            "ingredients": ["minecraft:stick"],
-            "result": {
-                "id": "minecraft:diamond",
-                "count": 1
-            }
-        }"#;
-
-        std::fs::write(sub_dir.join("valid.json"), valid_recipe_json).expect("write valid recipe");
-
-        let external_dir = root.join("external");
-        std::fs::create_dir_all(&external_dir).expect("create external dir");
-        std::fs::write(external_dir.join("sym.json"), valid_recipe_json).expect("write sym recipe");
-
-        // Symlinks are best-effort: on platforms without them the loader guard is still
-        // exercised by the regular file.
-        #[cfg(unix)]
-        let symlinks_created =
-            std::os::unix::fs::symlink(&external_dir, recipes_dir.join("sym_dir")).is_ok()
-                && std::os::unix::fs::symlink(
-                    external_dir.join("sym.json"),
-                    recipes_dir.join("sym_file.json"),
-                )
-                .is_ok();
-        #[cfg(not(unix))]
-        let symlinks_created = false;
-
-        let mut all_recipes = Vec::new();
-        let mut count = 0;
-        super::load_recipes_from_dir("test", &recipes_dir, &mut all_recipes, &mut count);
-
-        if symlinks_created {
-            // Both the symlinked directory and the symlinked file are followed.
-            assert_eq!(count, 3);
-        } else {
-            assert_eq!(count, 1);
-        }
-        assert_eq!(count, all_recipes.len());
-    }
-
-    fn block_tag(replace: bool, values: &[&str]) -> super::function_loader::BlockTagEntry {
-        super::function_loader::BlockTagEntry {
-            replace,
-            values: values.iter().map(ToString::to_string).collect(),
-        }
-    }
-
-    fn resolve(
-        tags: &std::collections::HashMap<String, super::function_loader::BlockTagEntry>,
-        tag: &str,
-    ) -> Vec<u16> {
-        let mut ids = Vec::new();
-        super::collect_block_tag(tags, tag, &mut ids, &mut Vec::new());
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-
-    #[test]
-    fn block_tags_resolve_deduplicates_members_reached_twice() {
-        let manager = super::DatapackManager::new();
-        let stone = pumpkin_data::Block::STONE.id.as_u16();
-        let granite = pumpkin_data::Block::GRANITE.id.as_u16();
-        {
-            let mut tags = manager.block_tags.write().expect("block tags lock");
-            tags.insert(
-                "test:stones".to_string(),
-                block_tag(false, &["minecraft:stone"]),
-            );
-            tags.insert(
-                "test:rocks".to_string(),
-                block_tag(false, &["#test:stones", "minecraft:stone"]),
-            );
-            tags.insert(
-                "test:all".to_string(),
-                block_tag(false, &["#test:stones", "#test:rocks", "granite"]),
-            )
-        };
-        assert_eq!(manager.resolve_block_tag("test:all"), vec![stone, granite]);
-    }
-
-    #[test]
-    fn block_tags_resolve_nested_replace_and_builtin() {
-        let stone = pumpkin_data::Block::STONE.id.as_u16();
-        let granite = pumpkin_data::Block::GRANITE.id.as_u16();
-        let mut tags = std::collections::HashMap::new();
-        tags.insert(
-            "test:stones".to_string(),
-            block_tag(false, &["minecraft:stone"]),
-        );
-        tags.insert(
-            "test:rocks".to_string(),
-            block_tag(false, &["#test:stones", "granite", "#test:rocks"]),
-        );
-        let mut expected = vec![stone, granite];
-        expected.sort_unstable();
-        assert_eq!(resolve(&tags, "test:rocks"), expected);
-
-        let builtin = resolve(&tags, "minecraft:dirt");
-        assert!(builtin.len() > 1);
-        tags.insert("minecraft:dirt".to_string(), block_tag(false, &["stone"]));
-        assert!(resolve(&tags, "minecraft:dirt").contains(&stone));
-        assert_eq!(resolve(&tags, "minecraft:dirt").len(), builtin.len() + 1);
-        tags.insert("minecraft:dirt".to_string(), block_tag(true, &["stone"]));
-        assert_eq!(resolve(&tags, "minecraft:dirt"), vec![stone]);
-    }
-    #[test]
-    fn is_in_tag_follows_nested_tag_references() {
-        let manager = DatapackManager::new();
-        let mut block_tags = std::collections::HashMap::new();
-        block_tags.insert(
-            "test:stones".to_string(),
-            super::tag_loader::DynamicTagEntry {
-                id: "test:stones".to_string(),
-                values: vec!["minecraft:stone".to_string()],
-            },
-        );
-        block_tags.insert(
-            "test:rocks".to_string(),
-            super::tag_loader::DynamicTagEntry {
-                id: "test:rocks".to_string(),
-                values: vec!["#test:stones".to_string(), "minecraft:granite".to_string()],
-            },
-        );
-        // A cycle must terminate instead of recursing forever.
-        block_tags.insert(
-            "test:loop".to_string(),
-            super::tag_loader::DynamicTagEntry {
-                id: "test:loop".to_string(),
-                values: vec!["#test:loop".to_string(), "minecraft:dirt".to_string()],
-            },
-        );
-        manager
-            .tags
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert("block".to_string(), block_tags);
-
-        assert!(manager.is_in_tag("block", "test:rocks", "stone"));
-        assert!(manager.is_in_tag("block", "test:rocks", "granite"));
-        assert!(!manager.is_in_tag("block", "test:rocks", "dirt"));
-        assert!(manager.is_in_tag("block", "test:loop", "dirt"));
-        assert!(!manager.is_in_tag("block", "test:loop", "stone"));
-        // Tags with no datapack definition still resolve to their builtin members.
-        // Builtin members are stored bare, so both spellings must match.
-        assert!(manager.is_in_tag("block", "minecraft:dirt", "dirt"));
-        assert!(manager.is_in_tag("block", "minecraft:dirt", "minecraft:dirt"));
-        assert!(!manager.is_in_tag("block", "minecraft:dirt", "minecraft:stone"));
-    }
-
-    #[test]
-    fn function_tags_expand_nested_tags() {
-        let manager = DatapackManager::new();
-        manager
-            .functions
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert("test:leaf".to_string(), vec!["say leaf".to_string()].into());
-        {
-            let mut tags = manager
-                .function_tags
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tags.insert("test:inner".to_string(), vec!["test:leaf".to_string()]);
-            tags.insert("test:outer".to_string(), vec!["#test:inner".to_string()]);
-            // Self-reference must terminate and still run the plain member.
-            tags.insert(
-                "test:loop".to_string(),
-                vec!["#test:loop".to_string(), "test:leaf".to_string()],
-            )
-        };
-
-        let mut visited = Vec::new();
-        let executed = manager
-            .visit_function_lines("#test:outer", |line| visited.push(line.to_string()))
-            .expect("nested tag must resolve");
-        assert_eq!(executed, 1);
-        assert_eq!(visited, ["say leaf"]);
-
-        let executed = manager
-            .visit_function_lines("#test:loop", |_| {})
-            .expect("a self-referencing tag must terminate");
-        assert_eq!(executed, 1);
-    }
-
-    #[test]
-    fn malformed_pack_metadata_is_a_reload_failure() -> Result<(), Box<dyn std::error::Error>> {
-        let temp = tempfile::tempdir()?;
-
-        let valid = temp.path().join("valid");
-        std::fs::create_dir(&valid)?;
-        let current_format = CURRENT_DATA_PACK_FORMAT;
-        std::fs::write(
-            valid.join("pack.mcmeta"),
-            format!(r#"{{"pack":{{"description":"ok","pack_format":{current_format}}}}}"#),
-        )?;
-        assert!(super::pack_metadata_error(&valid).is_none());
-
-        let broken = temp.path().join("broken");
-        std::fs::create_dir(&broken)?;
-        std::fs::write(broken.join("pack.mcmeta"), "{not json")?;
-        assert!(super::pack_metadata_error(&broken).is_some());
-
-        let missing = temp.path().join("missing");
-        std::fs::create_dir(&missing)?;
-        assert!(super::pack_metadata_error(&missing).is_none());
-
-        Ok(())
-    }
-
-    #[test]
-    fn scan_datapacks_dir_loads_packs_in_enabled_order() {
-        fn load_shared_function(root: &std::path::Path, enabled: &[&str]) -> String {
-            let mut recipes = Vec::new();
-            let mut functions = std::collections::HashMap::new();
-            let mut function_tags = std::collections::HashMap::new();
-            let mut block_tags = std::collections::HashMap::new();
-            let mut test_instances = std::collections::HashMap::new();
-            let mut damage_types = std::collections::HashMap::new();
-            let mut context_int_providers = std::collections::HashMap::new();
-            let mut context_float_providers = std::collections::HashMap::new();
-            let mut loot_tables = std::collections::HashMap::new();
-            let mut dynamic_registries = std::collections::HashMap::new();
-            let mut trade_registry = super::TradeRegistry::new();
-            let mut predicates = std::collections::HashMap::new();
-            let mut item_modifiers = std::collections::HashMap::new();
-            let mut item_tags = std::collections::HashMap::new();
-            let mut slot_sources = std::collections::HashMap::new();
-            let mut tags = std::collections::HashMap::new();
-
-            let mut acc = super::PackContentAccumulators {
-                recipes: &mut recipes,
-                functions: &mut functions,
-                function_tags: &mut function_tags,
-                block_tags: &mut block_tags,
-                test_instances: &mut test_instances,
-                damage_types: &mut damage_types,
-                context_int_providers: &mut context_int_providers,
-                context_float_providers: &mut context_float_providers,
-                loot_tables: &mut loot_tables,
-                dynamic_registries: &mut dynamic_registries,
-                trade_registry: &mut trade_registry,
-                predicates: &mut predicates,
-                item_modifiers: &mut item_modifiers,
-                item_tags: &mut item_tags,
-                slot_sources: &mut slot_sources,
-                tags: &mut tags,
-            };
-            let enabled: Vec<String> = enabled.iter().map(|name| (*name).to_string()).collect();
-            let mut loaded = Vec::new();
-            let _ = super::scan_datapacks_dir(root, &enabled, &mut acc, &mut loaded);
-
-            functions
-                .get("test:shared")
-                .and_then(|lines| lines.first().cloned())
-                .unwrap_or_default()
-        }
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        for (pack, line) in [("alpha", "say alpha"), ("beta", "say beta")] {
-            let dir = temp.path().join(pack).join("data/test/function");
-            std::fs::create_dir_all(&dir).expect("create pack");
-            std::fs::write(dir.join("shared.mcfunction"), line).expect("write function");
-        }
-
-        // The last enabled pack wins, exactly like vanilla's pack stack.
-        assert_eq!(
-            load_shared_function(temp.path(), &["file/beta", "file/alpha"]),
-            "say alpha"
-        );
-        assert_eq!(
-            load_shared_function(temp.path(), &["file/alpha", "file/beta"]),
-            "say beta"
-        );
-    }
-
-    #[test]
-    fn only_vanilla_pack_is_required() {
-        assert!(super::DatapackManager::is_required_pack("vanilla"));
-        assert!(!super::DatapackManager::is_required_pack(
-            "pumpkin-unit-test"
-        ));
-    }
-
-    #[test]
-    fn enabled_pack_list_filters_hidden_test_pack_and_disabled_packs() {
-        let disabled = vec!["optional_embedded".to_string()];
-        let world_enabled = vec!["file/custom".to_string()];
-        let packs = DatapackManager::compute_enabled_packs(&disabled, &world_enabled);
-
-        assert!(packs.iter().any(|pack| pack == "vanilla"));
-        assert!(packs.iter().any(|pack| pack == "file/custom"));
-        assert!(!packs.iter().any(|pack| pack == "optional_embedded"));
-        assert_eq!(
-            packs.iter().any(|pack| pack == "pumpkin-unit-test"),
-            cfg!(debug_assertions)
         );
     }
 }

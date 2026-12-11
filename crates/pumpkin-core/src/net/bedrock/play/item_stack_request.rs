@@ -1,13 +1,12 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::block::entities::beacon::BeaconBlockEntity;
 use pumpkin_data::screen::WindowType;
 use pumpkin_inventory::mount_screen_handler::MountScreenHandler;
 use pumpkin_inventory::{
-    anvil::anvil_screen_handler::AnvilScreenHandler,
-    beacon_screen_handler::{BEACON_EFFECTS, BeaconScreenHandler},
+    anvil::anvil_screen_handler::AnvilScreenHandler, beacon_screen_handler::BeaconScreenHandler,
     cartography_table_screen_handler::CartographyTableScreenHandler,
-    grindstone_screen_handler::GrindstoneScreenHandler,
-    loom_screen_handler::LoomScreenHandler,
+    grindstone_screen_handler::GrindstoneScreenHandler, loom_screen_handler::LoomScreenHandler,
     smithing_table_screen_handler::SmithingTableScreenHandler,
     stonecutter_screen_handler::StonecutterScreenHandler,
 };
@@ -37,7 +36,6 @@ impl BedrockClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
             let mut responses = Vec::with_capacity(packet.requests.len());
-            let mut crafted_from_inventory = false;
 
             for mut request in packet.requests {
                 let mut created_item: Option<ItemStack> = None;
@@ -58,20 +56,6 @@ impl BedrockClient {
                 }
 
                 for action in request.actions {
-                    if let ItemStackRequestAction::CraftRecipeAuto {
-                        repetitions,
-                        ingredients,
-                        ..
-                    } = &action
-                        && *repetitions > 0
-                    {
-                        crafted_from_inventory |= populate_grid_from_auto_craft(
-                            player.as_ref(),
-                            &mut *screen_handler,
-                            ingredients,
-                        );
-                    }
-
                     match action {
                         ItemStackRequestAction::CraftCreative {
                             creative_item_id,
@@ -123,14 +107,6 @@ impl BedrockClient {
                             source,
                             destination,
                         } => {
-                            if !can_take_bedrock_armor_slot(
-                                &*screen_handler,
-                                player.as_ref(),
-                                &source,
-                            ) {
-                                result = 1;
-                                break;
-                            }
                             let mut source_stack =
                                 get_slot_stack(&*screen_handler, &source, created_item.as_ref());
                             if source_stack.is_empty() && created_item.is_none() {
@@ -295,18 +271,6 @@ impl BedrockClient {
                             }
                         }
                         ItemStackRequestAction::Swap { slot1, slot2 } => {
-                            if !can_take_bedrock_armor_slot(
-                                &*screen_handler,
-                                player.as_ref(),
-                                &slot1,
-                            ) || !can_take_bedrock_armor_slot(
-                                &*screen_handler,
-                                player.as_ref(),
-                                &slot2,
-                            ) {
-                                result = 1;
-                                break;
-                            }
                             if get_output_screen_slot(&*screen_handler, &slot1).is_some()
                                 || get_output_screen_slot(&*screen_handler, &slot2).is_some()
                             {
@@ -340,14 +304,6 @@ impl BedrockClient {
                             source,
                             randomly: _,
                         } => {
-                            if !can_take_bedrock_armor_slot(
-                                &*screen_handler,
-                                player.as_ref(),
-                                &source,
-                            ) {
-                                result = 1;
-                                break;
-                            }
                             let mut source_stack =
                                 get_slot_stack(&*screen_handler, &source, created_item.as_ref());
                             if source_stack.is_empty() {
@@ -430,14 +386,6 @@ impl BedrockClient {
                                 continue;
                             }
 
-                            if !can_take_bedrock_armor_slot(
-                                &*screen_handler,
-                                player.as_ref(),
-                                &source,
-                            ) {
-                                result = 1;
-                                break;
-                            }
                             let mut source_stack =
                                 get_slot_stack(&*screen_handler, &source, created_item.as_ref());
                             if source_stack.is_empty() {
@@ -475,7 +423,6 @@ impl BedrockClient {
                         | ItemStackRequestAction::CraftRecipeAuto {
                             recipe_id,
                             repetitions,
-                            ..
                         } => {
                             if screen_handler.window_type()
                                 == Some(pumpkin_data::screen::WindowType::Merchant)
@@ -709,24 +656,55 @@ impl BedrockClient {
                                 result = 1;
                                 break;
                             };
-                            if !update_beacon_effects(
-                                beacon_handler,
-                                primary_effect_id.0,
-                                secondary_effect_id.0,
-                            ) {
+                            let Some(beacon_entity) = beacon_handler
+                                .inventory
+                                .as_any()
+                                .downcast_ref::<BeaconBlockEntity>()
+                            else {
+                                result = 1;
+                                break;
+                            };
+                            if beacon_entity
+                                .payment
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_empty()
+                            {
                                 result = 1;
                                 break;
                             }
-                            let payment_stack = beacon_handler.get_behaviour().slots[0].get_stack();
-                            record_update(
-                                &mut updates,
-                                FullContainerName {
-                                    container_name: ContainerName::BeaconPayment,
-                                    dynamic_id: None,
-                                },
-                                0,
-                                &payment_stack,
-                            );
+                            let levels = beacon_entity.levels.load(Ordering::Relaxed);
+                            let primary_id =
+                                (primary_effect_id.0 > 0).then_some(primary_effect_id.0);
+                            let secondary_id =
+                                (secondary_effect_id.0 > 0).then_some(secondary_effect_id.0);
+
+                            if BeaconBlockEntity::validate_effects(primary_id, secondary_id, levels)
+                            {
+                                beacon_entity
+                                    .primary_effect
+                                    .store(primary_id.unwrap_or(-1), Ordering::Relaxed);
+                                beacon_entity
+                                    .secondary_effect
+                                    .store(secondary_id.unwrap_or(-1), Ordering::Relaxed);
+
+                                beacon_entity.remove_stack_specific(0, 1);
+                                beacon_entity.mark_dirty();
+                                let payment_stack = beacon_entity.get_stack(0);
+                                beacon_handler.sync_state();
+                                record_update(
+                                    &mut updates,
+                                    FullContainerName {
+                                        container_name: ContainerName::BeaconPayment,
+                                        dynamic_id: None,
+                                    },
+                                    0,
+                                    &payment_stack,
+                                );
+                            } else {
+                                result = 1;
+                                break;
+                            }
                         }
                         ItemStackRequestAction::MineBlock {
                             hotbar_slot,
@@ -825,7 +803,7 @@ impl BedrockClient {
                             }
                         }
                         ItemStackRequestAction::CraftResultsDeprecated { .. }
-                        | ItemStackRequestAction::CraftReserved { .. }
+                        | ItemStackRequestAction::CraftDiscPress { .. }
                         | ItemStackRequestAction::Create { .. }
                         | ItemStackRequestAction::LabTableCombine
                         | ItemStackRequestAction::CraftNonImplemented => {
@@ -899,7 +877,7 @@ impl BedrockClient {
                 }
             }
 
-            (responses, inventory_updated || crafted_from_inventory)
+            (responses, inventory_updated)
         };
 
         // Send Bedrock specific responses and updates
@@ -925,24 +903,6 @@ impl BedrockClient {
                 storage_item: NetworkItemStackDescriptor::default(),
             });
         }
-    }
-}
-
-fn update_beacon_effects(handler: &mut BeaconScreenHandler, primary: i32, secondary: i32) -> bool {
-    let decode = |id| {
-        if id == 0 {
-            return Ok(None);
-        }
-        BEACON_EFFECTS
-            .iter()
-            .flat_map(|tier| tier.iter())
-            .find(|effect| effect.to_bedrock_id() == id)
-            .map(|effect| Some(*effect))
-            .ok_or(())
-    };
-    match (decode(primary), decode(secondary)) {
-        (Ok(primary), Ok(secondary)) => handler.update_effects(primary, secondary),
-        _ => false,
     }
 }
 
@@ -1009,10 +969,7 @@ pub(crate) fn map_bedrock_container_slot(
 
     match container_name {
         ContainerName::HotBar => {
-            // The hotbar has nine slots; a larger id would index past it.
-            if slot_id >= 9 {
-                None
-            } else if is_player_screen {
+            if is_player_screen {
                 Some(36 + slot_id as usize)
             } else {
                 Some(container_slots + 27 + slot_id as usize)
@@ -1294,32 +1251,6 @@ pub(crate) fn record_update(
     }
 }
 
-// Bedrock item-stack actions bypass Java's screen-handler click checks.
-fn can_take_bedrock_armor_slot(
-    screen_handler: &dyn ScreenHandler,
-    player: &dyn InventoryPlayer,
-    slot_info: &ItemStackRequestSlotInfo,
-) -> bool {
-    if screen_handler.window_type().is_some() {
-        return true;
-    }
-
-    let mapped_slot = map_bedrock_container_slot(
-        screen_handler,
-        slot_info.container_name.container_name,
-        slot_info.slot_id,
-    );
-    match mapped_slot {
-        Some(index) if (5..9).contains(&index) => screen_handler
-            .get_behaviour()
-            .slots
-            .get(index)
-            .is_some_and(|slot| slot.can_take_items(player)),
-        None if slot_info.container_name.container_name == ContainerName::Armor => false,
-        _ => true,
-    }
-}
-
 fn get_slot_stack(
     screen_handler: &dyn ScreenHandler,
     slot_info: &pumpkin_protocol::bedrock::server::item_stack_request::ItemStackRequestSlotInfo,
@@ -1338,100 +1269,15 @@ fn get_slot_stack(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
     }
-    // The index comes from client data; a bad request must not panic the tick.
     map_bedrock_container_slot(
         screen_handler,
         slot_info.container_name.container_name,
         slot_info.slot_id,
     )
-    .and_then(|screen_slot| screen_handler.get_behaviour().slots.get(screen_slot))
-    .map_or_else(|| ItemStack::EMPTY.clone(), |slot| slot.get_cloned_stack())
-}
-
-/// Bedrock's recipe book sends the ingredients inside `CraftRecipeAuto` instead of moving them
-/// into the crafting grid first, so take them from the player's inventory and fill the grid.
-fn populate_grid_from_auto_craft(
-    player: &Player,
-    screen_handler: &mut dyn ScreenHandler,
-    ingredients: &[pumpkin_protocol::bedrock::server::item_stack_request::AutocraftIngredient],
-) -> bool {
-    let is_player = screen_handler.window_type().is_none();
-    if !is_player && screen_handler.window_type() != Some(WindowType::Crafting) {
-        return false;
-    }
-    let grid_size = if is_player { 4 } else { 9 };
-    let bedrock_grid_start = if is_player { 28 } else { 32 };
-    let gamemode = player.gamemode.load();
-    let mut filled = false;
-    for (i, ingredient) in ingredients.iter().take(grid_size).enumerate() {
-        let Some(identifier) = ingredient.identifier.as_deref() else {
-            continue;
-        };
-        let Some(item) = pumpkin_data::item::Item::from_registry_key(identifier) else {
-            continue;
-        };
-        let Ok(count) = u8::try_from(ingredient.count) else {
-            continue;
-        };
-        if count == 0
-            || !screen_handler.get_behaviour().slots[1 + i]
-                .get_cloned_stack()
-                .is_empty()
-        {
-            continue;
-        }
-        let Some(stack) = take_from_main_inventory(player, item, count, gamemode) else {
-            continue;
-        };
-        update_slot_stack(
-            player,
-            screen_handler,
-            &ItemStackRequestSlotInfo {
-                container_name: FullContainerName {
-                    container_name: ContainerName::CraftingInput,
-                    dynamic_id: None,
-                },
-                slot_id: (bedrock_grid_start + i) as u8,
-                stack_id: 0,
-            },
-            stack,
-        );
-        filled = true;
-    }
-    if filled {
-        // Recompute the crafting result now that the grid holds the recipe ingredients.
-        screen_handler.get_behaviour().slots[0].set_stack(ItemStack::EMPTY.clone());
-    }
-    filled
-}
-
-fn take_from_main_inventory(
-    player: &Player,
-    item: &'static pumpkin_data::item::Item,
-    count: u8,
-    gamemode: pumpkin_util::GameMode,
-) -> Option<ItemStack> {
-    let mut inventory = player
-        .inventory
-        .main_inventory
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut taken: Option<ItemStack> = None;
-    for stack in inventory.iter_mut() {
-        let remaining = count - taken.as_ref().map_or(0, |taken| taken.item_count);
-        if remaining == 0 {
-            break;
-        }
-        if stack.is_empty() || stack.item.id != item.id {
-            continue;
-        }
-        let part = stack.split_unless_creative(gamemode, remaining);
-        match &mut taken {
-            Some(taken) => taken.item_count += part.item_count,
-            None => taken = Some(part),
-        }
-    }
-    taken.filter(|stack| !stack.is_empty())
+    .map_or_else(
+        || ItemStack::EMPTY.clone(),
+        |screen_slot| screen_handler.get_behaviour().slots[screen_slot].get_cloned_stack(),
+    )
 }
 
 #[allow(clippy::unreachable)]
@@ -1455,25 +1301,16 @@ fn update_slot_stack(
         slot_info.container_name.container_name,
         slot_info.slot_id,
     ) {
-        // The index comes from client data; a bad request must not panic the tick.
-        let Some(slot) = screen_handler
-            .get_behaviour()
-            .slots
-            .get(screen_slot)
-            .cloned()
-        else {
-            tracing::warn!("Client sent an item stack request for a slot outside its screen");
-            return;
-        };
         let is_player_screen = screen_handler.window_type().is_none();
         if is_player_screen {
-            let current_stack = slot.get_cloned_stack();
+            let current_stack =
+                screen_handler.get_behaviour().slots[screen_slot].get_cloned_stack();
             if !current_stack.are_items_and_components_equal(&new_stack) {
                 player.sync_screen_slot_equipment(screen_slot, &new_stack);
             }
         }
 
-        slot.set_stack(new_stack.clone());
+        screen_handler.get_behaviour().slots[screen_slot].set_stack(new_stack.clone());
         screen_handler.set_received_stack(screen_slot, new_stack);
     }
 }
@@ -1842,51 +1679,6 @@ mod tests {
     };
     use std::sync::Mutex;
 
-    #[test]
-    fn beacon_payment_validates_bedrock_effects_and_consumes_menu_payment() {
-        use crate::block::entities::{PropertyDelegate, beacon::BeaconBlockEntity};
-        use pumpkin_data::effect::StatusEffect;
-        use pumpkin_inventory::beacon_screen_handler::{
-            DATA_LEVELS, DATA_PRIMARY, DATA_SECONDARY, create_beacon_handler, encode_effect,
-        };
-
-        let inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
-            Arc::new(build_equipment_slots()),
-        ));
-        let beacon: Arc<dyn PropertyDelegate> =
-            Arc::new(BeaconBlockEntity::new(BlockPos::new(0, 64, 0)));
-        beacon.set_property(DATA_LEVELS, 1);
-        let mut handler = create_beacon_handler(1, &inventory, &beacon);
-        let payment = handler.get_behaviour().slots[0].clone();
-        assert!(!update_beacon_effects(&mut handler, 1, 0));
-        payment.set_stack(ItemStack::new(1, &Item::IRON_INGOT));
-
-        // Invalid IDs and effects above the current tier must leave payment and state intact.
-        for (primary, secondary) in [(-1, 0), (999, 0), (1, 999), (5, 0), (1, 10)] {
-            assert!(!update_beacon_effects(&mut handler, primary, secondary));
-            assert_eq!(payment.get_stack().item_count, 1);
-            assert_eq!(beacon.get_property(DATA_PRIMARY), 0);
-        }
-        // Bedrock speed ID 1 maps to Java registry ID 0.
-        assert!(update_beacon_effects(&mut handler, 1, 0));
-        assert_eq!(
-            beacon.get_property(DATA_PRIMARY),
-            encode_effect(Some(&StatusEffect::SPEED))
-        );
-        assert!(payment.get_stack().is_empty());
-        assert!(!update_beacon_effects(&mut handler, 1, 0));
-
-        beacon.set_property(DATA_LEVELS, 4);
-        payment.set_stack(ItemStack::new(1, &Item::IRON_INGOT));
-        assert!(update_beacon_effects(&mut handler, 1, 10));
-        assert_eq!(
-            beacon.get_property(DATA_SECONDARY),
-            encode_effect(Some(&StatusEffect::REGENERATION))
-        );
-        assert!(payment.get_stack().is_empty());
-    }
-
     #[tokio::test]
     async fn crafting_table_maps_bedrock_player_inventory_after_its_ten_slots() {
         let inventory = Arc::new(PlayerInventory::new(
@@ -1910,28 +1702,6 @@ mod tests {
         assert_eq!(
             map_bedrock_container_slot(&handler, ContainerName::CraftingInput, 40),
             Some(9)
-        );
-    }
-
-    #[tokio::test]
-    async fn hotbar_slot_ids_past_the_hotbar_are_rejected() {
-        let inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
-            Arc::new(build_equipment_slots()),
-        ));
-        let handler = CraftingTableScreenHandler::new(1, &inventory, None);
-
-        assert_eq!(
-            map_bedrock_container_slot(&handler, ContainerName::HotBar, 8),
-            Some(45)
-        );
-        assert_eq!(
-            map_bedrock_container_slot(&handler, ContainerName::HotBar, 9),
-            None
-        );
-        assert_eq!(
-            map_bedrock_container_slot(&handler, ContainerName::HotBar, 200),
-            None
         );
     }
 

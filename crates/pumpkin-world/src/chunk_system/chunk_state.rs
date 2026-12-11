@@ -128,11 +128,9 @@ impl StagedChunkEnum {
         Self::Lighting,
         Self::Features,
         Self::Carvers,
-        Self::Surface,
-        Self::Noise,
         Self::Biomes,
     ];
-    pub const FULL_RADIUS: i32 = 7;
+    pub const FULL_RADIUS: i32 = 5;
     #[must_use]
     pub const fn get_direct_radius(self) -> i32 {
         // self exclude
@@ -181,7 +179,7 @@ impl StagedChunkEnum {
             Self::Lighting => &[Self::Features, Self::Features],
             Self::Spawn => &[Self::Lighting, Self::Lighting],
             Self::Full => &[Self::Spawn, Self::Spawn],
-            _ => &[],
+            _ => panic!(),
         }
     }
 }
@@ -295,26 +293,22 @@ impl Chunk {
                 z: 0,
                 block_ticks: ChunkTickScheduler::default(),
                 fluid_ticks: ChunkTickScheduler::default(),
+                block_entity_snapshot_revision: AtomicU64::new(0),
                 pending_block_entities: Mutex::default(),
                 light_engine: Mutex::new(ChunkLight::default()),
                 light_populated: AtomicBool::new(false),
                 status: ChunkStatus::Empty,
                 blending_data: None,
                 dirty: AtomicBool::new(false),
-                holds_unregistered_blocks: AtomicBool::new(false),
                 inhabited_time: AtomicU64::new(0),
                 custom_data: Mutex::new(NbtCompound::new()),
-                preserved_tags: Mutex::new(NbtCompound::new()),
                 sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+                preserved_tags: Mutex::new(NbtCompound::new()),
+                structure_spawn_bounds: std::sync::OnceLock::new(),
             })),
         ) {
             Self::Proto(proto) => proto,
-            Self::Level(level) => {
-                // Restore the level chunk we just swapped out before bailing.
-                *self = Self::Level(level);
-                tracing::warn!("upgrade_to_level_chunk called on a level chunk");
-                return;
-            }
+            Self::Level(_) => panic!("Cannot upgrade a Level chunk"),
         };
 
         let proto_chunk = *proto_chunk_box;
@@ -343,6 +337,36 @@ impl Chunk {
             }
         }
 
+        let structure_spawn_bounds = if proto_chunk.stage >= StagedChunkEnum::StructureReferences {
+            let bounds = crate::chunk::ChunkStructureBounds::from_collectors(
+                proto_chunk.x,
+                proto_chunk.z,
+                proto_chunk
+                    .structure_starts
+                    .iter()
+                    .map(|(k, inst)| {
+                        let col = match inst {
+                            crate::generation::structure::structures::StructureInstance::Start(
+                                pos,
+                            ) => pos.collector.as_ref(),
+                            crate::generation::structure::structures::StructureInstance::Reference(
+                                col,
+                            ) => col.as_ref(),
+                        };
+                        (*k, col)
+                    })
+                    .chain(
+                        proto_chunk
+                            .structure_references
+                            .iter()
+                            .map(|(k, col)| (*k, col.as_ref())),
+                    ),
+            );
+            std::sync::OnceLock::from(bounds)
+        } else {
+            std::sync::OnceLock::new()
+        };
+
         let chunk = ChunkData {
             light_engine: Mutex::new(light_data),
             light_populated: AtomicBool::new(is_lit),
@@ -351,19 +375,20 @@ impl Chunk {
             x: proto_chunk.x,
             z: proto_chunk.z,
             dirty: AtomicBool::new(true),
-            holds_unregistered_blocks: AtomicBool::new(false),
             block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::from_iter(proto_chunk.fluid_ticks),
+            block_entity_snapshot_revision: AtomicU64::new(0),
             pending_block_entities: Mutex::new(pending_block_entities),
             status: proto_chunk.stage.into(),
             blending_data: proto_chunk.blending_data,
             inhabited_time: AtomicU64::new(0),
             // Carried over, not dropped. A full chunk with uniform lighting is demoted to a
             // proto chunk and rebuilt through here; starting from an empty compound would
-            // erase every plugin's stored data on that round trip.
+            // erase every plugin's stored data and the unmodeled vanilla tags on that round trip.
             custom_data: Mutex::new(proto_chunk.custom_data),
-            preserved_tags: Mutex::new(NbtCompound::new()),
             sky_light_height_cache: std::sync::atomic::AtomicU32::new(proto_chunk.sky_light_height),
+            preserved_tags: Mutex::new(proto_chunk.preserved_tags),
+            structure_spawn_bounds,
         };
 
         // Worldgen already computed the cut -> persist it right away so the
@@ -372,9 +397,6 @@ impl Chunk {
             crate::lighting::SkyLightHeightMigration::ensure_persisted(&chunk);
         }
 
-        if let Some(structures) = proto_chunk.vanilla_structures {
-            chunk.set_vanilla_structures(*structures);
-        }
         *self = Self::Level(Arc::new(chunk));
     }
 }
@@ -392,49 +414,5 @@ mod tests {
             StagedChunkEnum::Surface.get_direct_dependencies(),
             &[StagedChunkEnum::Noise, StagedChunkEnum::Biomes]
         );
-    }
-
-    #[test]
-    fn full_dependencies_matches_full_radius() {
-        // 1. Length must be exactly FULL_RADIUS + 1 so schedule.rs never panics on dst <= FULL_RADIUS
-        assert_eq!(
-            StagedChunkEnum::FULL_DEPENDENCIES.len(),
-            (StagedChunkEnum::FULL_RADIUS as usize) + 1,
-            "FULL_DEPENDENCIES length must match FULL_RADIUS + 1 to prevent schedule panics"
-        );
-
-        // 2. Exact pipeline ordering must include Surface and Noise between Carvers and Biomes
-        assert_eq!(
-            StagedChunkEnum::FULL_DEPENDENCIES,
-            &[
-                StagedChunkEnum::Full,     // dst 0
-                StagedChunkEnum::Spawn,    // dst 1
-                StagedChunkEnum::Lighting, // dst 2
-                StagedChunkEnum::Features, // dst 3
-                StagedChunkEnum::Carvers,  // dst 4
-                StagedChunkEnum::Surface,  // dst 5
-                StagedChunkEnum::Noise,    // dst 6
-                StagedChunkEnum::Biomes,   // dst 7
-            ]
-        );
-    }
-
-    #[test]
-    fn features_has_complete_terrain_neighbors() {
-        // When center chunk generates Features (dst 3),
-        // neighbor chunks (dst 4) must be at least Carvers (which
-        // guarantees Surface and Noise are done).
-        let features_dst = 3;
-        let neighbor_dst = features_dst + 1;
-
-        assert_eq!(
-            StagedChunkEnum::FULL_DEPENDENCIES[features_dst],
-            StagedChunkEnum::Features
-        );
-        assert_eq!(
-            StagedChunkEnum::FULL_DEPENDENCIES[neighbor_dst],
-            StagedChunkEnum::Carvers
-        );
-        assert!(StagedChunkEnum::FULL_DEPENDENCIES[neighbor_dst] > StagedChunkEnum::Biomes);
     }
 }

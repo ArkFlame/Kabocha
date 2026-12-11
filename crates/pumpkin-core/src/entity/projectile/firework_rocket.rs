@@ -126,7 +126,7 @@ impl FireworkRocketEntity {
                     entity_id: entity.entity_id,
                     cancelled: false,
                 };
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return;
             }
@@ -263,7 +263,7 @@ impl EntityBase for FireworkRocketEntity {
                             firework_id: entity.entity_id,
                             cancelled: false,
                         };
-                        server.plugin_manager.fire_blocking(&server, &mut event);
+                        event = server.plugin_manager.fire_blocking(&server, event);
                         if event.cancelled {
                             boost_cancelled = true;
                         }
@@ -284,14 +284,8 @@ impl EntityBase for FireworkRocketEntity {
                 }
             }
         } else if !self.shot_at_angle.load(Ordering::Relaxed) {
-            // Vanilla skips the horizontal speed-up while pushed against a wall.
-            let horizontal_acceleration = if entity.horizontal_collision.load(Ordering::Relaxed) {
-                1.0
-            } else {
-                1.15
-            };
-            velocity.x *= horizontal_acceleration;
-            velocity.z *= horizontal_acceleration;
+            velocity.x *= 1.15;
+            velocity.z *= 1.15;
             velocity.y += 0.04;
             entity.set_velocity(velocity);
         }
@@ -306,7 +300,7 @@ impl EntityBase for FireworkRocketEntity {
                 1.0,
             );
         }
-        if lifetime_expired(current_life, self.life_time.load(Ordering::Relaxed)) {
+        if current_life > self.life_time.load(Ordering::Relaxed) {
             self.explode_and_remove(&world);
         }
     }
@@ -326,21 +320,5 @@ impl EntityBase for FireworkRocketEntity {
     fn on_hit(&self, _hit: crate::entity::projectile::ProjectileHit) {
         let world = self.get_entity().world.load();
         self.explode_and_remove(&world);
-    }
-}
-
-/// Vanilla increments `life` before testing `life > lifetime`, so the check uses the pre-tick value here.
-const fn lifetime_expired(life_before_tick: u32, life_time: u32) -> bool {
-    life_before_tick >= life_time
-}
-
-#[cfg(test)]
-mod tests {
-    use super::lifetime_expired;
-
-    #[test]
-    fn explodes_on_the_tick_life_passes_lifetime() {
-        assert!(!lifetime_expired(9, 10));
-        assert!(lifetime_expired(10, 10));
     }
 }

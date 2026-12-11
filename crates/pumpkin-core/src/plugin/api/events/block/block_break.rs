@@ -3,8 +3,7 @@ use pumpkin_macros::{Event, cancellable};
 use pumpkin_util::math::position::BlockPos;
 use std::sync::Arc;
 
-use crate::entity::player::Player;
-use crate::world::World;
+use crate::{entity::player::Player, world::World};
 
 use super::BlockEvent;
 
@@ -15,6 +14,9 @@ use super::BlockEvent;
 #[cancellable]
 #[derive(Event, Clone)]
 pub struct BlockBreakEvent {
+    /// The world in which the block is being broken.
+    pub world: Arc<World>,
+
     /// The player who is breaking the block, if applicable.
     pub player: Option<Arc<Player>>,
 
@@ -29,9 +31,6 @@ pub struct BlockBreakEvent {
 
     /// A boolean indicating whether the block should drop items.
     pub drop: bool,
-
-    /// The world the block is being broken in.
-    pub world: Arc<World>,
 }
 
 impl BlockBreakEvent {
@@ -43,26 +42,25 @@ impl BlockBreakEvent {
     /// - `block_position`: The position of the block that is being broken.
     /// - `exp`: The amount of experience gained from breaking the block.
     /// - `drop`: A boolean indicating whether the block should drop items.
-    /// - `world`: The world the block is being broken in.
     ///
     /// # Returns
     /// A new instance of `BlockBreakEvent`.
     #[must_use]
     pub const fn new(
+        world: Arc<World>,
         player: Option<Arc<Player>>,
         block: &'static Block,
         block_position: BlockPos,
         exp: u32,
         drop: bool,
-        world: Arc<World>,
     ) -> Self {
         Self {
+            world,
             player,
             block,
             block_position,
             exp,
             drop,
-            world,
             cancelled: false,
         }
     }

@@ -34,8 +34,6 @@ default = [
     "damage",
     "fluid",
     "block",
-    "block_set_type",
-    "wood_type",
     "tag",
     "noise_router",
     "composter",
@@ -64,6 +62,8 @@ default = [
     "block_transformer",
     "trial_spawner",
     "test_instance",
+    "test_environment",
+    "test_function",
     "painting_variant",
     "poi_type",
     "context_provider",
@@ -113,6 +113,8 @@ context_provider = []
 painting_variant = []
 poi_type = ["tag"]
 test_instance = []
+test_environment = []
+test_function = []
 trial_spawner = []
 block_transformer = ["block", "sound", "world", "tag"]
 map_color = []
@@ -149,7 +151,7 @@ enchantment = []
 world = ["world_event", "message_type"]
 scoreboard = []
 damage = []
-fluid = []
+fluid = ["block", "tag"]
 tag = []
 noise_router = []
 composter = []
@@ -176,21 +178,17 @@ world_event = []
 message_type = []
 placed_feature = []
 configured_feature = []
-block = ["block_set_type", "wood_type"]
-block_set_type = ["sound"]
-wood_type = ["block_set_type"]
+block = []
 potion_brewing = []
 
 [dependencies]
-arc-swap.workspace = true
 phf = { workspace = true, features = ["macros"] }
 pumpkin-util.workspace = true
 pumpkin-nbt.workspace = true
-tracing.workspace = true
 serde = {workspace = true, features = ["rc"]}
-serde_json.workspace = true
 crc32c.workspace = true
 rand.workspace = true
+tracing.workspace = true
 
 [build-dependencies]
 reqwest = { workspace = true, features = ["blocking", "json"] }

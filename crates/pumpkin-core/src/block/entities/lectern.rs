@@ -1,6 +1,5 @@
 use pumpkin_data::data_component_impl::{WritableBookContentImpl, WrittenBookContentImpl};
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::math::position::BlockPos;
@@ -168,7 +167,8 @@ impl LecternBlockEntity {
         )
     }
 
-    /// Vanilla `LecternBlockEntity.getRedstoneSignal`, see [`redstone_signal`].
+    /// Vanilla `LecternBlockEntity.getRedstoneSignal`: `floor(progress * 14) + 1`,
+    /// or `0` without a book. A single-page book counts as fully read and emits 15.
     pub fn comparator_output(&self) -> u8 {
         let book = self
             .book
@@ -177,44 +177,20 @@ impl LecternBlockEntity {
         if book.is_empty() {
             return 0;
         }
-        let page = self.page.load(Ordering::Relaxed) as i32;
-        redstone_signal(page, Self::page_count_of(&book))
-    }
-}
 
-/// Clamps a page index to the book's range; a book without pages pins to `0`.
-#[must_use]
-pub fn clamp_page(page: i32, page_count: i32) -> i32 {
-    page.clamp(0, (page_count - 1).max(0))
-}
-
-/// Comparator output for a lectern page: `floor(page / (pages - 1) * 14) + 1`.
-/// Zero pages emit `0` (UNVERIFIED against decompiled vanilla); a single-page
-/// book counts as fully read and emits 15.
-#[must_use]
-pub fn redstone_signal(page: i32, page_count: i32) -> u8 {
-    if page_count <= 0 {
-        return 0;
+        let page_count = Self::page_count_of(&book);
+        let progress = if page_count > 1 {
+            self.page.load(Ordering::Relaxed) as f32 / (page_count - 1) as f32
+        } else {
+            1.0
+        };
+        (progress * 14.0).floor() as u8 + 1
     }
-    let page = clamp_page(page, page_count);
-    let progress = if page_count > 1 {
-        page as f32 / (page_count - 1) as f32
-    } else {
-        1.0
-    };
-    (progress * 14.0).floor() as u8 + 1
 }
 
 impl Inventory for LecternBlockEntity {
     fn size(&self) -> usize {
         1
-    }
-
-    /// Vanilla `LecternBlockEntity`'s inventory only accepts books from
-    /// `#minecraft:lectern_books`, so a client click packet cannot put an
-    /// arbitrary stack into the book slot.
-    fn is_valid_slot_for(&self, slot: usize, stack: &ItemStack) -> bool {
-        slot == 0 && stack.item.has_tag(&tag::Item::MINECRAFT_LECTERN_BOOKS)
     }
 
     fn is_empty(&self) -> bool {
@@ -339,30 +315,5 @@ mod tests {
         assert_eq!(nbt.get_int("page"), Some(2));
         assert_eq!(nbt.get_int("totalPages"), Some(5));
         assert!(nbt.get_compound("book").is_some());
-    }
-
-    #[test]
-    fn redstone_signal_edges() {
-        assert_eq!(redstone_signal(0, 0), 0);
-        assert_eq!(redstone_signal(0, 1), 15);
-        assert_eq!(redstone_signal(0, 3), 1);
-        assert_eq!(redstone_signal(2, 3), 15);
-        assert_eq!(redstone_signal(9, 3), 15);
-    }
-
-    #[test]
-    fn clamp_page_bounds() {
-        assert_eq!(clamp_page(-4, 5), 0);
-        assert_eq!(clamp_page(7, 5), 4);
-        assert_eq!(clamp_page(3, 0), 0);
-    }
-
-    #[test]
-    fn only_lectern_books_are_valid_slot_items() {
-        let lectern = LecternBlockEntity::new(BlockPos::new(0, 64, 0));
-        assert!(lectern.is_valid_slot_for(0, &ItemStack::new(1, &Item::WRITTEN_BOOK)));
-        assert!(lectern.is_valid_slot_for(0, &ItemStack::new(1, &Item::WRITABLE_BOOK)));
-        assert!(!lectern.is_valid_slot_for(0, &ItemStack::new(1, &Item::DIAMOND)));
-        assert!(!lectern.is_valid_slot_for(1, &ItemStack::new(1, &Item::WRITTEN_BOOK)));
     }
 }

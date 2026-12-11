@@ -8,24 +8,22 @@ use std::{
 };
 
 use crate::{
-    LoggerOption, command::client_suggestions, net::ClientPlatform, plugin::PluginMetadata,
+    LoggerOption,
+    command::client_suggestions,
+    entity::player::Player,
+    net::ClientPlatform,
+    plugin::{
+        DynEventHandler, EventRoHandler, EventRwHandler, PluginManager, PluginMetadata,
+        TypedEventRoHandler, TypedEventRwHandler,
+    },
     plugin_log,
+    server::Server,
 };
-use arc_swap::ArcSwap;
 use pumpkin_util::{
     PermissionLvl,
     permission::{Permission, PermissionManager},
 };
 use tracing::Level;
-
-use crate::{
-    entity::player::Player,
-    plugin::{
-        EventHandler, HandlerMap, PluginManager, TypedEventHandler, insert_handler,
-        unregister_event_handler,
-    },
-    server::Server,
-};
 
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -42,13 +40,12 @@ use super::{EventPriority, Payload};
 pub struct Context {
     metadata: PluginMetadata,
     pub server: Arc<Server>,
-    pub handlers: Arc<ArcSwap<HandlerMap>>,
     pub plugin_manager: Arc<PluginManager>,
     pub permission_manager: Arc<PermissionManager>,
     pub logger: Arc<OnceLock<LoggerOption>>,
     /// Set when unload starts: handlers, services and loaders are refused from then on.
     closed: AtomicBool,
-    /// Set by a command registration: before that, no tree scan is needed.
+    /// Set by a command registration: the tree keeps its code for good.
     commands: AtomicBool,
     /// Set before unload's last sweep, after `on_unload`: commands and permissions are refused.
     /// A lock: sealing waits for a permission registration that is under way.
@@ -68,7 +65,6 @@ impl Context {
     pub fn new(
         metadata: PluginMetadata,
         server: Arc<Server>,
-        handlers: Arc<ArcSwap<HandlerMap>>,
         plugin_manager: Arc<PluginManager>,
         logger: Arc<OnceLock<LoggerOption>>,
     ) -> Self {
@@ -76,7 +72,6 @@ impl Context {
         Self {
             metadata,
             server,
-            handlers,
             plugin_manager,
             permission_manager,
             logger,
@@ -105,23 +100,14 @@ impl Context {
         *self.sealed.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A command of this plugin was registered at some point.
+    /// Library must stay loaded: the command tree holds its code.
     pub(crate) fn mark_commands(&self) {
         self.commands.store(true, Ordering::SeqCst);
     }
 
-    /// Whether the command tree still holds a command of this plugin.
-    ///
-    /// The flag only says a registration happened, an unregister takes the nodes
-    /// off the tree again, so the live tree decides whether the library is pinned.
     #[must_use]
     pub(crate) fn has_commands(&self) -> bool {
         self.commands.load(Ordering::SeqCst)
-            && self
-                .server
-                .command_dispatcher
-                .load()
-                .has_commands_from_source(&self.metadata.name)
     }
 
     #[must_use]
@@ -180,17 +166,12 @@ impl Context {
             owner: self.metadata.name.clone(),
             payload: service,
         };
-        let name: String = name.into();
-        {
-            let mut services = self.plugin_manager.services.write().await;
-            // Checked under the sweep's lock: no insert can land after it
-            if self.is_closed() {
-                return;
-            }
-            services.insert(name.clone(), service);
-        };
-        // Notification only: the lock is released first so a handler can read services.
-        self.server.register_service(name).await;
+        let mut services = self.plugin_manager.services.write().await;
+        // Checked under the sweep's lock: no insert can land after it
+        if self.is_closed() {
+            return;
+        }
+        services.insert(name.into(), service);
     }
 
     /// Admits these Java client versions for this plugin, replacing its earlier set.
@@ -319,8 +300,7 @@ impl Context {
         self.reload_commands_for_everyone();
     }
 
-    /// Unregisters a command from the server, dropping the executor and predicates
-    /// it held so the library is no longer pinned.
+    /// Unregisters a command from the server.
     ///
     /// # Arguments
     /// - `name`: The name of the command to unregister.
@@ -328,7 +308,6 @@ impl Context {
         self.server.command_dispatcher.rcu(|dispatcher| {
             let mut new_dispatcher = (**dispatcher).clone();
             new_dispatcher.deactivate_plugin_command_and_aliases(name);
-            new_dispatcher.remove_command(name);
             Arc::new(new_dispatcher)
         });
 
@@ -340,9 +319,6 @@ impl Context {
         self.server.command_dispatcher.rcu(|dispatcher| {
             let mut new_dispatcher = (**dispatcher).clone();
             new_dispatcher.deactivate_commands_from_source(&source);
-            // Dropping the nodes releases the executors and predicates holding this
-            // plugin's code, so its library no longer has to stay resident.
-            new_dispatcher.remove_commands_from_source(&source);
             Arc::new(new_dispatcher)
         });
 
@@ -417,6 +393,10 @@ impl Context {
 
     /// Registers an event handler for a specific event type.
     ///
+    /// The handler may only read, not modify the event payload.
+    /// All nonblocking handlers are ran concurrently, after the
+    /// blocking ones are done.
+    ///
     /// # Type Parameters
     /// - `E`: The event type that the handler will respond to.
     /// - `H`: The type of the event handler.
@@ -424,58 +404,71 @@ impl Context {
     /// # Arguments
     /// - `handler`: A reference to the event handler.
     /// - `priority`: The priority of the event handler.
-    /// - `blocking`: A boolean indicating whether the handler is blocking.
     ///
     /// # Constraints
-    /// The handler must implement the `EventHandler<E>` trait.
-    pub fn register_event<E: Payload + 'static, H>(
+    /// The handler must implement the `EventRoHandler<E>` trait.
+    pub fn register_event_nonblocking<E: Payload + 'static, H>(
         &self,
         handler: Arc<H>,
         priority: EventPriority,
-        blocking: bool,
     ) where
-        H: EventHandler<E> + 'static,
+        H: EventRoHandler<E> + 'static,
     {
-        self.register_event_with_id(handler, priority, blocking, None);
-    }
-
-    /// Registers an event handler with an optional host-owned identity.
-    pub fn register_event_with_id<E: Payload + 'static, H>(
-        &self,
-        handler: Arc<H>,
-        priority: EventPriority,
-        blocking: bool,
-        registration_id: Option<u64>,
-    ) where
-        H: EventHandler<E> + 'static,
-    {
-        let typed_handler = Arc::new(TypedEventHandler {
+        let handler: Arc<dyn DynEventHandler> = Arc::new(TypedEventRoHandler {
             handler,
             priority,
-            blocking,
             source: Some(self.metadata.name.clone()),
-            registration_id,
             _phantom: std::marker::PhantomData,
         });
-
-        self.handlers.rcu(|handlers| {
-            // Checked per attempt: an rcu that lost to the sweep sees the flag on retry
-            if self.is_closed() {
-                return Arc::clone(handlers);
-            }
-            let mut new_handlers = (**handlers).clone();
-            insert_handler(
-                new_handlers.entry(E::get_name_static()).or_default(),
-                typed_handler.clone(),
-            );
-            Arc::new(new_handlers)
-        });
+        self.register_event_dyn(E::get_name_static(), &handler);
     }
 
-    /// Removes one host-issued registration owned by this plugin.
-    #[must_use]
-    pub fn unregister_event(&self, registration_id: u64) -> bool {
-        unregister_event_handler(&self.handlers, &self.metadata.name, registration_id)
+    /// Registers an event handler for a specific event type.
+    ///
+    /// The handler is permitted to modify the event payload.
+    /// Blocking handlers are run sequentially, before any
+    /// non-blocking ones.
+    ///
+    /// # Type Parameters
+    /// - `E`: The event type that the handler will respond to.
+    /// - `H`: The type of the event handler.
+    ///
+    /// # Arguments
+    /// - `handler`: A reference to the event handler.
+    /// - `priority`: The priority of the event handler.
+    ///
+    /// # Constraints
+    /// The handler must implement the `EventRwHandler<E>` trait.
+    pub fn register_event_blocking<E: Payload + 'static, H>(
+        &self,
+        handler: Arc<H>,
+        priority: EventPriority,
+    ) where
+        H: EventRwHandler<E> + 'static,
+    {
+        let handler: Arc<dyn DynEventHandler> = Arc::new(TypedEventRwHandler {
+            handler,
+            priority,
+            source: Some(self.metadata.name.clone()),
+            _phantom: std::marker::PhantomData,
+        });
+        self.register_event_dyn(E::get_name_static(), &handler);
+    }
+
+    /// Registers an event handler for a specific event type.
+    ///
+    /// # Type Parameters
+    /// - `H`: The type of the event handler.
+    ///
+    /// # Arguments
+    /// - `handler`: A reference to the event handler.
+    /// - `priority`: The priority of the event handler.
+    ///
+    /// # Constraints
+    /// The handler must implement the `DynEventHandler` trait.
+    pub fn register_event_dyn(&self, event_type: &'static str, handler: &Arc<dyn DynEventHandler>) {
+        self.plugin_manager
+            .register_dyn_if(event_type, handler, || !self.is_closed());
     }
 
     /// Registers a custom plugin loader that can load additional plugin types.

@@ -1,27 +1,18 @@
 <div align="center">
 
-# Kabocha
+# Pumpkin
 
-[![CI](https://github.com/ArkFlame/Kabocha/actions/workflows/rust.yml/badge.svg)](https://github.com/ArkFlame/Kabocha/actions/workflows/rust.yml)
+[![CI](https://github.com/Pumpkin-MC/Pumpkin/actions/workflows/rust.yml/badge.svg)](https://github.com/Pumpkin-MC/Pumpkin/actions/workflows/rust.yml)
+[![Matrix](https://img.shields.io/matrix/pumpkin:pumpkinmc.org?server_fqdn=matrix.pumpkinmc.org&fetchMode=summary&label=Matrix&logo=matrix&logoColor=ffffff&color=0DBD8B)](https://matrix.to/#/#pumpkin:pumpkinmc.org)
+[![Discord](https://img.shields.io/discord/1268592337445978193.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/wT8XjrjKkf)
 [![License: GPL](https://img.shields.io/badge/License-GPLv3-yellow.svg)](https://opensource.org/licenses/gpl-3-0)
 
-[Website](https://kabocha.arkflame.com) (coming soon, not published yet) • [Methodology](docs/METHODOLOGY.md) • [Process](docs/PROCESS.md) • [Tracker](TRACKER.md) • [Upstream Pumpkin](https://github.com/Pumpkin-MC/Pumpkin)
+[Website](https://pumpkinmc.org/) • [Download](https://pumpkinmc.org/download/) • [Docs](https://docs.pumpkinmc.org/) • [Matrix](https://matrix.to/#/#pumpkin:pumpkinmc.org) • [Discord](https://discord.gg/wT8XjrjKkf)
 
 </div>
 
-**Kabocha** is a fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), the Minecraft server built entirely in Rust. Pumpkin is extremely fast and
-high performance, but it does not have 100% vanilla parity yet. Kabocha works through what is left: every upstream issue, every upstream PR and every
-parity gap, driven by AI agents (Claude as orchestrator, DeepSeek as implementer). It tracks upstream hourly and stays ahead of it.
-
-- **Goal:** close all open upstream issues and PRs, then reach full vanilla parity, keeping the build green and the code clean.
-- **Status** (as of 2026-11-19):
-  - Upstream: all 782 upstream issues and PRs are processed: 516 DONE and 266 SKIPPED, none pending ([docs/LEDGER.md](docs/LEDGER.md), [docs/DONE.md](docs/DONE.md)).
-  - Parity: final verdicts over 1369 tracker ids: 51 FIXED, 826 ALREADY-FIXED, 194 WONTFIX, 298 BLOCKED. The blocked ids are grouped by named reason in [docs/TODO.md](docs/TODO.md).
-  - Tracking: [TRACKER.md](TRACKER.md) (parity gaps) and [docs/GAPS_FIXED.md](docs/GAPS_FIXED.md) (what was fixed).
-  - An audit note closing a tracker row means a vanilla review was recorded, not that every detail is fixed.
-- **How it is built:** [docs/METHODOLOGY.md](docs/METHODOLOGY.md) explains the approach and the cost; [docs/PROCESS.md](docs/PROCESS.md) is the runbook.
-- **Upstream:** no pull requests are opened against Pumpkin yet. The fork's `master` is kept current with `Pumpkin-MC/Pumpkin` master.
-
+[Pumpkin](https://pumpkinmc.org/) is a Minecraft server built entirely in Rust, offering a fast, efficient,
+and customizable experience. It prioritizes performance and player enjoyment while adhering to the core mechanics of the game.
 <div align="center">
 
 ![Pumpkin Chunk Loading](./assets/pumpkin-chunk-loading.webp)
@@ -29,23 +20,19 @@ parity gap, driven by AI agents (Claude as orchestrator, DeepSeek as implementer
 </div>
 
 > [!IMPORTANT]
-> Kabocha is under heavy development, like the Pumpkin project it builds on.
+> Pumpkin is currently under heavy development.
 >
-> The checklist below is the upstream Pumpkin feature list. [Upstream release plan](https://github.com/Pumpkin-MC/Pumpkin/issues/449)
->
-> [See what needs to be done on Kabocha's tracker](TRACKER.md)
+> [See what needs to be done before the 1.0.0 Release](https://github.com/Pumpkin-MC/Pumpkin/issues/449)
 
 ## Quick Start
 
-Kabocha has no prebuilt releases yet. Build it from source with a stable Rust toolchain:
+Install on Linux / macOS:
 
 ```sh
-git clone https://github.com/ArkFlame/Kabocha.git
-cd Kabocha
-cargo run --release
+curl -sSfL https://pumpkinmc.org/install.sh | sh
 ```
 
-The upstream installer and downloads at pumpkinmc.org install the original Pumpkin, not Kabocha. Release binaries and a download page will come with [kabocha.arkflame.com](https://kabocha.arkflame.com) once it is published.
+Or grab a prebuilt binary from the [Download page](https://pumpkinmc.org/download/) (also available on [GitHub Releases](https://github.com/Pumpkin-MC/Pumpkin/releases)). See the [Quick Start guide](https://docs.pumpkinmc.org/#quick-start) and [Documentation](https://docs.pumpkinmc.org/) for setup details.
 
 Prebuilt Linux binaries require glibc. Alpine Linux uses musl, so the binaries do not run on a standard Alpine installation. On an Alpine host with Docker, use the [official Pumpkin container image](https://docs.pumpkinmc.org/#docker), which includes a glibc-based userspace.
 
@@ -56,18 +43,6 @@ Prebuilt Linux binaries require glibc. Alpine Linux uses musl, so the binaries d
 - **Security**: Prioritizes security by preventing known security exploits.
 - **Flexibility**: Highly configurable, with the ability to disable unnecessary features.
 - **Extensibility**: Provides a foundation for plugin development.
-- **Multi-version**: Built-in multi-version support, so Java clients from 1.8 up to the current version can join.
-
-## What Kabocha adds
-
-- **Full vanilla parity**: behaviour is checked against decompiled vanilla and the upstream Pumpkin tracker (see [docs/PARITY.tsv](docs/PARITY.tsv)).
-- **Minecraft 1.8 combat**: optional `legacy_combat` game rule per world (default from `pvp.legacy_combat` in the config): no attack cooldown, no sweeping, sword blocking. See [docs/COMBAT_1_8.md](docs/COMBAT_1_8.md).
-- **Fixed connectivity errors**: join, protocol and disconnect issues from upstream Pumpkin are fixed.
-- **Built-in multi-version support**: older Java clients (down to 1.8) connect without plugins; tracker in [docs/VERSION_SUPPORT.tsv](docs/VERSION_SUPPORT.tsv).
-
-## Plugin development
-
-- [WASM plugin API v0.1 to v0.2 migration guide](docs/PLUGIN-API-V0_2-MIGRATION.md)
 
 ## Features
 
@@ -141,7 +116,7 @@ Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Communication
 
-Consider joining [our Discord server](https://discord.gg/wT8XjrjKkf) to stay up-to-date on events, updates, and connect with other members.
+Consider joining [our Matrix space](https://matrix.to/#/#pumpkin:pumpkinmc.org) (or alternatively [our Discord server](https://discord.gg/wT8XjrjKkf), which is bridged with Matrix) to stay up-to-date on events, updates, and connect with other members.
 
 ## Funding
 

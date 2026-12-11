@@ -35,7 +35,7 @@ impl BlockBehaviour for CandleBlock {
         }
 
         let mut properties = CandleLikeProperties::default(args.block);
-        properties.waterlogged = args.replacing.is_water();
+        properties.waterlogged = args.replacing.water_source();
         properties.to_state_id(args.block)
     }
 
@@ -55,11 +55,9 @@ impl BlockBehaviour for CandleBlock {
                 SoundCategory::Blocks,
                 &args.position.to_centered_f64(),
             );
-            // Vanilla `extinguish` records the extinguishing player as the game-event source.
-            args.world.emit_game_event_with_source(
+            args.world.emit_game_event(
                 GameEvent::BlockChange.name(),
                 args.position.to_centered_f64(),
-                Some(args.player.clone()),
             );
             return BlockActionResult::Success;
         }
@@ -69,7 +67,7 @@ impl BlockBehaviour for CandleBlock {
 
     fn on_projectile_hit(&self, args: OnProjectileHitArgs<'_>) {
         let mut properties = CandleLikeProperties::from_state_id(args.state.id);
-        if args.projectile.get_entity().is_on_fire() && !properties.waterlogged && !properties.lit {
+        if args.projectile.is_on_fire() && !properties.waterlogged && !properties.lit {
             properties.lit = true;
             args.world.set_block_state(
                 args.position,
@@ -80,9 +78,6 @@ impl BlockBehaviour for CandleBlock {
     }
 
     fn explode(&self, args: ExplodeArgs<'_>) {
-        if !args.explosion.can_trigger_blocks(args.world) {
-            return;
-        }
         let (current_block, current_state) = args.world.get_block_and_state(args.position);
         if current_block != args.block {
             return;
@@ -127,7 +122,7 @@ impl BlockBehaviour for CandleBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

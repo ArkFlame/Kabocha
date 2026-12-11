@@ -124,45 +124,32 @@ impl CachedStatus {
             .collect()
     }
 
-    /// Counts the player and, when `allows_listing`, adds a sample ticket.
-    /// Returns whether this player now holds the ticket.
-    pub fn add_player(&mut self, player: &Player, allows_listing: bool) -> bool {
+    pub fn add_player(&mut self, player: &Player) {
         let player_id = player.gameprofile.id;
         let player_name = player.gameprofile.name.clone();
 
-        // Vanilla ServerStatus.Players.online counts every player; only the sample
-        // lists the players that allow server listing (ServerPlayer.allowsListing).
-        if let Some(players) = &mut self.status_response.players {
-            players.online = players.online.saturating_add(1);
-        }
+        if !self.player_samples.iter().any(|(id, _)| *id == player_id) {
+            self.player_samples.push((player_id, player_name));
+            let sample = self.build_sample_list();
 
-        if !allows_listing || self.player_samples.iter().any(|(id, _)| *id == player_id) {
-            return false;
+            if let Some(players) = &mut self.status_response.players {
+                players.online = players.online.saturating_add(1);
+                players.sample = sample;
+            }
         }
-        self.player_samples.push((player_id, player_name));
-        self.refresh_sample();
-        true
     }
 
-    /// Drops the sample ticket only when this player's connection holds it, so a
-    /// gated-off duplicate-UUID join cannot remove another connection's ticket.
-    pub fn remove_player(&mut self, player: &Player, listed: bool) {
+    pub fn remove_player(&mut self, player: &Player) {
         let player_id = player.gameprofile.id;
 
-        if let Some(players) = &mut self.status_response.players {
-            players.online = players.online.saturating_sub(1);
-        }
-
-        if listed && self.player_samples.iter().any(|(id, _)| *id == player_id) {
+        if self.player_samples.iter().any(|(id, _)| *id == player_id) {
             self.player_samples.retain(|(id, _)| *id != player_id);
-            self.refresh_sample();
-        }
-    }
+            let sample = self.build_sample_list();
 
-    fn refresh_sample(&mut self) {
-        let sample = self.build_sample_list();
-        if let Some(players) = &mut self.status_response.players {
-            players.sample = sample;
+            if let Some(players) = &mut self.status_response.players {
+                players.online = players.online.saturating_sub(1);
+                players.sample = sample;
+            }
         }
     }
 

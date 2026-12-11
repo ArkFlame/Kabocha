@@ -1,26 +1,17 @@
 use core::f32;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::block::blocks::redstone::is_diode;
-use crate::entity::decoration::hanging::{self, DEPTH};
-use crossbeam::atomic::AtomicCell;
-use pumpkin_nbt::tag::NbtTag;
-
-use crate::server::Server;
-
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase, living::LivingEntity};
+use pumpkin_data::BlockDirection;
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::data_component_impl::CustomNameImpl;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::painting_variant::PaintingVariant;
 use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::{Block, BlockDirection};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::Metadata;
-use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -45,12 +36,6 @@ fn facing_from_nbt(nbt: &NbtCompound) -> BlockDirection {
     facing_from_horizontal(nbt.get_byte("facing").unwrap_or(0) as u8)
 }
 
-/// Vanilla `HangingEntity#setDirection` derives the yaw from the horizontal
-/// value: south 0, west 90, north 180, east 270.
-const fn facing_to_yaw(direction: BlockDirection) -> f32 {
-    facing_to_horizontal(direction) as f32 * 90.0
-}
-
 const fn facing_to_horizontal(direction: BlockDirection) -> u8 {
     match direction {
         BlockDirection::West => 1,
@@ -60,21 +45,9 @@ const fn facing_to_horizontal(direction: BlockDirection) -> u8 {
     }
 }
 
-/// Vanilla `BlockAttachedEntity.CHECK_INTERVAL`: support is re-validated every 100 ticks.
-const SUPPORT_CHECK_INTERVAL: u32 = 100;
-
-/// Vanilla `HangingEntity.isSupportingBlock`: diodes also support hanging entities.
-#[must_use]
-fn is_supporting_block(block: &Block, solid: bool) -> bool {
-    solid || is_diode(block)
-}
-
 pub struct PaintingEntity {
     pub entity: Entity,
     variant_id: AtomicU32,
-    /// The block the painting hangs on; `None` until set or loaded from NBT.
-    attached_pos: AtomicCell<Option<BlockPos>>,
-    ticks_since_last_check: AtomicU32,
 }
 
 impl PaintingEntity {
@@ -88,13 +61,7 @@ impl PaintingEntity {
         Self {
             entity,
             variant_id: AtomicU32::new(variant.id()),
-            attached_pos: AtomicCell::new(None),
-            ticks_since_last_check: AtomicU32::new(0),
         }
-    }
-
-    pub fn set_attached_pos(&self, pos: BlockPos) {
-        self.attached_pos.store(Some(pos));
     }
 
     #[must_use]
@@ -109,70 +76,11 @@ impl PaintingEntity {
     pub fn set_variant(&self, variant: PaintingVariant) {
         self.variant_id.store(variant.id(), Ordering::Relaxed);
         self.sync_variant();
-        self.recalculate_bounding_box();
     }
 
     /// Painting variant is a Holder with an inline form: 0 = inline data, registry id is sent +1.
     fn variant_holder_id(&self) -> VarInt {
         VarInt(self.variant_id.load(Ordering::Relaxed) as i32 + 1)
-    }
-
-    /// Vanilla `Painting.calculateBoundingBoxStatic`: the artwork's width runs
-    /// along the axis perpendicular to the facing, height spans Y, and the depth
-    /// stays thin.
-    #[must_use]
-    fn painting_box_size(facing: BlockDirection, width: u32, height: u32) -> Vector3<f64> {
-        let step = facing.to_offset();
-        let width = f64::from(width);
-        Vector3::new(
-            if step.x == 0 { width } else { DEPTH },
-            f64::from(height),
-            if step.z == 0 { width } else { DEPTH },
-        )
-    }
-
-    /// Vanilla `Painting.calculateBoundingBox`, around the already wall-shifted position.
-    #[must_use]
-    pub fn hanging_bounding_box(&self) -> BoundingBox {
-        let facing = BlockDirection::from_index(self.entity.data.load(Ordering::Relaxed) as u8)
-            .unwrap_or(BlockDirection::South);
-        let variant = self.variant();
-        let size = Self::painting_box_size(facing, variant.width(), variant.height());
-        hanging::box_of_size(self.entity.pos.load(), size)
-    }
-
-    /// Vanilla `HangingEntity#setDirection`: store the facing the spawn packet and
-    /// renderer read, rotate the entity and resize its bounding box.
-    pub fn set_facing(&self, facing: BlockDirection) {
-        self.entity
-            .data
-            .store(i32::from(facing.to_index()), Ordering::Relaxed);
-        self.entity.set_rotation(facing_to_yaw(facing), 0.0);
-        self.recalculate_bounding_box();
-    }
-
-    /// Applies the variant-sized box so hits anywhere on the artwork break it.
-    pub fn recalculate_bounding_box(&self) {
-        self.entity.bounding_box.store(self.hanging_bounding_box());
-    }
-
-    /// Vanilla `HangingEntity#survives`: the variant-sized box must have no block
-    /// or world-border collision (`hasLevelCollision`), the supporting wall must
-    /// still be solid, and no other hanging entity may occupy the same space.
-    /// Placement re-checks this on the finished entity before spawning it.
-    #[must_use]
-    pub fn survives(&self) -> bool {
-        let world = self.entity.world.load();
-        let bounding_box = self.entity.bounding_box.load();
-        let Some(location) = self.attached_pos.load() else {
-            return false;
-        };
-        let facing = BlockDirection::from_index(self.entity.data.load(Ordering::Relaxed) as u8)
-            .unwrap_or(BlockDirection::South);
-        world.is_space_empty(bounding_box)
-            && world.no_border_collision(self, bounding_box)
-            && Self::painting_fits(&world, location, facing, self.variant())
-            && !hanging::overlaps_hanging_entity(&world, &bounding_box, self.entity.entity_id)
     }
 
     pub fn sync_variant(&self) {
@@ -213,7 +121,7 @@ impl PaintingEntity {
     }
 
     /// Checks if a painting of the specified variant fits on the wall at `location` facing `face`.
-    /// The wall blocks behind the painting must be solid or a diode, and the blocks in front must not be solid.
+    /// The wall blocks behind the painting must be solid, and the blocks in front must not be solid.
     #[must_use]
     pub fn painting_fits(
         world: &crate::world::World,
@@ -239,8 +147,8 @@ impl PaintingEntity {
                 ));
                 let front_pos = wall_pos.offset(face_offset);
 
-                let (wall_block, wall_state) = world.get_block_and_state(&wall_pos);
-                if !is_supporting_block(wall_block, wall_state.is_solid()) {
+                let wall_state = world.get_block_state(&wall_pos);
+                if !wall_state.is_solid() {
                     return false;
                 }
 
@@ -287,30 +195,20 @@ impl PaintingEntity {
     fn drop_and_remove(&self, caused_by: Option<&dyn EntityBase>) {
         let entity = &self.entity;
         let world = entity.world.load();
-        // Vanilla `HangingEntity#dropItem`: break sound and drop only happen
-        // under `doEntityDrops`, and a creative attacker gets no item.
-        if world.level_info.load().game_rules.entity_drops {
-            world.play_sound(
-                Sound::EntityPaintingBreak,
-                SoundCategory::Blocks,
-                &entity.pos.load(),
-            );
+        world.play_sound(
+            Sound::EntityPaintingBreak,
+            SoundCategory::Blocks,
+            &entity.pos.load(),
+        );
 
-            let is_creative = caused_by.is_some_and(|c| {
-                c.cast_any()
-                    .downcast_ref::<Player>()
-                    .is_some_and(Player::is_creative)
-            });
+        let is_creative = caused_by.is_some_and(|c| {
+            c.cast_any()
+                .downcast_ref::<Player>()
+                .is_some_and(Player::is_creative)
+        });
 
-            if !is_creative {
-                // Vanilla `Painting.dropItem` copies the painting's custom name
-                // onto the dropped item.
-                let mut stack = ItemStack::new(1, &Item::PAINTING);
-                if let Some(name) = &**entity.custom_name.load() {
-                    stack.set_data_component(CustomNameImpl { name: name.clone() });
-                }
-                world.drop_stack(&entity.block_pos.load(), stack);
-            }
+        if !is_creative {
+            world.drop_stack(&entity.block_pos.load(), ItemStack::new(1, &Item::PAINTING));
         }
 
         entity.remove();
@@ -319,12 +217,6 @@ impl PaintingEntity {
 
 impl EntityBase for PaintingEntity {
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
-        if let Some(pos) = self.attached_pos.load() {
-            nbt.put(
-                "block_pos",
-                NbtTag::IntArray(vec![pos.0.x, pos.0.y, pos.0.z]),
-            );
-        }
         let index = self.entity.data.load(Ordering::Relaxed) as u8;
         let direction = BlockDirection::from_index(index).unwrap_or(BlockDirection::South);
         nbt.put_byte("facing", facing_to_horizontal(direction) as i8);
@@ -338,15 +230,10 @@ impl EntityBase for PaintingEntity {
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
-        if let Some([x, y, z]) = nbt
-            .get_int_array("block_pos")
-            .and_then(|a| <[i32; 3]>::try_from(a).ok())
-        {
-            self.attached_pos
-                .store(Some(BlockPos(Vector3::new(x, y, z))));
-        }
         let facing = facing_from_nbt(nbt);
-        self.set_facing(facing);
+        self.entity
+            .data
+            .store(i32::from(facing.to_index()), Ordering::Relaxed);
         if let Some(variant_str) = nbt
             .get_string("variant")
             .or_else(|| nbt.get_string("Motive"))
@@ -359,7 +246,6 @@ impl EntityBase for PaintingEntity {
             self.variant_id.store(raw_id, Ordering::Relaxed);
             self.sync_variant();
         }
-        self.recalculate_bounding_box();
     }
 
     fn get_entity(&self) -> &Entity {
@@ -372,25 +258,6 @@ impl EntityBase for PaintingEntity {
 
     fn init_data_tracker(&self) {
         self.sync_variant();
-    }
-
-    fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {
-        // fetch_add returns the previous count, so +1 is this tick's count: the check
-        // fires on tick 100, 200, ... like vanilla `tickCount % 100 == 0`.
-        if self.ticks_since_last_check.fetch_add(1, Ordering::Relaxed) + 1 < SUPPORT_CHECK_INTERVAL
-        {
-            return;
-        }
-        self.ticks_since_last_check.store(0, Ordering::Relaxed);
-
-        if self.attached_pos.load().is_none() {
-            return;
-        }
-        // Vanilla `BlockAttachedEntity.tick` breaks the hanging entity on any failed
-        // `survives()`: block and border collision, support, and hanging overlap.
-        if !self.survives() {
-            self.drop_and_remove(None);
-        }
     }
 
     fn java_spawn_metadata(&self, version: JavaMinecraftVersion) -> Option<Box<[u8]>> {
@@ -420,38 +287,14 @@ impl EntityBase for PaintingEntity {
 
     fn damage_with_context(
         &self,
-        _caller: &dyn EntityBase,
+        caller: &dyn EntityBase,
         _amount: f32,
-        damage_type: DamageType,
+        _damage_type: DamageType,
         _position: Option<Vector3<f64>>,
-        source: Option<&dyn EntityBase>,
-        cause: Option<&dyn EntityBase>,
+        _source: Option<&dyn EntityBase>,
+        _cause: Option<&dyn EntityBase>,
     ) -> bool {
-        // Vanilla `HangingEntity#hurt` ignores a hit on an entity that is already
-        // removed, so one painting cannot drop twice in the same tick.
-        if !self.entity.is_alive() {
-            return true;
-        }
-        // Vanilla `BlockAttachedEntity.hurtServer`: invulnerability first, then
-        // mob-caused damage while `mobGriefing` is off. Both use the causing entity.
-        if self.entity.is_invulnerable_to(&damage_type, cause) {
-            return false;
-        }
-        if !self
-            .entity
-            .world
-            .load()
-            .level_info
-            .load()
-            .game_rules
-            .mob_griefing
-            && cause.is_some_and(|attacker| attacker.get_mob().is_some())
-        {
-            return false;
-        }
-        // Vanilla `dropItem(source.getEntity())`: the direct source entity is the
-        // attacker, not the damaged entity passed as `caller`.
-        self.drop_and_remove(source);
+        self.drop_and_remove(Some(caller));
         true
     }
 
@@ -467,15 +310,6 @@ impl EntityBase for PaintingEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn facing_to_yaw_matches_vanilla_direction_yaw() {
-        // Vanilla `Direction.toYRot`: south 0, west 90, north 180, east 270.
-        assert!((facing_to_yaw(BlockDirection::South) - 0.0).abs() < f32::EPSILON);
-        assert!((facing_to_yaw(BlockDirection::West) - 90.0).abs() < f32::EPSILON);
-        assert!((facing_to_yaw(BlockDirection::North) - 180.0).abs() < f32::EPSILON);
-        assert!((facing_to_yaw(BlockDirection::East) - 270.0).abs() < f32::EPSILON);
-    }
 
     #[test]
     fn horizontal_and_3d_facings_round_trip() {
@@ -509,15 +343,6 @@ mod tests {
     fn out_of_range_values_wrap_into_horizontal_directions() {
         assert!(facing_from_horizontal(4).is_horizontal());
         assert!(facing_from_horizontal(255).is_horizontal());
-    }
-
-    #[test]
-    fn diode_blocks_support_hanging_entities() {
-        // Vanilla `HangingEntity.isSupportingBlock`: isSolid || isDiode.
-        assert!(is_supporting_block(&Block::REPEATER, false));
-        assert!(is_supporting_block(&Block::COMPARATOR, false));
-        assert!(is_supporting_block(&Block::STONE, true));
-        assert!(!is_supporting_block(&Block::STONE, false));
     }
 
     #[test]
@@ -567,20 +392,5 @@ mod tests {
         );
         assert_eq!(PaintingVariant::from_name("invalid"), None);
         assert_eq!(PaintingVariant::Kebab.asset_id(), "minecraft:kebab");
-    }
-
-    #[test]
-    fn painting_box_size_matches_vanilla_axes() {
-        // Vanilla `Painting.calculateBoundingBoxStatic`: width runs along the
-        // axis perpendicular to the facing, height spans Y, depth stays `DEPTH`.
-        let north = PaintingEntity::painting_box_size(BlockDirection::North, 4, 2);
-        assert_eq!(north.x, 4.0);
-        assert_eq!(north.y, 2.0);
-        assert_eq!(north.z, DEPTH);
-
-        let east = PaintingEntity::painting_box_size(BlockDirection::East, 4, 2);
-        assert_eq!(east.x, DEPTH);
-        assert_eq!(east.y, 2.0);
-        assert_eq!(east.z, 4.0);
     }
 }

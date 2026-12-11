@@ -5,6 +5,7 @@ use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
 
+use crate::command::CommandSource;
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::core::bool::BoolArgumentType;
 use crate::command::argument_types::core::integer::IntegerArgumentType;
@@ -87,9 +88,6 @@ impl CommandExecutor for SetBoolExecutor {
         }
 
         context.server().level_info.store(Arc::new(new_info));
-        context
-            .server()
-            .on_game_rule_changed(&self.0, &GameRuleValue::Bool(arg_value));
 
         if self.0 == GameRule::SpectatorsGenerateChunks {
             let server = context.server();
@@ -100,8 +98,6 @@ impl CommandExecutor for SetBoolExecutor {
                     }
                 }
             }
-        } else if self.0 == GameRule::LocatorBar {
-            crate::world::waypoint::on_locator_bar_changed(context.server());
         }
 
         let value_component = TextComponent::text(arg_value.to_string());
@@ -131,7 +127,15 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     // Vanilla takes each rule by its name and by its namespaced id.
     for rule in GameRule::all() {
         for name in [rule.to_string(), format!("minecraft:{rule}")] {
-            let rule_literal = literal(name).executes(QueryExecutor(rule.clone()));
+            let enabled_rule = rule.clone();
+            // Vanilla only registers the rules this world's features enable.
+            let rule_literal = literal(name)
+                .requires(move |source: &CommandSource| {
+                    source.server.as_ref().is_none_or(|server| {
+                        server.level_info.load().is_game_rule_enabled(&enabled_rule)
+                    })
+                })
+                .executes(QueryExecutor(rule.clone()));
             let branch = match rule_registry.get(rule) {
                 GameRuleValue::Int(_) => {
                     let arg = rule

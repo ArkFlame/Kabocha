@@ -39,8 +39,8 @@ impl Goal for ChasePlayerGoal {
             return false;
         };
 
-        // Vanilla EndermanFreezeWhenLookedAt.canUse compares squared distance to 256 (16 blocks).
-        let mob_pos = mob.get_entity().pos.load();
+        let entity = &mob_entity.living_entity.entity;
+        let mob_pos = entity.pos.load();
         let target_pos = target.get_entity().pos.load();
         if mob_pos.squared_distance_to_vec(&target_pos) > 256.0 {
             self.target = None;
@@ -71,14 +71,8 @@ impl Goal for ChasePlayerGoal {
                 .look_control
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Vanilla EndermanFreezeWhenLookedAt uses the 3-arg setLookAt (mob head rot speed / pitch limits).
             look_control.look_at(mob, player_pos.x, eye_y, player_pos.z);
         }
-    }
-
-    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        // Vanilla's Goal.canContinueToUse defaults to canUse, so re-run the full check.
-        self.can_start(mob)
     }
 
     fn controls(&self) -> Controls {

@@ -9,7 +9,7 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{Block, BlockDirection};
-use pumpkin_inventory::screen_handler::{InventoryPlayer, ScreenHandler};
+use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
@@ -32,8 +32,7 @@ impl ItemBehaviour for CompassItem {
         block: &Block,
         _server: &Server,
     ) -> BlockActionResult {
-        // Vanilla `CompassItem.useOn` binds any compass item, including the recovery compass.
-        if block.id == Block::LODESTONE.id {
+        if block.id == Block::LODESTONE.id && item.item.id == Item::COMPASS.id {
             let world = player.world();
             world.play_sound_fine(
                 Sound::ItemLodestoneCompassLock,
@@ -54,7 +53,7 @@ impl ItemBehaviour for CompassItem {
             };
 
             let gamemode = player.gamemode.load();
-            if !player.has_infinite_materials() && item.item_count == 1 {
+            if gamemode != pumpkin_util::GameMode::Creative && item.item_count == 1 {
                 item.set_data_component(tracker);
             } else {
                 let mut new_compass = item.transmute_copy(&Item::COMPASS, 1);

@@ -1,12 +1,14 @@
-use pumpkin_command::snbt::SnbtParser;
-use pumpkin_command::string_reader::StringReader;
-use pumpkin_data::damage::DamageType;
-use pumpkin_data::entity::EntityType;
-use pumpkin_data::potion::Effect;
-use pumpkin_data::tag::{RegistryKey, Taggable, get_tag_values};
-use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_nbt::tag::NbtTag;
+use std::sync::Arc;
+
+use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::tag::{self, RegistryKey, Taggable, get_tag_values};
+use pumpkin_util::math::boundingbox::BoundingBox;
+use pumpkin_util::math::vector3::Vector3;
 use serde_json::Value;
+
+use crate::entity::EntityBase;
+use crate::entity::living::LivingEntity;
+use crate::entity::player::Player;
 
 pub type ItemEnchantment<'a> = (&'a str, u32);
 pub type InventoryItemSnapshot<'a> = (&'a str, u32, &'a [ItemEnchantment<'a>]);
@@ -72,7 +74,7 @@ pub fn matches_float_bounds(bounds: &Value, val: f64) -> bool {
 }
 
 /// Strongly-typed bounds for integer numbers.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntBounds {
     pub min: Option<i64>,
     pub max: Option<i64>,
@@ -131,55 +133,6 @@ impl FloatBounds {
     }
 }
 
-/// `DistancePredicate`: per-axis and derived bounds over the origin-to-entity delta.
-/// Vanilla truncates each delta component to f32 before comparing.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct DistancePredicate {
-    pub x: Option<FloatBounds>,
-    pub y: Option<FloatBounds>,
-    pub z: Option<FloatBounds>,
-    pub horizontal: Option<FloatBounds>,
-    pub absolute: Option<FloatBounds>,
-}
-
-impl DistancePredicate {
-    /// `delta` is `entity - origin`, the vectors vanilla's `DistancePredicate::matches` receives.
-    /// Each delta component is truncated to f32 there before the axis checks; the derived
-    /// horizontal and absolute bounds compare the squared length, which is the same ordering.
-    #[must_use]
-    pub fn matches(&self, delta: (f64, f64, f64)) -> bool {
-        let (dx, dy, dz) = delta;
-        let xd = f64::from(dx as f32);
-        let yd = f64::from(dy as f32);
-        let zd = f64::from(dz as f32);
-        self.x.as_ref().is_none_or(|b| b.matches(xd.abs()))
-            && self.y.as_ref().is_none_or(|b| b.matches(yd.abs()))
-            && self.z.as_ref().is_none_or(|b| b.matches(zd.abs()))
-            && self
-                .horizontal
-                .as_ref()
-                .is_none_or(|b| b.matches(xd.hypot(zd)))
-            && self
-                .absolute
-                .as_ref()
-                .is_none_or(|b| b.matches((xd * xd + yd * yd + zd * zd).sqrt()))
-    }
-
-    #[must_use]
-    pub fn from_value(val: &Value) -> Option<Self> {
-        let Value::Object(map) = val else {
-            return None;
-        };
-        Some(Self {
-            x: map.get("x").and_then(FloatBounds::from_value),
-            y: map.get("y").and_then(FloatBounds::from_value),
-            z: map.get("z").and_then(FloatBounds::from_value),
-            horizontal: map.get("horizontal").and_then(FloatBounds::from_value),
-            absolute: map.get("absolute").and_then(FloatBounds::from_value),
-        })
-    }
-}
-
 /// Matches against one or more item/block/entity tags or IDs.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TagOrIdMatcher {
@@ -219,7 +172,7 @@ impl TagOrIdMatcher {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnchantmentPredicate {
     pub enchantment: String,
-    pub levels: IntBounds,
+    pub min_level: i64,
 }
 
 /// Strongly-typed condition for item matching.
@@ -227,6 +180,7 @@ pub struct EnchantmentPredicate {
 pub struct ItemPredicate {
     pub items: Option<TagOrIdMatcher>,
     pub count: Option<IntBounds>,
+    pub durability: Option<IntBounds>,
     pub enchantments: Vec<EnchantmentPredicate>,
 }
 
@@ -246,7 +200,7 @@ impl ItemPredicate {
         for target_ench in &self.enchantments {
             let matched = enchantments.iter().any(|(name, level)| {
                 matches_tag_or_id(RegistryKey::Enchantment, &target_ench.enchantment, name)
-                    && target_ench.levels.matches(i64::from(*level))
+                    && i64::from(*level) >= target_ench.min_level
             });
             if !matched {
                 return false;
@@ -262,6 +216,7 @@ impl ItemPredicate {
                 Self {
                     items: Some(matcher),
                     count: None,
+                    durability: None,
                     enchantments: Vec::new(),
                 }
             });
@@ -269,26 +224,24 @@ impl ItemPredicate {
 
         let items = pred_map.get("items").and_then(TagOrIdMatcher::from_value);
         let count = pred_map.get("count").and_then(IntBounds::from_value);
+        let durability = pred_map.get("durability").and_then(IntBounds::from_value);
 
         let mut enchantments = Vec::new();
-        // 1.20.5+ serialises item component predicates under `components`; older packs use `predicates`.
-        if let Some(predicates) = pred_map
-            .get("components")
-            .or_else(|| pred_map.get("predicates"))
-            .and_then(Value::as_object)
+        if let Some(predicates) = pred_map.get("predicates").and_then(Value::as_object)
             && let Some(enchants) = predicates
                 .get("minecraft:enchantments")
                 .and_then(Value::as_array)
         {
             for ench_cond in enchants {
                 if let Some(target_ench) = ench_cond.get("enchantments").and_then(Value::as_str) {
-                    let levels = ench_cond
+                    let min_level = ench_cond
                         .get("levels")
-                        .and_then(IntBounds::from_value)
-                        .unwrap_or_default();
+                        .and_then(|l| l.get("min"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1);
                     enchantments.push(EnchantmentPredicate {
                         enchantment: target_ench.to_string(),
-                        levels,
+                        min_level,
                     });
                 }
             }
@@ -297,6 +250,7 @@ impl ItemPredicate {
         Self {
             items,
             count,
+            durability,
             enchantments,
         }
     }
@@ -392,11 +346,9 @@ pub struct LocationPredicate {
     pub block: Option<TagOrIdMatcher>,
     pub can_see_sky: Option<bool>,
     pub smokey: Option<bool>,
-    pub structure: Option<TagOrIdMatcher>,
+    pub structure: Option<String>,
     pub stepping_on: Option<TagOrIdMatcher>,
     pub feet_item: Option<TagOrIdMatcher>,
-    pub light: Option<IntBounds>,
-    pub fluid: Option<TagOrIdMatcher>,
 }
 
 impl LocationPredicate {
@@ -412,39 +364,6 @@ impl LocationPredicate {
         smokey: Option<bool>,
         stepping_block: Option<&str>,
         feet_item: Option<&str>,
-        structure: Option<&str>,
-    ) -> bool {
-        self.matches_at(
-            pos,
-            biome,
-            dimension,
-            step_block,
-            can_see_sky,
-            smokey,
-            stepping_block,
-            feet_item,
-            structure,
-            None,
-            None,
-        )
-    }
-
-    /// Like [`Self::matches`], with light and fluid values read at the position.
-    #[must_use]
-    #[expect(clippy::too_many_arguments)]
-    pub fn matches_at(
-        &self,
-        pos: (f64, f64, f64),
-        biome: Option<&str>,
-        dimension: Option<&str>,
-        step_block: Option<&str>,
-        can_see_sky: Option<bool>,
-        smokey: Option<bool>,
-        stepping_block: Option<&str>,
-        feet_item: Option<&str>,
-        structure: Option<&str>,
-        light: Option<i64>,
-        fluid: Option<&str>,
     ) -> bool {
         if let Some(x) = &self.x
             && !x.matches(pos.0)
@@ -511,31 +430,7 @@ impl LocationPredicate {
         {
             return false;
         }
-        if let Some(structure_matcher) = &self.structure {
-            let Some(current) = structure else {
-                return false;
-            };
-            if !structure_matcher.matches(RegistryKey::WorldgenStructure, current) {
-                return false;
-            }
-        }
-        if let Some(light_bounds) = &self.light {
-            let Some(current) = light else {
-                return false;
-            };
-            if !light_bounds.matches(current) {
-                return false;
-            }
-        }
-        if let Some(fluid_matcher) = &self.fluid {
-            let Some(current) = fluid else {
-                return false;
-            };
-            if !fluid_matcher.matches(RegistryKey::Fluid, current) {
-                return false;
-            }
-        }
-        true
+        self.structure.is_none()
     }
 
     #[must_use]
@@ -585,19 +480,13 @@ impl LocationPredicate {
 
         let can_see_sky = loc_map.get("can_see_sky").and_then(Value::as_bool);
         let smokey = loc_map.get("smokey").and_then(Value::as_bool);
-        // Vanilla wraps the integer bounds in a LightPredicate under "light".
-        let light = loc_map.get("light").and_then(|v| {
-            let bounds = v.get("light").unwrap_or(v);
-            IntBounds::from_value(bounds)
-        });
-        let fluid = loc_map.get("fluid").and_then(|v| {
-            let pred = v.get("fluids").unwrap_or(v);
-            TagOrIdMatcher::from_value(pred)
-        });
         let structure = loc_map
             .get("structures")
             .or_else(|| loc_map.get("structure"))
-            .and_then(TagOrIdMatcher::from_value);
+            .map(|v| {
+                v.as_str()
+                    .map_or_else(|| v.to_string(), ToString::to_string)
+            });
 
         let player_pred = map.get("player").and_then(|p| p.get("predicate"));
         let stepping_on = player_pred
@@ -626,14 +515,12 @@ impl LocationPredicate {
             structure,
             stepping_on,
             feet_item,
-            light,
-            fluid,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct ItemUsedOnBlockCheck {
+pub struct ItemUsedOnBlockPredicate {
     pub blocks: Option<TagOrIdMatcher>,
     pub items: Option<TagOrIdMatcher>,
     pub state_key: Option<String>,
@@ -642,13 +529,13 @@ pub struct ItemUsedOnBlockCheck {
     pub biome: Option<String>,
 }
 
-impl ItemUsedOnBlockCheck {
+impl ItemUsedOnBlockPredicate {
     #[must_use]
-    fn matches(
+    pub fn matches(
         &self,
         block_id: &str,
         item_id: &str,
-        block_state: &[(String, String)],
+        block_state: Option<(&str, &str)>,
         smokey: Option<bool>,
         biome: Option<&str>,
     ) -> bool {
@@ -663,12 +550,14 @@ impl ItemUsedOnBlockCheck {
             return false;
         }
         if let Some(expected_key) = &self.state_key {
-            let Some((_, actual_value)) = block_state.iter().find(|(key, _)| key == expected_key)
-            else {
+            let Some((k, v)) = block_state else {
                 return false;
             };
+            if expected_key != k {
+                return false;
+            }
             if let Some(expected_val) = &self.state_value
-                && expected_val != actual_value
+                && expected_val != v
             {
                 return false;
             }
@@ -690,7 +579,8 @@ impl ItemUsedOnBlockCheck {
     }
 
     #[must_use]
-    fn from_value(value: &Value) -> Self {
+    pub fn from_value(val: &Value) -> Self {
+        let loc = val.get("location").unwrap_or(val);
         let mut block_patterns = Vec::new();
         let mut item_patterns = Vec::new();
         let mut state_key = None;
@@ -698,43 +588,54 @@ impl ItemUsedOnBlockCheck {
         let mut smokey = None;
         let mut biome = None;
 
-        // Typed loot conditions keep their payload under the predicate key.
-        let pred = value.get("predicate").unwrap_or(value);
-        let blk = pred.get("block").unwrap_or(pred);
+        let mut terms = Vec::new();
+        if let Some(arr) = loc.get("terms").and_then(Value::as_array) {
+            terms.extend(arr.iter());
+        } else {
+            terms.push(loc);
+        }
 
-        if let Some(b_val) = blk.get("blocks").or_else(|| blk.get("block")) {
-            if let Some(s) = b_val.as_str() {
-                block_patterns.push(s.to_string());
-            } else if let Some(arr) = b_val.as_array() {
-                block_patterns.extend(
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string),
-                );
+        for term in terms {
+            let pred = term.get("predicate").unwrap_or(term);
+            let blk = pred.get("block").unwrap_or(pred);
+            if let Some(b_val) = blk.get("blocks").or_else(|| blk.get("block")) {
+                if let Some(s) = b_val.as_str() {
+                    block_patterns.push(s.to_string());
+                } else if let Some(arr) = b_val.as_array() {
+                    for b in arr {
+                        if let Some(s) = b.as_str() {
+                            block_patterns.push(s.to_string());
+                        }
+                    }
+                }
             }
-        }
-        if let Some(st) = blk.get("state").and_then(Value::as_object) {
-            for (k, v) in st {
-                state_key = Some(k.clone());
-                state_value = v.as_str().map(ToString::to_string);
+            if let Some(st) = blk.get("state").and_then(Value::as_object) {
+                for (k, v) in st {
+                    state_key = Some(k.clone());
+                    state_value = v.as_str().map(ToString::to_string);
+                }
             }
-        }
-        if let Some(sm) = pred.get("smokey").and_then(Value::as_bool) {
-            smokey = Some(sm);
-        }
-        if let Some(b) = pred
-            .get("biomes")
-            .or_else(|| pred.get("biome"))
-            .and_then(Value::as_str)
-        {
-            biome = Some(b.to_string());
-        }
-        if let Some(i_val) = pred.get("items").or_else(|| pred.get("item")) {
-            push_item_patterns(i_val, &mut item_patterns);
-        }
-        // In the flat form the item predicate sits directly on the condition value.
-        if let Some(i_val) = value.get("items").or_else(|| value.get("item")) {
-            push_item_patterns(i_val, &mut item_patterns);
+            if let Some(sm) = pred.get("smokey").and_then(Value::as_bool) {
+                smokey = Some(sm);
+            }
+            if let Some(b) = pred
+                .get("biomes")
+                .or_else(|| pred.get("biome"))
+                .and_then(Value::as_str)
+            {
+                biome = Some(b.to_string());
+            }
+            if let Some(i_val) = pred.get("items").or_else(|| pred.get("item")) {
+                if let Some(s) = i_val.as_str() {
+                    item_patterns.push(s.to_string());
+                } else if let Some(arr) = i_val.as_array() {
+                    for i in arr {
+                        if let Some(s) = i.as_str() {
+                            item_patterns.push(s.to_string());
+                        }
+                    }
+                }
+            }
         }
 
         Self {
@@ -752,467 +653,40 @@ impl ItemUsedOnBlockCheck {
     }
 }
 
-/// One node of the loot-condition tree behind location.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ItemUsedOnBlockTerm {
-    AllOf(Vec<Self>),
-    AnyOf(Vec<Self>),
-    Inverted(Box<Self>),
-    Check(ItemUsedOnBlockCheck),
-}
-
-impl ItemUsedOnBlockTerm {
-    #[must_use]
-    fn matches(
-        &self,
-        block_id: &str,
-        item_id: &str,
-        block_state: &[(String, String)],
-        smokey: Option<bool>,
-        biome: Option<&str>,
-    ) -> bool {
-        match self {
-            Self::AllOf(terms) => terms
-                .iter()
-                .all(|term| term.matches(block_id, item_id, block_state, smokey, biome)),
-            Self::AnyOf(terms) => terms
-                .iter()
-                .any(|term| term.matches(block_id, item_id, block_state, smokey, biome)),
-            Self::Inverted(term) => !term.matches(block_id, item_id, block_state, smokey, biome),
-            Self::Check(check) => check.matches(block_id, item_id, block_state, smokey, biome),
-        }
-    }
-
-    #[must_use]
-    fn from_value(value: &Value) -> Self {
-        let kind = value
-            .get("condition")
-            .or_else(|| value.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        match kind {
-            "minecraft:all_of" | "all_of" => Self::AllOf(item_used_on_block_terms(value)),
-            "minecraft:any_of" | "any_of" => Self::AnyOf(item_used_on_block_terms(value)),
-            "minecraft:inverted" | "inverted" => value.get("term").map_or_else(
-                || Self::Check(ItemUsedOnBlockCheck::from_value(value)),
-                |term| Self::Inverted(Box::new(Self::from_value(term))),
-            ),
-            _ => Self::Check(ItemUsedOnBlockCheck::from_value(value)),
-        }
-    }
-}
-
-fn item_used_on_block_terms(value: &Value) -> Vec<ItemUsedOnBlockTerm> {
-    value
-        .get("terms")
-        .and_then(Value::as_array)
-        .map(|terms| terms.iter().map(ItemUsedOnBlockTerm::from_value).collect())
-        .unwrap_or_default()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct ItemUsedOnBlockPredicate {
-    pub terms: Vec<ItemUsedOnBlockTerm>,
-}
-
-impl ItemUsedOnBlockPredicate {
-    #[must_use]
-    pub fn matches(
-        &self,
-        block_id: &str,
-        item_id: &str,
-        block_state: &[(String, String)],
-        smokey: Option<bool>,
-        biome: Option<&str>,
-    ) -> bool {
-        self.terms
-            .iter()
-            .all(|term| term.matches(block_id, item_id, block_state, smokey, biome))
-    }
-
-    #[must_use]
-    pub fn from_value(val: &Value) -> Self {
-        let loc = val.get("location").unwrap_or(val);
-        let mut terms: Vec<ItemUsedOnBlockTerm> = Vec::new();
-        if let Some(arr) = loc.as_array() {
-            // 1.20.2+ packs list the loot conditions of location directly as an array.
-            terms.extend(arr.iter().map(ItemUsedOnBlockTerm::from_value));
-        } else if loc.get("terms").and_then(Value::as_array).is_some()
-            && loc.get("condition").or_else(|| loc.get("type")).is_none()
-        {
-            // A bare object with only terms is an implicit all_of.
-            terms.push(ItemUsedOnBlockTerm::AllOf(item_used_on_block_terms(loc)));
-        } else {
-            terms.push(ItemUsedOnBlockTerm::from_value(loc));
-        }
-        // A top-level item beside location is an extra all_of term (vanilla MatchTool).
-        if val.get("location").is_some()
-            && let Some(i_val) = val.get("item")
-        {
-            let mut patterns = Vec::new();
-            push_item_patterns(i_val, &mut patterns);
-            terms.push(ItemUsedOnBlockTerm::Check(ItemUsedOnBlockCheck {
-                items: (!patterns.is_empty()).then_some(TagOrIdMatcher { patterns }),
-                ..ItemUsedOnBlockCheck::default()
-            }));
-        }
-        Self { terms }
-    }
-}
-
-/// Mirrors vanilla's `MobEffectsPredicate.MobEffectInstancePredicate` together with its map key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MobEffectInstancePredicate {
-    pub effect: String,
-    pub amplifier: Option<IntBounds>,
-    pub duration: Option<IntBounds>,
-    pub ambient: Option<bool>,
-    pub visible: Option<bool>,
-}
-
-impl MobEffectInstancePredicate {
-    #[must_use]
-    pub fn matches(&self, instance: Option<&Effect>) -> bool {
-        let Some(instance) = instance else {
-            return false;
-        };
-        self.amplifier
-            .as_ref()
-            .is_none_or(|b| b.matches(i64::from(instance.amplifier)))
-            && self
-                .duration
-                .as_ref()
-                .is_none_or(|b| b.matches(i64::from(instance.duration)))
-            && self.ambient.is_none_or(|a| a == instance.ambient)
-            && self.visible.is_none_or(|v| v == instance.show_particles)
-    }
-}
-
-/// Mirrors vanilla's `MobEffectsPredicate`: every listed effect must be active and match.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct MobEffectsPredicate {
-    pub effect_map: Vec<MobEffectInstancePredicate>,
-}
-
-impl MobEffectsPredicate {
-    #[must_use]
-    pub fn matches(&self, effects: &[Effect]) -> bool {
-        self.effect_map.iter().all(|pred| {
-            pred.matches(
-                effects
-                    .iter()
-                    .find(|e| matches_id(&pred.effect, e.effect_type.minecraft_name)),
-            )
-        })
-    }
-
-    #[must_use]
-    pub fn from_value(val: &Value) -> Self {
-        let Value::Object(map) = val else {
-            return Self::default();
-        };
-        Self {
-            effect_map: map
-                .iter()
-                .map(|(effect, pred)| MobEffectInstancePredicate {
-                    effect: effect.clone(),
-                    amplifier: pred.get("amplifier").and_then(IntBounds::from_value),
-                    duration: pred.get("duration").and_then(IntBounds::from_value),
-                    ambient: pred.get("ambient").and_then(Value::as_bool),
-                    visible: pred.get("visible").and_then(Value::as_bool),
-                })
-                .collect(),
-        }
-    }
-}
-
-/// Distance between the predicate's origin and the checked entity, split the way vanilla's
-/// `EntityPredicate.DistanceData` splits it: `horizontal` ignores Y, `absolute` is the 3D length.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EntityDistance {
-    pub horizontal: f64,
-    pub absolute: f64,
-    /// Absolute per-axis deltas (`|x|`, `|y|`, `|z|`) for the `x`/`y`/`z` bounds.
-    /// `None` when the caller only knows the scalar distances.
-    pub axes: Option<(f64, f64, f64)>,
-}
-
-impl EntityDistance {
-    /// Builds the distance from the origin-to-entity delta (`entity - origin`).
-    #[must_use]
-    pub fn from_delta(dx: f64, dy: f64, dz: f64) -> Self {
-        Self {
-            horizontal: dx.hypot(dz),
-            absolute: (dx * dx + dy * dy + dz * dz).sqrt(),
-            axes: Some((dx.abs(), dy.abs(), dz.abs())),
-        }
-    }
-
-    /// Distance from `origin` to `target`, the positions vanilla passes to `EntityPredicate`.
-    #[must_use]
-    pub fn between(
-        origin: pumpkin_util::math::vector3::Vector3<f64>,
-        target: pumpkin_util::math::vector3::Vector3<f64>,
-    ) -> Self {
-        Self::from_delta(
-            target.x - origin.x,
-            target.y - origin.y,
-            target.z - origin.z,
-        )
-    }
-}
-
-/// Snapshot of the target entity fields vanilla's entity sub-predicates read.
-///
-/// `distance` and `stepping_block` are `None` when the caller cannot supply them;
-/// `stepping_block` is also `None` for an entity that is not on the ground, which is how
-/// vanilla fails every `SteppingOnPredicate`.
-#[derive(Clone, Default)]
-pub struct EntityState {
-    pub distance: Option<EntityDistance>,
-    pub is_baby: Option<bool>,
-    pub effects: Vec<Effect>,
-    /// Slot name to item id, as the equipment predicate reads them.
-    pub equipment: Vec<(String, String)>,
-    /// Block under the entity, set only when it is on the ground;
-    /// vanilla skips `SteppingOnPredicate` otherwise.
-    pub stepping_block: Option<String>,
-    /// Vehicle entity type, matching vanilla `VehiclePredicate` (`entity.getVehicle()`).
-    pub vehicle_type: Option<String>,
-    /// Types of this entity's passengers, read by vanilla `PassengerPredicate.matches`
-    /// via `entity.getPassengers()`.
-    pub passenger_types: Vec<String>,
-    /// Entity type the player is looking at, used by vanilla `type_specific/player.looking_at`.
-    pub looking_at_type: Option<String>,
-    /// Entity NBT as vanilla `NbtPredicate.getEntityTagToCompare` reads it; `None` when not supplied.
-    pub nbt: Option<NbtCompound>,
-}
-
-impl EntityState {
-    /// Reads the active effects and equipped items of a living entity.
-    #[must_use]
-    pub fn from_living(
-        living: &crate::entity::living::LivingEntity,
-        distance: Option<EntityDistance>,
-    ) -> Self {
-        let effects = living
-            .active_effects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect::<Vec<Effect>>();
-        let equipment = {
-            let guard = living
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard
-                .equipment
-                .iter()
-                .filter(|(_, stack)| !stack.is_empty())
-                .map(|(slot, stack)| {
-                    (
-                        slot.to_name().to_string(),
-                        stack.item.registry_key.to_string(),
-                    )
-                })
-                .collect::<Vec<(String, String)>>()
-        };
-        let stepping_block = living
-            .entity
-            .on_ground
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then(|| {
-                let pos = living.entity.get_on_pos();
-                living.entity.world.load().get_block(&pos).name.to_string()
-            });
-        let vehicle_type = living.entity.get_vehicle().map(|vehicle| {
-            format!(
-                "minecraft:{}",
-                vehicle.get_entity().entity_type.resource_name
-            )
-        });
-        let passenger_types = living
-            .entity
-            .passengers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|p| format!("minecraft:{}", p.get_entity().entity_type.resource_name))
-            .collect::<Vec<String>>();
-        let mut nbt = NbtCompound::new();
-        living.entity.write_nbt(&mut nbt);
-        living.write_living_nbt(&mut nbt);
-        Self {
-            distance,
-            is_baby: Some(living.is_baby()),
-            effects,
-            equipment,
-            stepping_block,
-            vehicle_type,
-            passenger_types,
-            looking_at_type: None,
-            nbt: Some(nbt),
-        }
-    }
-}
-
-impl std::fmt::Debug for EntityState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EntityState")
-            .field("distance", &self.distance)
-            .field("is_baby", &self.is_baby)
-            .field("effects", &self.effects.len())
-            .field("equipment", &self.equipment)
-            .field("stepping_block", &self.stepping_block)
-            .field("vehicle_type", &self.vehicle_type)
-            .field("passenger_types", &self.passenger_types)
-            .field("nbt", &self.nbt)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Strongly-typed entity condition.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct EntityPredicate {
     pub entity_type: Option<TagOrIdMatcher>,
     pub distance_horizontal: Option<FloatBounds>,
     pub distance_absolute: Option<FloatBounds>,
-    /// Vanilla `DistancePredicate` per-axis bounds, checked against `|delta|` on each axis.
-    pub distance_x: Option<FloatBounds>,
-    pub distance_y: Option<FloatBounds>,
-    pub distance_z: Option<FloatBounds>,
     pub is_baby: Option<bool>,
     pub vehicle_type: Option<TagOrIdMatcher>,
     pub passenger_type: Option<TagOrIdMatcher>,
-    pub stepping_on: Option<TagOrIdMatcher>,
+    pub stepping_on: Option<String>,
     pub looking_at: Option<TagOrIdMatcher>,
     pub feet_item: Option<TagOrIdMatcher>,
     pub safe_armor_disallowed: Option<bool>,
-    /// Vanilla `EntityEffectsPredicate`.
-    pub effects: Option<MobEffectsPredicate>,
-    /// Vanilla `EntityEquipmentPredicate`, one entry per checked slot.
-    pub equipment: Vec<(String, ItemPredicate)>,
-    /// Vanilla `EntityNbtPredicate`: raw SNBT that must partially match the entity NBT.
-    pub nbt: Option<String>,
-    /// Vanilla `EntitySlotsPredicate`: one entry per slot range, keyed by its raw name.
-    pub slots: Vec<(String, ItemPredicate)>,
-    /// Required data component values, e.g. a wolf or cat variant.
-    pub components: Vec<(String, String)>,
-}
-
-/// Parses an SNBT compound from an advancement `nbt` predicate; `None` when it is not one.
-fn parse_nbt_predicate(snbt: &str) -> Option<NbtCompound> {
-    let mut reader = StringReader::new(snbt);
-    let NbtTag::Compound(compound) = SnbtParser::parse_for_commands(&mut reader).ok()? else {
-        return None;
-    };
-    (reader.remaining_length() == 0).then_some(compound)
-}
-
-/// Vanilla `NbtUtils.compareNbt` with `partial`: each expected key must match, and each expected
-/// list element must match some actual element.
-fn nbt_partially_matches(expected: &NbtCompound, actual: &NbtCompound) -> bool {
-    expected.child_tags.iter().all(|(key, want)| {
-        actual
-            .get(key)
-            .is_some_and(|got| nbt_tag_matches(want, got))
-    })
-}
-
-fn nbt_tag_matches(expected: &NbtTag, actual: &NbtTag) -> bool {
-    match (expected, actual) {
-        (NbtTag::Compound(want), NbtTag::Compound(got)) => nbt_partially_matches(want, got),
-        (NbtTag::List(want), NbtTag::List(got)) => want
-            .iter()
-            .all(|w| got.iter().any(|g| nbt_tag_matches(w, g))),
-        (want, got) => want == got,
-    }
-}
-
-/// Maps a `SlotRanges` name such as `armor.feet` or `weapon.mainhand` to the equipment slot name.
-fn equipment_slot_name(range: &str) -> Option<&str> {
-    range
-        .strip_prefix("armor.")
-        .or_else(|| range.strip_prefix("weapon."))
-}
-
-/// True when the item in equipment `slot` matches `predicate`.
-fn equipped_slot_matches(state: &EntityState, slot: &str, predicate: &ItemPredicate) -> bool {
-    state
-        .equipment
-        .iter()
-        .any(|(equipped_slot, item)| equipped_slot == slot && predicate.matches(item, 1, &[]))
-}
-
-/// True when a sub-tree of loot conditions requires an item from the `piglin_safe_armor` tag.
-fn subtree_requires_safe_armor(cond: &Value) -> bool {
-    let Some(obj) = cond.as_object() else {
-        return false;
-    };
-    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-    if matches!(
-        kind,
-        "minecraft:any_of" | "any_of" | "minecraft:all_of" | "all_of"
-    ) {
-        return obj
-            .get("terms")
-            .and_then(Value::as_array)
-            .is_some_and(|terms| terms.iter().any(subtree_requires_safe_armor));
-    }
-
-    let pred = cond.get("predicate").unwrap_or(cond);
-    let Some(eq) = pred
-        .get("minecraft:equipment")
-        .or_else(|| pred.get("equipment"))
-    else {
-        return false;
-    };
-    eq.as_object().is_some_and(|slots| {
-        slots.values().any(|slot| {
-            slot.get("items").is_some_and(|items| match items {
-                Value::String(s) => s.contains("piglin_safe_armor"),
-                Value::Array(arr) => arr.iter().any(|item| {
-                    item.as_str()
-                        .is_some_and(|s| s.contains("piglin_safe_armor"))
-                }),
-                _ => false,
-            })
-        })
-    })
-}
-
-/// Detects the `minecraft:inverted` loot condition vanilla uses for `piglin.safe_armor`.
-fn safe_armor_predicate_is_inverted(cond: &Value) -> bool {
-    let Some(obj) = cond.as_object() else {
-        return false;
-    };
-    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-    if matches!(kind, "minecraft:inverted" | "inverted") {
-        let term = obj.get("term").or_else(|| obj.get("predicate"));
-        return term.is_some_and(subtree_requires_safe_armor);
-    }
-    if matches!(
-        kind,
-        "minecraft:any_of" | "any_of" | "minecraft:all_of" | "all_of"
-    ) {
-        return obj
-            .get("terms")
-            .and_then(Value::as_array)
-            .is_some_and(|terms| terms.iter().any(safe_armor_predicate_is_inverted));
-    }
-    false
+    /// The terms of a condition list, all of which must match as well.
+    pub all_of: Vec<Self>,
+    /// The terms of an `any_of` condition, at least one of which must match as well.
+    pub any_of: Option<Vec<Self>>,
 }
 
 impl EntityPredicate {
     #[must_use]
-    pub fn matches(
-        &self,
-        entity_type: &str,
-        distance: Option<EntityDistance>,
-        is_baby: Option<bool>,
-    ) -> bool {
+    pub fn matches(&self, entity_type: &str, distance: Option<f64>, is_baby: Option<bool>) -> bool {
+        if !self
+            .all_of
+            .iter()
+            .all(|term| term.matches(entity_type, distance, is_baby))
+            || self.any_of.as_ref().is_some_and(|terms| {
+                !terms
+                    .iter()
+                    .any(|term| term.matches(entity_type, distance, is_baby))
+            })
+        {
+            return false;
+        }
         if let Some(types) = &self.entity_type
             && !types.matches(RegistryKey::EntityType, entity_type)
         {
@@ -1222,7 +696,7 @@ impl EntityPredicate {
             let Some(d) = distance else {
                 return false;
             };
-            if !dist_bounds.matches(d.horizontal) {
+            if !dist_bounds.matches(d) {
                 return false;
             }
         }
@@ -1230,12 +704,9 @@ impl EntityPredicate {
             let Some(d) = distance else {
                 return false;
             };
-            if !dist_bounds.matches(d.absolute) {
+            if !dist_bounds.matches(d) {
                 return false;
             }
-        }
-        if !self.axis_bounds_match(distance) {
-            return false;
         }
         if let Some(expected_baby) = self.is_baby
             && is_baby != Some(expected_baby)
@@ -1245,141 +716,169 @@ impl EntityPredicate {
         true
     }
 
-    /// Every required data component value must be present on the actual entity.
+    /// Whether this predicate, or any term it must also match, rejects piglin-safe armor.
     #[must_use]
-    pub fn matches_components(&self, actual: &[(String, String)]) -> bool {
-        self.components.iter().all(|(component, value)| {
-            actual.iter().any(|(actual_component, actual_value)| {
-                actual_component == component && actual_value == value
-            })
-        })
+    pub fn disallows_safe_armor(&self) -> bool {
+        self.safe_armor_disallowed == Some(true)
+            || self.all_of.iter().any(Self::disallows_safe_armor)
     }
 
-    /// Checks the `x`/`y`/`z` distance bounds; a bound fails when the per-axis delta is unknown.
+    /// The vehicle and passenger conditions of `started_riding`, including every term in `all_of`.
     #[must_use]
-    fn axis_bounds_match(&self, distance: Option<EntityDistance>) -> bool {
-        let bounds = [&self.distance_x, &self.distance_y, &self.distance_z];
-        if bounds.iter().all(|b| b.is_none()) {
+    pub fn matches_riding(&self, vehicle_type: Option<&str>, passenger_type: Option<&str>) -> bool {
+        let matches = |types: Option<&TagOrIdMatcher>, actual: Option<&str>| {
+            types.is_none_or(|types| {
+                actual.is_some_and(|actual| types.matches(RegistryKey::EntityType, actual))
+            })
+        };
+        matches(self.vehicle_type.as_ref(), vehicle_type)
+            && matches(self.passenger_type.as_ref(), passenger_type)
+            && self
+                .all_of
+                .iter()
+                .all(|term| term.matches_riding(vehicle_type, passenger_type))
+            && self.any_of.as_ref().is_none_or(|terms| {
+                terms
+                    .iter()
+                    .any(|term| term.matches_riding(vehicle_type, passenger_type))
+            })
+    }
+
+    fn matches_equipment(&self, living: Option<&LivingEntity>) -> bool {
+        if self.feet_item.is_none() && self.safe_armor_disallowed != Some(true) {
             return true;
         }
-        let Some((ax, ay, az)) = distance.and_then(|d| d.axes) else {
+        let Some(living) = living else {
             return false;
         };
-        bounds
+        let equipment = living
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(items) = &self.feet_item
+            && !items.matches(
+                RegistryKey::Item,
+                equipment.get(&EquipmentSlot::FEET).item.registry_key,
+            )
+        {
+            return false;
+        }
+        self.safe_armor_disallowed != Some(true)
+            || ![
+                EquipmentSlot::HEAD,
+                EquipmentSlot::CHEST,
+                EquipmentSlot::LEGS,
+                EquipmentSlot::FEET,
+            ]
             .iter()
-            .zip(<[_; 3]>::from((ax, ay, az)))
-            .all(|(bound, value)| bound.as_ref().is_none_or(|b| b.matches(value)))
-    }
-
-    /// Evaluates the entity parts needing a target snapshot:
-    /// vanilla's `EntityEffectsPredicate` and `EntityEquipmentPredicate`.
-    #[must_use]
-    pub fn matches_entity(&self, entity_type: &str, state: &EntityState) -> bool {
-        if !self.matches(entity_type, state.distance, state.is_baby) {
-            return false;
-        }
-        if let Some(effects) = &self.effects
-            && !effects.matches(&state.effects)
-        {
-            return false;
-        }
-        if let Some(stepping) = &self.stepping_on {
-            let Some(block) = state.stepping_block.as_deref() else {
-                return false;
-            };
-            if !stepping.matches(RegistryKey::Block, block) {
-                return false;
-            }
-        }
-        // Vanilla VehiclePredicate.matches fails when the entity has no vehicle.
-        if let Some(vehicle) = &self.vehicle_type {
-            let Some(actual) = state.vehicle_type.as_deref() else {
-                return false;
-            };
-            if !vehicle.matches(RegistryKey::EntityType, actual) {
-                return false;
-            }
-        }
-        // Vanilla PassengerPredicate.matches succeeds when any passenger matches.
-        if let Some(passenger) = &self.passenger_type
-            && !state
-                .passenger_types
-                .iter()
-                .any(|actual| passenger.matches(RegistryKey::EntityType, actual))
-        {
-            return false;
-        }
-        // Vanilla `EntityEquipmentPredicate` feet slot, exposed as `looking_at`'s sibling
-        // `feet_item` shorthand parsed from `minecraft:equipment.feet.items`.
-        if let Some(feet) = &self.feet_item {
-            let actual = state
-                .equipment
-                .iter()
-                .find(|(slot, _)| slot == "feet")
-                .map(|(_, item)| item.as_str());
-            let Some(actual) = actual else {
-                return false;
-            };
-            if !feet.matches(RegistryKey::Item, actual) {
-                return false;
-            }
-        }
-        // Vanilla `type_specific/player.looking_at` checks the entity the player is looking at.
-        if let Some(looking) = &self.looking_at {
-            let Some(actual) = state.looking_at_type.as_deref() else {
-                return false;
-            };
-            if !looking.matches(RegistryKey::EntityType, actual) {
-                return false;
-            }
-        }
-        if !self
-            .equipment
-            .iter()
-            .all(|(slot, predicate)| equipped_slot_matches(state, slot, predicate))
-        {
-            return false;
-        }
-        self.nbt_and_slots_match(state)
-    }
-
-    /// Vanilla `EntityNbtPredicate` and `EntitySlotsPredicate`. Slot ranges that are not
-    /// equipment (containers, inventory) cannot be resolved from the snapshot and fail.
-    #[must_use]
-    fn nbt_and_slots_match(&self, state: &EntityState) -> bool {
-        if let Some(snbt) = &self.nbt {
-            let matched = parse_nbt_predicate(snbt)
-                .zip(state.nbt.as_ref())
-                .is_some_and(|(expected, actual)| nbt_partially_matches(&expected, actual));
-            if !matched {
-                return false;
-            }
-        }
-        // Vanilla SlotsPredicate: every range needs one slot whose item matches.
-        self.slots.iter().all(|(range, predicate)| {
-            equipment_slot_name(range)
-                .is_some_and(|slot| equipped_slot_matches(state, slot, predicate))
-        })
-    }
-
-    #[must_use]
-    fn equipment_from_value(val: &Value) -> Vec<(String, ItemPredicate)> {
-        val.get("minecraft:equipment")
-            .or_else(|| val.get("equipment"))
-            .and_then(Value::as_object)
-            .map(|slots| {
-                slots
-                    .iter()
-                    .map(|(slot, pred)| (slot.clone(), ItemPredicate::from_value(pred)))
-                    .collect()
+            .any(|slot| {
+                equipment
+                    .get(slot)
+                    .item
+                    .has_tag(&tag::Item::MINECRAFT_PIGLIN_SAFE_ARMOR)
             })
-            .unwrap_or_default()
     }
 
-    /// Reads the entity type matcher, ignoring a legacy `type` key that names a
-    /// compound or non-entity predicate.
-    fn entity_type_from_value(map: &serde_json::Map<String, Value>) -> Option<TagOrIdMatcher> {
-        map.get("minecraft:entity_type")
+    /// Every condition of the predicate against a live entity, with distances measured from
+    /// `origin`.
+    #[must_use]
+    pub fn matches_entity(&self, entity: &dyn EntityBase, origin: Vector3<f64>) -> bool {
+        let base = entity.get_entity();
+        if !self
+            .all_of
+            .iter()
+            .all(|term| term.matches_entity(entity, origin))
+            || self
+                .any_of
+                .as_ref()
+                .is_some_and(|terms| !terms.iter().any(|term| term.matches_entity(entity, origin)))
+        {
+            return false;
+        }
+        if let Some(types) = &self.entity_type
+            && !types.matches(RegistryKey::EntityType, base.entity_type.resource_name)
+        {
+            return false;
+        }
+        let pos = base.pos.load();
+        let (dx, dy, dz) = (pos.x - origin.x, pos.y - origin.y, pos.z - origin.z);
+        if let Some(bounds) = &self.distance_horizontal
+            && !bounds.matches(dx.hypot(dz))
+        {
+            return false;
+        }
+        if let Some(bounds) = &self.distance_absolute
+            && !bounds.matches((dx * dx + dy * dy + dz * dz).sqrt())
+        {
+            return false;
+        }
+        let living = entity.get_living_entity();
+        if let Some(expected_baby) = self.is_baby
+            && living.map(LivingEntity::is_baby) != Some(expected_baby)
+        {
+            return false;
+        }
+        let vehicle = base.get_vehicle();
+        if let Some(types) = &self.vehicle_type
+            && !vehicle.as_ref().is_some_and(|vehicle| {
+                types.matches(
+                    RegistryKey::EntityType,
+                    vehicle.get_entity().entity_type.resource_name,
+                )
+            })
+        {
+            return false;
+        }
+        if let Some(types) = &self.passenger_type
+            && !vehicle.as_ref().is_some_and(|vehicle| {
+                vehicle
+                    .get_entity()
+                    .passengers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|passenger| {
+                        types.matches(
+                            RegistryKey::EntityType,
+                            passenger.get_entity().entity_type.resource_name,
+                        )
+                    })
+            })
+        {
+            return false;
+        }
+        if let Some(block) = &self.stepping_on {
+            let stepping = base.world.load().get_block(&base.get_on_pos());
+            if !matches_tag_or_id(RegistryKey::Block, block, stepping.name) {
+                return false;
+            }
+        }
+        if !self.matches_equipment(living) {
+            return false;
+        }
+        if let Some(types) = &self.looking_at {
+            let Some(looked_at) = entity.get_player().and_then(looking_at) else {
+                return false;
+            };
+            if !types.matches(
+                RegistryKey::EntityType,
+                looked_at.get_entity().entity_type.resource_name,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn from_value(val: &Value) -> Self {
+        let pred_val = val.get("predicate").unwrap_or(val);
+        let Value::Object(map) = pred_val else {
+            return Self::default();
+        };
+
+        let entity_type = map
+            .get("minecraft:entity_type")
             .or_else(|| {
                 map.get("type").filter(|t| {
                     t.as_str().is_none_or(|s| {
@@ -1396,14 +895,26 @@ impl EntityPredicate {
                     })
                 })
             })
-            .and_then(TagOrIdMatcher::from_value)
-    }
+            .and_then(TagOrIdMatcher::from_value);
 
-    /// Reads the vehicle and passenger entity type matchers.
-    fn vehicle_from_value(
-        map: &serde_json::Map<String, Value>,
-    ) -> (Option<TagOrIdMatcher>, Option<TagOrIdMatcher>) {
-        map.get("minecraft:vehicle")
+        let (distance_horizontal, distance_absolute) = map
+            .get("minecraft:distance")
+            .or_else(|| map.get("distance"))
+            .map_or((None, None), |dist_val| {
+                (
+                    dist_val.get("horizontal").and_then(FloatBounds::from_value),
+                    dist_val.get("absolute").and_then(FloatBounds::from_value),
+                )
+            });
+
+        let is_baby = map
+            .get("minecraft:flags")
+            .or_else(|| map.get("flags"))
+            .and_then(|f| f.get("is_baby"))
+            .and_then(Value::as_bool);
+
+        let (vehicle_type, passenger_type) = map
+            .get("minecraft:vehicle")
             .or_else(|| map.get("vehicle"))
             .map_or((None, None), |v| {
                 let vt = v
@@ -1416,57 +927,15 @@ impl EntityPredicate {
                     .and_then(|p| p.get("minecraft:entity_type").or_else(|| p.get("type")))
                     .and_then(TagOrIdMatcher::from_value);
                 (vt, pt)
-            })
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive match arm per vanilla predicate condition"
-    )]
-    #[must_use]
-    pub fn from_value(val: &Value) -> Self {
-        let pred_val = val.get("predicate").unwrap_or(val);
-        let Value::Object(map) = pred_val else {
-            return Self::default();
-        };
-
-        let entity_type = Self::entity_type_from_value(map);
-
-        let distance_val = map
-            .get("minecraft:distance")
-            .or_else(|| map.get("distance"));
-        let (distance_horizontal, distance_absolute) =
-            distance_val.map_or((None, None), |dist_val| {
-                (
-                    dist_val.get("horizontal").and_then(FloatBounds::from_value),
-                    dist_val.get("absolute").and_then(FloatBounds::from_value),
-                )
             });
-        let axis_bound = |axis: &str| {
-            distance_val
-                .and_then(|d| d.get(axis))
-                .and_then(FloatBounds::from_value)
-        };
-        let (distance_x, distance_y, distance_z) =
-            (axis_bound("x"), axis_bound("y"), axis_bound("z"));
-
-        let is_baby = map
-            .get("minecraft:flags")
-            .or_else(|| map.get("flags"))
-            .and_then(|f| f.get("is_baby"))
-            .and_then(Value::as_bool);
-
-        let (vehicle_type, passenger_type) = Self::vehicle_from_value(map);
 
         let stepping_on = map
             .get("minecraft:stepping_on")
             .or_else(|| map.get("stepping_on"))
-            .and_then(|s| {
-                s.get("block")
-                    .and_then(|b| b.get("blocks").or(Some(b)))
-                    .or_else(|| s.get("blocks"))
-            })
-            .and_then(TagOrIdMatcher::from_value);
+            .and_then(|s| s.get("block").or_else(|| s.get("blocks")))
+            .and_then(|b| b.get("blocks").or(Some(b)))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
 
         let looking_at = map
             .get("minecraft:type_specific/player")
@@ -1481,55 +950,15 @@ impl EntityPredicate {
             .and_then(|f| f.get("items"))
             .and_then(TagOrIdMatcher::from_value);
 
-        let effects = map
-            .get("minecraft:effects")
-            .or_else(|| map.get("effects"))
-            .map(MobEffectsPredicate::from_value);
-
-        let equipment = Self::equipment_from_value(pred_val);
-
-        let nbt = map
-            .get("minecraft:nbt")
-            .or_else(|| map.get("nbt"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        let slots = pred_val
-            .get("minecraft:slots")
-            .or_else(|| pred_val.get("slots"))
-            .and_then(Value::as_object)
-            .map(|ranges| {
-                ranges
-                    .iter()
-                    .map(|(range, pred)| (range.clone(), ItemPredicate::from_value(pred)))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Vanilla expresses "not wearing piglin safe armor" as an inverted loot condition
-        // over an equipment predicate; detect that shape instead of scanning the whole JSON.
-        let safe_armor_disallowed = (safe_armor_predicate_is_inverted(val)
-            || safe_armor_predicate_is_inverted(pred_val))
+        let val_str = val.to_string();
+        let safe_armor_disallowed = (val_str.contains("piglin_safe_armor")
+            && (val_str.contains("inverted") || val_str.contains("minecraft:inverted")))
         .then_some(true);
-
-        let components = map
-            .get("minecraft:components")
-            .or_else(|| map.get("components"))
-            .and_then(Value::as_object)
-            .map(|obj| {
-                obj.iter()
-                    .filter_map(|(key, value)| value.as_str().map(|s| (key.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
 
         Self {
             entity_type,
             distance_horizontal,
             distance_absolute,
-            distance_x,
-            distance_y,
-            distance_z,
             is_baby,
             vehicle_type,
             passenger_type,
@@ -1537,57 +966,116 @@ impl EntityPredicate {
             looking_at,
             feet_item,
             safe_armor_disallowed,
-            effects,
-            equipment,
-            nbt,
-            slots,
-            components,
+            all_of: Vec::new(),
+            any_of: None,
         }
     }
 }
 
-/// Vanilla `TagPredicate<DamageType>` used by `DamageSourcePredicate.tags`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DamageTypeTagPredicate {
-    pub tag: String,
-    pub expected: bool,
-}
-
-impl DamageTypeTagPredicate {
-    #[must_use]
-    pub fn from_value(val: &Value) -> Option<Self> {
-        let tag = val.get("id").and_then(Value::as_str)?;
-        let expected = val.get("expected").and_then(Value::as_bool).unwrap_or(true);
-        Some(Self {
-            tag: tag.to_string(),
-            expected,
+/// The entity in the player's crosshair within 100 blocks, while the player can see it.
+fn looking_at(player: &Player) -> Option<Arc<dyn EntityBase>> {
+    const LOOK_RANGE: f64 = 100.0;
+    let entity = player.get_entity();
+    let eye = entity.get_eye_pos();
+    let view = entity.rotation();
+    let end = Vector3::new(
+        f64::from(view.x).mul_add(LOOK_RANGE, eye.x),
+        f64::from(view.y).mul_add(LOOK_RANGE, eye.y),
+        f64::from(view.z).mul_add(LOOK_RANGE, eye.z),
+    );
+    let search = BoundingBox::new(
+        Vector3::new(eye.x.min(end.x), eye.y.min(end.y), eye.z.min(end.z)),
+        Vector3::new(eye.x.max(end.x), eye.y.max(end.y), eye.z.max(end.z)),
+    )
+    .expand_all(1.0);
+    entity
+        .world
+        .load()
+        .get_all_at_box(&search)
+        .into_iter()
+        .filter(|candidate| {
+            candidate.get_entity().entity_id != entity.entity_id && !candidate.is_spectator()
         })
+        .filter_map(|candidate| {
+            let hit = candidate.get_entity().bounding_box.load().clip(eye, end)?;
+            Some((eye.squared_distance_to_vec(&hit), candidate))
+        })
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, candidate)| candidate)
+        .filter(|candidate| entity.has_line_of_sight(candidate.get_entity()))
+}
+
+/// Strongly-typed mob effect instance condition.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct MobEffectPredicate {
+    pub effect: String,
+    pub amplifier: Option<IntBounds>,
+    pub duration: Option<IntBounds>,
+    pub ambient: Option<bool>,
+    pub visible: Option<bool>,
+}
+
+impl MobEffectPredicate {
+    #[must_use]
+    pub fn matches(&self, effect: &pumpkin_data::potion::Effect) -> bool {
+        if !matches_id(&self.effect, effect.effect_type.minecraft_name) {
+            return false;
+        }
+        if let Some(amplifier) = &self.amplifier
+            && !amplifier.matches(i64::from(effect.amplifier))
+        {
+            return false;
+        }
+        if let Some(duration) = &self.duration
+            && !duration.matches(i64::from(effect.duration))
+        {
+            return false;
+        }
+        if let Some(ambient) = self.ambient
+            && ambient != effect.ambient
+        {
+            return false;
+        }
+        if let Some(visible) = self.visible
+            && visible != effect.show_particles
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Strongly-typed condition for `minecraft:effects_changed`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct MobEffectsPredicate {
+    pub effects: Vec<MobEffectPredicate>,
+}
+
+impl MobEffectsPredicate {
+    #[must_use]
+    pub fn matches(&self, active_effects: &[pumpkin_data::potion::Effect]) -> bool {
+        self.effects
+            .iter()
+            .all(|expected| active_effects.iter().any(|actual| expected.matches(actual)))
     }
 
     #[must_use]
-    pub fn matches(&self, damage_type: &DamageType) -> bool {
-        let member = self.tag.strip_prefix('#').map_or_else(
-            || matches_id(&self.tag, damage_type.message_id),
-            |name| damage_type.is_tagged_with(name).unwrap_or(false),
-        );
-        member == self.expected
+    pub fn from_value(val: &Value) -> Self {
+        let Some(map) = val.as_object() else {
+            return Self::default();
+        };
+        let effects = map
+            .iter()
+            .map(|(effect, predicate)| MobEffectPredicate {
+                effect: effect.clone(),
+                amplifier: predicate.get("amplifier").and_then(IntBounds::from_value),
+                duration: predicate.get("duration").and_then(IntBounds::from_value),
+                ambient: predicate.get("ambient").and_then(Value::as_bool),
+                visible: predicate.get("visible").and_then(Value::as_bool),
+            })
+            .collect();
+        Self { effects }
     }
-}
-
-/// Original pre-mitigation and actually applied damage of a single hit.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DamagePair {
-    pub original: f64,
-    pub actual: f64,
-}
-
-/// Entity context used to evaluate the direct and source entity predicates of a hit.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DamageEntities<'a> {
-    pub direct_entity_type: Option<&'a str>,
-    pub source_entity_type: Option<&'a str>,
-    pub source_distance: Option<EntityDistance>,
-    pub source_is_baby: Option<bool>,
 }
 
 /// Strongly-typed damage condition.
@@ -1599,8 +1087,6 @@ pub struct DamagePredicate {
     pub direct_entity: Option<String>,
     pub dealt: Option<FloatBounds>,
     pub taken: Option<FloatBounds>,
-    pub type_tags: Vec<DamageTypeTagPredicate>,
-    pub source_entity: Option<EntityPredicate>,
 }
 
 impl DamagePredicate {
@@ -1616,28 +1102,6 @@ impl DamagePredicate {
         is_deflector: bool,
         is_mace_smash: bool,
         damage: Option<f64>,
-        direct_entity_type: Option<&str>,
-    ) -> bool {
-        self.matches_with_damage(
-            is_blocked,
-            is_deflector,
-            is_mace_smash,
-            damage,
-            damage,
-            direct_entity_type,
-        )
-    }
-
-    /// Vanilla `DamagePredicate.matches` checks `dealtDamage` against the
-    /// original pre-mitigation damage and `takenDamage` against the amount
-    /// actually applied, so the two bounds see distinct values.
-    fn matches_with_damage(
-        &self,
-        is_blocked: bool,
-        is_deflector: bool,
-        is_mace_smash: bool,
-        original_damage: Option<f64>,
-        actual_damage: Option<f64>,
         direct_entity_type: Option<&str>,
     ) -> bool {
         if let Some(blocked) = self.blocked
@@ -1664,7 +1128,7 @@ impl DamagePredicate {
             }
         }
         if let Some(dealt) = &self.dealt {
-            let Some(d) = original_damage else {
+            let Some(d) = damage else {
                 return false;
             };
             if !dealt.matches(d) {
@@ -1672,51 +1136,10 @@ impl DamagePredicate {
             }
         }
         if let Some(taken) = &self.taken {
-            let Some(d) = actual_damage else {
+            let Some(d) = damage else {
                 return false;
             };
             if !taken.matches(d) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Evaluates the full vanilla damage predicate, including
-    /// `DamageSourcePredicate.tags` and the source entity predicate, using the
-    /// actual damage type supplied by the caller.
-    #[must_use]
-    pub fn matches_with_damage_type(
-        &self,
-        is_blocked: bool,
-        is_deflector: bool,
-        is_mace_smash: bool,
-        damage: DamagePair,
-        entities: &DamageEntities<'_>,
-        damage_type: &DamageType,
-    ) -> bool {
-        if !self.matches_with_damage(
-            is_blocked,
-            is_deflector,
-            is_mace_smash,
-            Some(damage.original),
-            Some(damage.actual),
-            entities.direct_entity_type,
-        ) {
-            return false;
-        }
-        if self.type_tags.iter().any(|tag| !tag.matches(damage_type)) {
-            return false;
-        }
-        if let Some(source_predicate) = &self.source_entity {
-            let Some(entity_type) = entities.source_entity_type else {
-                return false;
-            };
-            if !source_predicate.matches(
-                entity_type,
-                entities.source_distance,
-                entities.source_is_baby,
-            ) {
                 return false;
             }
         }
@@ -1771,21 +1194,9 @@ impl DamagePredicate {
         let direct_entity = damage_obj
             .get("type")
             .and_then(|t| t.get("direct_entity"))
-            .map(|de| de.get("predicate").unwrap_or(de))
-            .and_then(|de| de.get("minecraft:entity_type").or_else(|| de.get("type")))
+            .and_then(|de| de.get("minecraft:entity_type"))
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let type_tags = type_tags
-            .map(|tags| {
-                tags.iter()
-                    .filter_map(DamageTypeTagPredicate::from_value)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let source_entity = damage_obj
-            .get("source_entity")
-            .or_else(|| damage_obj.get("type").and_then(|t| t.get("source_entity")))
-            .map(EntityPredicate::from_value);
         let dealt = damage_obj.get("dealt").and_then(FloatBounds::from_value);
         let taken = damage_obj.get("taken").and_then(FloatBounds::from_value);
 
@@ -1796,8 +1207,6 @@ impl DamagePredicate {
             direct_entity,
             dealt,
             taken,
-            type_tags,
-            source_entity,
         }
     }
 }
@@ -1854,13 +1263,7 @@ pub struct PlacedBlockPredicate {
 
 impl PlacedBlockPredicate {
     #[must_use]
-    pub fn matches(
-        &self,
-        block_id: &str,
-        item_id: Option<&str>,
-        item_count: u32,
-        enchantments: &[(&str, u32)],
-    ) -> bool {
+    pub fn matches(&self, block_id: &str, item_id: Option<&str>) -> bool {
         if let Some(b) = &self.block
             && !b.matches(RegistryKey::Block, block_id)
         {
@@ -1870,7 +1273,7 @@ impl PlacedBlockPredicate {
             let Some(actual_item) = item_id else {
                 return false;
             };
-            if !item_pred.matches(actual_item, item_count, enchantments) {
+            if !item_pred.matches(actual_item, 1, &[]) {
                 return false;
             }
         }
@@ -1974,22 +1377,24 @@ pub struct BredAnimalsPredicate {
 }
 
 impl BredAnimalsPredicate {
-    fn matches_role(predicate: Option<&EntityPredicate>, entity_type: &str) -> bool {
-        predicate.is_none_or(|p| p.matches(entity_type, None, None))
-    }
-
     #[must_use]
-    pub fn matches(&self, parent_type: &str, partner_type: &str, child_type: Option<&str>) -> bool {
-        // Vanilla tests each role against its own entity. A present child predicate
-        // requires a child, and parent/partner are symmetric (either ordering passes).
-        let child_ok = self.child.as_ref().is_none_or(|c| {
-            child_type.is_some_and(|entity_type| c.matches(entity_type, None, None))
-        });
-        let parents_ok = (Self::matches_role(self.parent.as_ref(), parent_type)
-            && Self::matches_role(self.partner.as_ref(), partner_type))
-            || (Self::matches_role(self.parent.as_ref(), partner_type)
-                && Self::matches_role(self.partner.as_ref(), parent_type));
-        child_ok && parents_ok
+    pub fn matches(&self, entity_type: &str) -> bool {
+        if let Some(p) = &self.parent
+            && p.matches(entity_type, None, None)
+        {
+            return true;
+        }
+        if let Some(p) = &self.partner
+            && p.matches(entity_type, None, None)
+        {
+            return true;
+        }
+        if let Some(c) = &self.child
+            && c.matches(entity_type, None, None)
+        {
+            return true;
+        }
+        self.parent.is_none() && self.partner.is_none() && self.child.is_none()
     }
 
     #[must_use]
@@ -2035,11 +1440,7 @@ impl RecipePredicate {
             return Self::default();
         };
         let mut recipes = Vec::new();
-        if let Some(r_val) = map
-            .get("recipes")
-            .or_else(|| map.get("recipe"))
-            .or_else(|| map.get("recipe_id"))
-        {
+        if let Some(r_val) = map.get("recipes").or_else(|| map.get("recipe")) {
             match r_val {
                 Value::String(s) => recipes.push(s.clone()),
                 Value::Array(arr) => {
@@ -2053,28 +1454,6 @@ impl RecipePredicate {
             }
         }
         Self { recipes }
-    }
-}
-
-/// Generated advancement data stores only a lower y bound for vertical distance triggers.
-fn vertical_distance(min: f64) -> DistancePredicate {
-    DistancePredicate {
-        y: Some(FloatBounds {
-            min: Some(min),
-            max: None,
-        }),
-        ..Default::default()
-    }
-}
-
-/// Generated advancement data stores only a lower bound for horizontal distance triggers.
-fn horizontal_distance(min: f64) -> DistancePredicate {
-    DistancePredicate {
-        horizontal: Some(FloatBounds {
-            min: Some(min),
-            max: None,
-        }),
-        ..Default::default()
     }
 }
 
@@ -2101,7 +1480,7 @@ pub enum CriterionConditions {
     EntityHurtPlayer(DamagePredicate),
     EntityKilledPlayer,
     PlayerHurtEntity(DamagePredicate),
-    BredAnimals(Box<BredAnimalsPredicate>),
+    BredAnimals(BredAnimalsPredicate),
     UsedEnderEye,
     ItemUsedOnBlock(ItemUsedOnBlockPredicate),
     TargetHit(TargetHitPredicate),
@@ -2121,20 +1500,20 @@ pub enum CriterionConditions {
         vehicle_type: Option<TagOrIdMatcher>,
     },
     Levitation {
-        distance: Option<DistancePredicate>,
+        distance_y: Option<FloatBounds>,
     },
     FallFromHeight {
-        distance: Option<DistancePredicate>,
+        distance_y: Option<FloatBounds>,
     },
     FallAfterExplosion {
-        distance: Option<DistancePredicate>,
-        cause_entity: Option<EntityPredicate>,
+        distance_y: Option<FloatBounds>,
+        cause_entity: Option<String>,
     },
     NetherTravel {
-        distance: Option<DistancePredicate>,
+        distance_horizontal: Option<FloatBounds>,
     },
     RideEntityInLava {
-        distance: Option<DistancePredicate>,
+        distance_horizontal: Option<FloatBounds>,
         dimension: Option<String>,
         vehicle_type: Option<TagOrIdMatcher>,
     },
@@ -2148,9 +1527,8 @@ pub enum CriterionConditions {
         victim_type: Option<String>,
     },
     LightningStrike {
-        bystander: Option<EntityPredicate>,
-        blocks_set_on_fire: Option<IntBounds>,
-        entity_struck: Option<EntityPredicate>,
+        bystander_type: Option<String>,
+        blocks_set_on_fire: Option<i32>,
         distance_max: Option<f64>,
     },
     KillMobNearSculkCatalyst,
@@ -2173,8 +1551,7 @@ pub enum CriterionConditions {
     SummonedEntity(EntityPredicate),
     CrafterRecipeCrafted(String),
     EffectsChanged {
-        player: Option<EntityPredicate>,
-        effects: Option<MobEffectsPredicate>,
+        effects: MobEffectsPredicate,
         source: Option<EntityPredicate>,
     },
     SpearMobs {
@@ -2215,15 +1592,13 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                                     min: item.count_min,
                                     max: item.count_max,
                                 }),
+                            durability: None,
                             enchantments: item
                                 .enchantments
                                 .iter()
                                 .map(|e| EnchantmentPredicate {
                                     enchantment: e.enchantment.to_string(),
-                                    levels: IntBounds {
-                                        min: Some(e.min_level),
-                                        max: None,
-                                    },
+                                    min_level: e.min_level,
                                 })
                                 .collect(),
                         })
@@ -2264,6 +1639,7 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                     patterns: item.items.iter().map(ToString::to_string).collect(),
                 }),
                 count: None,
+                durability: None,
                 enchantments: Vec::new(),
             }),
             AC::PlacedBlock { block, item } => Self::PlacedBlock(PlacedBlockPredicate {
@@ -2275,6 +1651,7 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                         patterns: vec![i.to_string()],
                     }),
                     count: None,
+                    durability: None,
                     enchantments: Vec::new(),
                 }),
             }),
@@ -2285,17 +1662,18 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                 patterns: vec![b.to_string()],
             }),
             AC::PlayerKilledEntity(e) => Self::PlayerKilledEntity(from_entity_condition(&e)),
-            AC::BredAnimals(b) => Self::BredAnimals(Box::new(BredAnimalsPredicate {
+            AC::BredAnimals(b) => Self::BredAnimals(BredAnimalsPredicate {
                 parent: b.parent.as_ref().map(from_entity_condition),
                 partner: b.partner.as_ref().map(from_entity_condition),
                 child: b.child.as_ref().map(from_entity_condition),
-            })),
+            }),
             AC::TameAnimal(e) => Self::TameAnimal(from_entity_condition(&e)),
             AC::FilledBucket(item) => Self::FilledBucket(ItemPredicate {
                 items: Some(TagOrIdMatcher {
                     patterns: vec![item.to_string()],
                 }),
                 count: None,
+                durability: None,
                 enchantments: Vec::new(),
             }),
             AC::FishingRodHooked(item) => Self::FishingRodHooked(ItemPredicate {
@@ -2303,6 +1681,7 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                     patterns: item.items.iter().map(ToString::to_string).collect(),
                 }),
                 count: None,
+                durability: None,
                 enchantments: Vec::new(),
             }),
             AC::UsingItem { item, looking_at } => Self::UsingItem {
@@ -2324,6 +1703,7 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                         },
                     ),
                     count: None,
+                    durability: None,
                     enchantments: Vec::new(),
                 },
                 looking_at: looking_at.map(|l| TagOrIdMatcher {
@@ -2335,6 +1715,7 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                     patterns: item.items.iter().map(ToString::to_string).collect(),
                 }),
                 count: None,
+                durability: None,
                 enchantments: Vec::new(),
             }),
             AC::EntityHurtPlayer(d) => Self::EntityHurtPlayer(DamagePredicate {
@@ -2350,8 +1731,6 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                     min: Some(min),
                     max: None,
                 }),
-                type_tags: Vec::new(),
-                source_entity: None,
             }),
             AC::PlayerHurtEntity(d) => Self::PlayerHurtEntity(DamagePredicate {
                 blocked: d.blocked,
@@ -2366,8 +1745,6 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                     min: Some(min),
                     max: None,
                 }),
-                type_tags: Vec::new(),
-                source_entity: None,
             }),
             AC::TargetHit(th) => Self::TargetHit(TargetHitPredicate {
                 signal_strength: th.signal_strength.map(|sig| IntBounds {
@@ -2405,17 +1782,13 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                 }),
                 can_see_sky: l.can_see_sky,
                 smokey: l.smokey,
-                structure: l.structure.map(|s| TagOrIdMatcher {
-                    patterns: vec![s.to_string()],
-                }),
+                structure: l.structure.map(ToString::to_string),
                 stepping_on: l.stepping_on.map(|b| TagOrIdMatcher {
                     patterns: vec![b.to_string()],
                 }),
                 feet_item: l.feet_item.map(|f| TagOrIdMatcher {
                     patterns: vec![f.to_string()],
                 }),
-                light: None,
-                fluid: None,
             }),
             AC::KilledByArrow => Self::KilledByArrow,
             AC::SleptInBed => Self::SleptInBed,
@@ -2444,6 +1817,7 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                         },
                     ),
                     count: None,
+                    durability: None,
                     enchantments: Vec::new(),
                 },
                 vehicle_type: vehicle_type.map(|v| TagOrIdMatcher {
@@ -2451,34 +1825,44 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                 }),
             },
             AC::Levitation { distance_y_min } => Self::Levitation {
-                distance: distance_y_min.map(vertical_distance),
+                distance_y: distance_y_min.map(|min| FloatBounds {
+                    min: Some(min),
+                    max: None,
+                }),
             },
             AC::FallFromHeight { distance_y_min } => Self::FallFromHeight {
-                distance: distance_y_min.map(vertical_distance),
+                distance_y: distance_y_min.map(|min| FloatBounds {
+                    min: Some(min),
+                    max: None,
+                }),
             },
             AC::FallAfterExplosion {
                 distance_y_min,
                 cause_entity,
             } => Self::FallAfterExplosion {
-                distance: distance_y_min.map(vertical_distance),
-                cause_entity: cause_entity.map(|c| EntityPredicate {
-                    entity_type: Some(TagOrIdMatcher {
-                        patterns: vec![c.to_string()],
-                    }),
-                    ..Default::default()
+                distance_y: distance_y_min.map(|min| FloatBounds {
+                    min: Some(min),
+                    max: None,
                 }),
+                cause_entity: cause_entity.map(ToString::to_string),
             },
             AC::NetherTravel {
                 distance_horizontal_min,
             } => Self::NetherTravel {
-                distance: distance_horizontal_min.map(horizontal_distance),
+                distance_horizontal: distance_horizontal_min.map(|min| FloatBounds {
+                    min: Some(min),
+                    max: None,
+                }),
             },
             AC::RideEntityInLava {
                 distance_horizontal_min,
                 dimension,
                 vehicle_type,
             } => Self::RideEntityInLava {
-                distance: distance_horizontal_min.map(horizontal_distance),
+                distance_horizontal: distance_horizontal_min.map(|min| FloatBounds {
+                    min: Some(min),
+                    max: None,
+                }),
                 dimension: dimension.map(ToString::to_string),
                 vehicle_type: vehicle_type.map(|v| TagOrIdMatcher {
                     patterns: vec![v.to_string()],
@@ -2489,6 +1873,7 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                     patterns: item.items.iter().map(ToString::to_string).collect(),
                 }),
                 count: None,
+                durability: None,
                 enchantments: Vec::new(),
             }),
             AC::AvoidVibration => Self::AvoidVibration,
@@ -2507,17 +1892,8 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
                 blocks_set_on_fire,
                 distance_max,
             } => Self::LightningStrike {
-                bystander: bystander_type.map(|entity_type| EntityPredicate {
-                    entity_type: Some(TagOrIdMatcher {
-                        patterns: vec![entity_type.to_string()],
-                    }),
-                    ..Default::default()
-                }),
-                blocks_set_on_fire: blocks_set_on_fire.map(|v| IntBounds {
-                    min: Some(i64::from(v)),
-                    max: Some(i64::from(v)),
-                }),
-                entity_struck: None,
+                bystander_type: bystander_type.map(ToString::to_string),
+                blocks_set_on_fire,
                 distance_max,
             },
             AC::KillMobNearSculkCatalyst => Self::KillMobNearSculkCatalyst,
@@ -2547,32 +1923,19 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
             AC::StartedRiding(p) => Self::StartedRiding(p.as_ref().map(from_entity_condition)),
             AC::SummonedEntity(e) => Self::SummonedEntity(from_entity_condition(&e)),
             AC::CrafterRecipeCrafted(r) => Self::CrafterRecipeCrafted(r.to_string()),
-            AC::EffectsChanged {
-                player,
-                effects,
-                source,
-            } => Self::EffectsChanged {
-                player: player.as_ref().map(from_entity_condition),
-                effects: effects.map(|effects| MobEffectsPredicate {
-                    effect_map: effects
+            AC::EffectsChanged { effects, source } => Self::EffectsChanged {
+                effects: MobEffectsPredicate {
+                    effects: effects
                         .iter()
-                        .map(|e| MobEffectInstancePredicate {
-                            effect: e.effect.to_string(),
-                            amplifier: (e.amplifier_min.is_some() || e.amplifier_max.is_some())
-                                .then_some(IntBounds {
-                                    min: e.amplifier_min,
-                                    max: e.amplifier_max,
-                                }),
-                            duration: (e.duration_min.is_some() || e.duration_max.is_some())
-                                .then_some(IntBounds {
-                                    min: e.duration_min,
-                                    max: e.duration_max,
-                                }),
-                            ambient: e.ambient,
-                            visible: e.visible,
+                        .map(|effect| MobEffectPredicate {
+                            effect: effect.effect.to_string(),
+                            amplifier: int_bounds(effect.amplifier_min, effect.amplifier_max),
+                            duration: int_bounds(effect.duration_min, effect.duration_max),
+                            ambient: effect.ambient,
+                            visible: effect.visible,
                         })
                         .collect(),
-                }),
+                },
                 source: source.as_ref().map(from_entity_condition),
             },
             AC::SpearMobs { count } => Self::SpearMobs { count },
@@ -2581,6 +1944,13 @@ impl From<pumpkin_data::advancement_data::AdvancementCondition> for CriterionCon
             AC::Custom(raw) => Self::parse("", raw),
         }
     }
+}
+
+fn int_bounds(min: Option<i32>, max: Option<i32>) -> Option<IntBounds> {
+    (min.is_some() || max.is_some()).then_some(IntBounds {
+        min: min.map(i64::from),
+        max: max.map(i64::from),
+    })
 }
 
 fn from_entity_condition(e: &pumpkin_data::advancement_data::EntityCondition) -> EntityPredicate {
@@ -2620,40 +1990,24 @@ fn from_entity_condition(e: &pumpkin_data::advancement_data::EntityCondition) ->
 
     EntityPredicate {
         entity_type: (!patterns.is_empty()).then_some(TagOrIdMatcher { patterns }),
-        distance_horizontal: e.distance_horizontal_min.map(|min| FloatBounds {
-            min: Some(min),
-            max: None,
-        }),
-        distance_absolute: e.distance_absolute_min.map(|min| FloatBounds {
-            min: Some(min),
-            max: None,
-        }),
-        distance_x: None,
-        distance_y: None,
-        distance_z: None,
+        distance_horizontal: float_bounds(e.distance_horizontal_min, e.distance_horizontal_max),
+        distance_absolute: float_bounds(e.distance_absolute_min, e.distance_absolute_max),
         is_baby: e.is_baby,
         vehicle_type: (!vpatterns.is_empty()).then_some(TagOrIdMatcher {
             patterns: vpatterns,
         }),
         passenger_type,
-        stepping_on: e.stepping_on.map(|b| TagOrIdMatcher {
-            patterns: vec![b.to_string()],
-        }),
+        stepping_on: e.stepping_on.map(ToString::to_string),
         looking_at,
         feet_item,
         safe_armor_disallowed: e.safe_armor_disallowed,
-        effects: None,
-        equipment: Vec::new(),
-        // Generated `EntityCondition` data carries no NBT or slot predicates.
-        nbt: None,
-        slots: Vec::new(),
-        components: e.components.map_or_else(Vec::new, |components| {
-            components
-                .iter()
-                .map(|c| (c.component.to_string(), c.value.to_string()))
-                .collect()
-        }),
+        all_of: Vec::new(),
+        any_of: None,
     }
+}
+
+fn float_bounds(min: Option<f64>, max: Option<f64>) -> Option<FloatBounds> {
+    (min.is_some() || max.is_some()).then_some(FloatBounds { min, max })
 }
 
 fn from_item_used_on_block_condition(
@@ -2678,18 +2032,16 @@ fn from_item_used_on_block_condition(
         item_patterns.push(tag_str);
     }
     ItemUsedOnBlockPredicate {
-        terms: vec![ItemUsedOnBlockTerm::Check(ItemUsedOnBlockCheck {
-            blocks: (!block_patterns.is_empty()).then_some(TagOrIdMatcher {
-                patterns: block_patterns,
-            }),
-            items: (!item_patterns.is_empty()).then_some(TagOrIdMatcher {
-                patterns: item_patterns,
-            }),
-            state_key: c.state_key.map(ToString::to_string),
-            state_value: c.state_value.map(ToString::to_string),
-            smokey: c.smokey,
-            biome: c.biome.map(ToString::to_string),
-        })],
+        blocks: (!block_patterns.is_empty()).then_some(TagOrIdMatcher {
+            patterns: block_patterns,
+        }),
+        items: (!item_patterns.is_empty()).then_some(TagOrIdMatcher {
+            patterns: item_patterns,
+        }),
+        state_key: c.state_key.map(ToString::to_string),
+        state_value: c.state_value.map(ToString::to_string),
+        smokey: c.smokey,
+        biome: c.biome.map(ToString::to_string),
     }
 }
 
@@ -2713,11 +2065,47 @@ fn from_item_condition(i: &pumpkin_data::advancement_data::ItemCondition) -> Ite
             min: i.count_min,
             max: i.count_max,
         }),
+        durability: (i.durability_min.is_some() || i.durability_max.is_some()).then_some(
+            IntBounds {
+                min: i.durability_min,
+                max: i.durability_max,
+            },
+        ),
         enchantments: Vec::new(),
     }
 }
 
 fn parse_entity_pred(val: &Value) -> EntityPredicate {
+    // A list of loot conditions: one is read like the single form, several must all match.
+    if let Value::Array(conditions) = val {
+        return match conditions.as_slice() {
+            [] => EntityPredicate::default(),
+            [condition] => parse_entity_pred(condition),
+            _ => EntityPredicate {
+                all_of: conditions.iter().map(parse_entity_pred).collect(),
+                ..EntityPredicate::default()
+            },
+        };
+    }
+    let condition = val
+        .get("type")
+        .or_else(|| val.get("condition"))
+        .and_then(Value::as_str);
+    if let Some(terms) = val.get("terms") {
+        match condition {
+            // `all_of` holds the same list as the plain list form.
+            Some("minecraft:all_of") => return parse_entity_pred(terms),
+            Some("minecraft:any_of") => {
+                return EntityPredicate {
+                    any_of: Some(terms.as_array().map_or_else(Vec::new, |terms| {
+                        terms.iter().map(parse_entity_pred).collect()
+                    })),
+                    ..EntityPredicate::default()
+                };
+            }
+            _ => {}
+        }
+    }
     val.get("predicate").map_or_else(
         || {
             val.get("entity").map_or_else(
@@ -2733,20 +2121,6 @@ fn parse_entity_pred(val: &Value) -> EntityPredicate {
         },
         EntityPredicate::from_value,
     )
-}
-
-/// Collects the id strings of an item predicate, either bare or wrapped as `{"items": ...}`.
-fn push_item_patterns(i_val: &Value, out: &mut Vec<String>) {
-    let i_val = i_val.get("items").unwrap_or(i_val);
-    if let Some(s) = i_val.as_str() {
-        out.push(s.to_string());
-    } else if let Some(arr) = i_val.as_array() {
-        out.extend(
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string),
-        );
-    }
 }
 
 fn parse_item_pred(val: &Value) -> ItemPredicate {
@@ -2811,9 +2185,7 @@ impl CriterionConditions {
             "minecraft:player_hurt_entity" => {
                 Self::PlayerHurtEntity(DamagePredicate::from_value(&val))
             }
-            "minecraft:bred_animals" => {
-                Self::BredAnimals(Box::new(BredAnimalsPredicate::from_value(&val)))
-            }
+            "minecraft:bred_animals" => Self::BredAnimals(BredAnimalsPredicate::from_value(&val)),
             "minecraft:used_ender_eye" => Self::UsedEnderEye,
             "minecraft:item_used_on_block" => {
                 Self::ItemUsedOnBlock(ItemUsedOnBlockPredicate::from_value(&val))
@@ -2834,8 +2206,7 @@ impl CriterionConditions {
             "minecraft:recipe_crafted" => Self::RecipeCrafted(RecipePredicate::from_value(&val)),
             "minecraft:recipe_unlocked" => Self::RecipeUnlocked(RecipePredicate::from_value(&val)),
             "minecraft:player_generates_container_loot" => Self::PlayerGeneratesContainerLoot(
-                val.get("loot_table")
-                    .or_else(|| val.get("loot_tables"))
+                val.get("loot_tables")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
@@ -2858,20 +2229,68 @@ impl CriterionConditions {
                 }
             }
             "minecraft:levitation" => Self::Levitation {
-                distance: val.get("distance").and_then(DistancePredicate::from_value),
+                distance_y: val
+                    .get("distance")
+                    .and_then(|d| d.get("y"))
+                    .and_then(|y| y.get("min"))
+                    .and_then(Value::as_f64)
+                    .map(|min| FloatBounds {
+                        min: Some(min),
+                        max: None,
+                    }),
             },
             "minecraft:fall_from_height" => Self::FallFromHeight {
-                distance: val.get("distance").and_then(DistancePredicate::from_value),
+                distance_y: val
+                    .get("distance")
+                    .and_then(|d| d.get("y"))
+                    .and_then(|y| y.get("min"))
+                    .and_then(Value::as_f64)
+                    .map(|min| FloatBounds {
+                        min: Some(min),
+                        max: None,
+                    }),
             },
             "minecraft:fall_after_explosion" => Self::FallAfterExplosion {
-                distance: val.get("distance").and_then(DistancePredicate::from_value),
-                cause_entity: val.get("cause").map(parse_entity_pred),
+                distance_y: val
+                    .get("distance")
+                    .and_then(|d| d.get("y"))
+                    .and_then(|y| y.get("min"))
+                    .and_then(Value::as_f64)
+                    .map(|min| FloatBounds {
+                        min: Some(min),
+                        max: None,
+                    }),
+                cause_entity: val
+                    .get("cause")
+                    .and_then(|c| c.get("predicate"))
+                    .and_then(|p| {
+                        p.get("minecraft:entity_type")
+                            .or_else(|| p.get("entity_type"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
             },
             "minecraft:nether_travel" => Self::NetherTravel {
-                distance: val.get("distance").and_then(DistancePredicate::from_value),
+                distance_horizontal: val
+                    .get("distance")
+                    .and_then(|d| d.get("horizontal"))
+                    .and_then(|h| h.get("min"))
+                    .and_then(Value::as_f64)
+                    .map(|min| FloatBounds {
+                        min: Some(min),
+                        max: None,
+                    }),
             },
             "minecraft:ride_entity_in_lava" => {
-                let distance = val.get("distance").and_then(DistancePredicate::from_value);
+                let distance_horizontal = val
+                    .get("distance")
+                    .and_then(|d| d.get("horizontal"))
+                    .and_then(|h| h.get("min"))
+                    .and_then(Value::as_f64)
+                    .map(|min| FloatBounds {
+                        min: Some(min),
+                        max: None,
+                    });
                 let dimension = val
                     .get("player")
                     .and_then(|p| p.get("predicate"))
@@ -2892,7 +2311,7 @@ impl CriterionConditions {
                     .and_then(|v| v.get("minecraft:entity_type").or_else(|| v.get("type")))
                     .and_then(TagOrIdMatcher::from_value);
                 Self::RideEntityInLava {
-                    distance,
+                    distance_horizontal,
                     dimension,
                     vehicle_type,
                 }
@@ -2924,25 +2343,32 @@ impl CriterionConditions {
                     .map(ToString::to_string),
             },
             "minecraft:lightning_strike" => {
-                let lightning_pred = val.get("lightning").and_then(|l| l.get("predicate"));
-                let type_specific =
-                    lightning_pred.and_then(|p| p.get("minecraft:type_specific/lightning"));
-                let bystander = val.get("bystander").map(parse_entity_pred);
-                let blocks_set_on_fire = type_specific
+                let bystander_type = val
+                    .get("bystander")
+                    .and_then(|b| b.get("predicate"))
+                    .and_then(|p| {
+                        p.get("minecraft:entity_type")
+                            .or_else(|| p.get("entity_type"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let blocks_set_on_fire = val
+                    .get("lightning")
+                    .and_then(|l| l.get("predicate"))
+                    .and_then(|p| p.get("minecraft:type_specific/lightning"))
                     .and_then(|t| t.get("blocks_set_on_fire"))
-                    .and_then(IntBounds::from_value);
-                let entity_struck = type_specific
-                    .and_then(|t| t.get("entity_struck"))
-                    .map(parse_entity_pred);
-                let distance_max = lightning_pred
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32);
+                let distance_max = val
+                    .get("lightning")
+                    .and_then(|l| l.get("predicate"))
                     .and_then(|p| p.get("minecraft:distance"))
                     .and_then(|d| d.get("absolute"))
                     .and_then(|a| a.get("max"))
                     .and_then(Value::as_f64);
                 Self::LightningStrike {
-                    bystander,
+                    bystander_type,
                     blocks_set_on_fire,
-                    entity_struck,
                     distance_max,
                 }
             }
@@ -2968,16 +2394,16 @@ impl CriterionConditions {
             }
             "minecraft:summoned_entity" => Self::SummonedEntity(parse_entity_pred(&val)),
             "minecraft:crafter_recipe_crafted" => Self::CrafterRecipeCrafted(
-                val.get("recipe_id")
-                    .or_else(|| val.get("recipes"))
+                val.get("recipes")
                     .or_else(|| val.get("recipe"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
             ),
             "minecraft:effects_changed" => Self::EffectsChanged {
-                player: val.get("player").map(parse_entity_pred),
-                effects: val.get("effects").map(MobEffectsPredicate::from_value),
+                effects: MobEffectsPredicate::from_value(
+                    val.get("effects").unwrap_or(&Value::Null),
+                ),
                 source: val.get("source").map(parse_entity_pred),
             },
             "minecraft:spear_mobs" => Self::SpearMobs {
@@ -3038,7 +2464,6 @@ pub fn matches_location_condition(
     can_see_sky: Option<bool>,
     step_block: Option<&str>,
     feet_item: Option<&str>,
-    structure: Option<&str>,
     _is_sneaking: bool,
 ) -> bool {
     LocationPredicate::from_value(cond).matches(
@@ -3050,7 +2475,6 @@ pub fn matches_location_condition(
         None,
         step_block,
         feet_item,
-        structure,
     )
 }
 
@@ -3066,11 +2490,6 @@ pub fn matches_entity_condition(
     _variant: Option<&str>,
 ) -> bool {
     let pred_val = cond.get(entity_key).unwrap_or(cond);
-    let distance = distance.map(|d| EntityDistance {
-        horizontal: d,
-        absolute: d,
-        axes: None,
-    });
     EntityPredicate::from_value(pred_val).matches(target_type, distance, is_baby)
 }
 
@@ -3087,14 +2506,8 @@ pub fn matches_damage_condition(
 
 /// Evaluates conditions for `minecraft:placed_block` and `minecraft:item_used_on_block`.
 #[must_use]
-pub fn matches_placed_block_condition(
-    cond: &Value,
-    block_id: &str,
-    item_id: Option<&str>,
-    item_count: u32,
-    enchantments: &[(&str, u32)],
-) -> bool {
-    PlacedBlockPredicate::from_value(cond).matches(block_id, item_id, item_count, enchantments)
+pub fn matches_placed_block_condition(cond: &Value, block_id: &str, item_id: Option<&str>) -> bool {
+    PlacedBlockPredicate::from_value(cond).matches(block_id, item_id)
 }
 
 /// Evaluates conditions for `minecraft:changed_dimension`.
@@ -3111,8 +2524,8 @@ pub fn matches_recipe_condition(cond: &Value, recipe_id: &str) -> bool {
 
 /// Evaluates conditions for `minecraft:consume_item`, `minecraft:filled_bucket`, `minecraft:fishing_rod_hooked`, `minecraft:used_totem`.
 #[must_use]
-pub fn matches_item_condition(cond: &Value, item_key: &str, count: u32) -> bool {
-    ItemPredicate::from_value(cond).matches(item_key, count, &[])
+pub fn matches_item_condition(cond: &Value, item_key: &str) -> bool {
+    ItemPredicate::from_value(cond).matches(item_key, 1, &[])
 }
 
 /// Evaluates conditions for `minecraft:target_hit`.
@@ -3130,222 +2543,13 @@ pub fn matches_beacon_condition(cond: &Value, level: i32) -> bool {
 /// Evaluates conditions for `minecraft:enter_block` and `minecraft:slide_down_block`.
 #[must_use]
 pub fn matches_enter_block_condition(cond: &Value, block_id: &str) -> bool {
-    let block = cond
-        .get("blocks")
-        .or_else(|| cond.get("block"))
-        .unwrap_or(cond);
-    TagOrIdMatcher::from_value(block).is_none_or(|m| m.matches(RegistryKey::Block, block_id))
-}
-
-/// `EffectsChangedTrigger.TriggerInstance.matches`, plus the `player` check that vanilla runs in
-/// `SimpleCriterionTrigger.trigger`. A required `source` never matches when there is no source.
-#[must_use]
-pub fn matches_effects_changed_condition(
-    cond: &CriterionConditions,
-    effects: &[Effect],
-    source_type: Option<&str>,
-    source_distance: Option<EntityDistance>,
-) -> bool {
-    let CriterionConditions::EffectsChanged {
-        player,
-        effects: effects_pred,
-        source,
-    } = cond
-    else {
-        return false;
-    };
-    effects_pred.as_ref().is_none_or(|e| e.matches(effects))
-        && source.as_ref().is_none_or(|s| {
-            source_type.is_some_and(|source_type| s.matches(source_type, source_distance, None))
-        })
-        && player
-            .as_ref()
-            .is_none_or(|p| p.matches(EntityType::PLAYER.resource_name, None, None))
+    TagOrIdMatcher::from_value(cond).is_none_or(|m| m.matches(RegistryKey::Block, block_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pumpkin_data::Advancement;
-    use pumpkin_data::effect::StatusEffect;
     use serde_json::json;
-
-    #[test]
-    fn item_enchantment_levels_uses_full_bounds() {
-        let exact = ItemPredicate::from_value(&json!({
-            "predicates": {"minecraft:enchantments": [
-                {"enchantments": "minecraft:sharpness", "levels": 3}
-            ]}
-        }));
-        assert!(exact.matches("minecraft:diamond_sword", 1, &[("minecraft:sharpness", 3)]));
-        assert!(!exact.matches("minecraft:diamond_sword", 1, &[("minecraft:sharpness", 2)]));
-        assert!(!exact.matches("minecraft:diamond_sword", 1, &[("minecraft:sharpness", 4)]));
-
-        let ranged = ItemPredicate::from_value(&json!({
-            "predicates": {"minecraft:enchantments": [
-                {"enchantments": "minecraft:sharpness", "levels": {"max": 2}}
-            ]}
-        }));
-        assert!(ranged.matches("minecraft:diamond_sword", 1, &[("minecraft:sharpness", 2)]));
-        assert!(!ranged.matches("minecraft:diamond_sword", 1, &[("minecraft:sharpness", 3)]));
-    }
-
-    #[test]
-    fn item_enchantment_predicate_reads_components_key() {
-        let pred = ItemPredicate::from_value(&json!({
-            "items": "minecraft:diamond_sword",
-            "components": {"minecraft:enchantments": [
-                {"enchantments": "minecraft:sharpness", "levels": {"min": 2}}
-            ]}
-        }));
-        assert!(pred.matches("minecraft:diamond_sword", 1, &[("minecraft:sharpness", 2)]));
-        assert!(!pred.matches("minecraft:diamond_sword", 1, &[("minecraft:sharpness", 1)]));
-        assert!(!pred.matches("minecraft:iron_sword", 1, &[("minecraft:sharpness", 2)]));
-    }
-
-    #[test]
-    fn distance_trigger_keeps_upper_bound() {
-        let cond = CriterionConditions::parse(
-            "minecraft:fall_from_height",
-            r#"{"distance": {"y": {"max": 5}}}"#,
-        );
-        match &cond {
-            CriterionConditions::FallFromHeight {
-                distance: Some(bounds),
-            } => {
-                assert!(bounds.y.as_ref().is_some_and(|b| b.matches(3.0)));
-                assert!(bounds.y.as_ref().is_none_or(|b| !b.matches(6.0)));
-            }
-            _ => panic!("expected FallFromHeight"),
-        }
-
-        let cond = CriterionConditions::parse("minecraft:levitation", r#"{"distance": {"y": 7}}"#);
-        match &cond {
-            CriterionConditions::Levitation {
-                distance: Some(bounds),
-            } => {
-                assert!(bounds.y.as_ref().is_some_and(|b| b.matches(7.0)));
-                assert!(bounds.y.as_ref().is_none_or(|b| !b.matches(8.0)));
-            }
-            _ => panic!("expected Levitation"),
-        }
-    }
-
-    #[test]
-    fn distance_trigger_checks_x_z_and_absolute_axes() {
-        let cond = CriterionConditions::parse(
-            "minecraft:nether_travel",
-            r#"{"distance": {"x": {"min": 2}, "z": {"max": 1}, "absolute": {"min": 5}}}"#,
-        );
-        let CriterionConditions::NetherTravel {
-            distance: Some(bounds),
-        } = &cond
-        else {
-            panic!("expected NetherTravel");
-        };
-        // x 3, z 0, y 4: every axis matches (absolute 5).
-        assert!(bounds.matches((3.0, 4.0, 0.0)));
-        // x below the minimum fails even when the absolute distance is enough.
-        assert!(!bounds.matches((1.0, 10.0, 0.0)));
-        // z above the maximum fails.
-        assert!(!bounds.matches((3.0, 4.0, 2.0)));
-        // absolute below the minimum fails even when x and z pass.
-        assert!(!bounds.matches((3.0, 0.5, 0.0)));
-    }
-
-    #[test]
-    fn lightning_strike_blocks_set_on_fire_uses_full_bounds() {
-        let cond = CriterionConditions::parse(
-            "minecraft:lightning_strike",
-            r#"{"lightning": {"predicate": {"minecraft:type_specific/lightning": {"blocks_set_on_fire": {"min": 2}}}}}"#,
-        );
-        let bounds = match &cond {
-            CriterionConditions::LightningStrike {
-                blocks_set_on_fire, ..
-            } => blocks_set_on_fire.as_ref(),
-            _ => None,
-        };
-        assert!(bounds.is_some_and(|b| b.matches(2)));
-        assert!(bounds.is_some_and(|b| b.matches(5)));
-        assert!(bounds.is_none_or(|b| !b.matches(1)));
-
-        let exact = CriterionConditions::parse(
-            "minecraft:lightning_strike",
-            r#"{"lightning": {"predicate": {"minecraft:type_specific/lightning": {"blocks_set_on_fire": 0}}}}"#,
-        );
-        let exact_bounds = match &exact {
-            CriterionConditions::LightningStrike {
-                blocks_set_on_fire, ..
-            } => blocks_set_on_fire.as_ref(),
-            _ => None,
-        };
-        assert!(exact_bounds.is_some_and(|b| b.matches(0)));
-        assert!(exact_bounds.is_none_or(|b| !b.matches(1)));
-    }
-
-    #[test]
-    fn lightning_strike_entity_struck_is_parsed_and_matched() {
-        let cond = CriterionConditions::parse(
-            "minecraft:lightning_strike",
-            r#"{"lightning": {"predicate": {"minecraft:type_specific/lightning": {"entity_struck": {"type": "minecraft:villager"}}}}}"#,
-        );
-        let struck = match &cond {
-            CriterionConditions::LightningStrike { entity_struck, .. } => entity_struck.as_ref(),
-            _ => None,
-        };
-        assert!(struck.is_some_and(|p| p.matches("minecraft:villager", None, None)));
-        assert!(struck.is_none_or(|p| !p.matches("minecraft:zombie", None, None)));
-    }
-
-    #[test]
-    fn lightning_strike_bystander_uses_entity_predicate() {
-        let cond = CriterionConditions::parse(
-            "minecraft:lightning_strike",
-            r#"{"bystander": {"type": "minecraft:player"}}"#,
-        );
-        let bystander = match &cond {
-            CriterionConditions::LightningStrike { bystander, .. } => bystander.as_ref(),
-            _ => None,
-        };
-        assert!(bystander.is_some_and(|p| p.matches("minecraft:player", None, None)));
-        assert!(bystander.is_none_or(|p| !p.matches("minecraft:zombie", None, None)));
-    }
-
-    #[test]
-    fn item_used_on_block_reads_location_array_and_item_predicate() {
-        let cond = CriterionConditions::parse(
-            "minecraft:item_used_on_block",
-            r#"{
-                "item": {"items": "minecraft:wheat_seeds"},
-                "location": [
-                    {
-                        "condition": "minecraft:location_check",
-                        "predicate": {"block": {"blocks": "minecraft:farmland"}}
-                    }
-                ]
-            }"#,
-        );
-        match &cond {
-            CriterionConditions::ItemUsedOnBlock(pred) => {
-                assert!(pred.matches(
-                    "minecraft:farmland",
-                    "minecraft:wheat_seeds",
-                    &[],
-                    None,
-                    None
-                ));
-                assert!(!pred.matches("minecraft:dirt", "minecraft:wheat_seeds", &[], None, None));
-                assert!(!pred.matches(
-                    "minecraft:farmland",
-                    "minecraft:stone_hoe",
-                    &[],
-                    None,
-                    None
-                ));
-            }
-            _ => panic!("expected ItemUsedOnBlock"),
-        }
-    }
 
     #[test]
     fn matches_id_works() {
@@ -3365,16 +2569,6 @@ mod tests {
         assert!(!matches_int_bounds(&json!({"min": 5}), 4));
         assert!(matches_int_bounds(&json!({"max": 5}), 5));
         assert!(!matches_int_bounds(&json!({"max": 5}), 6));
-    }
-
-    #[test]
-    fn item_predicate_ignores_non_vanilla_durability_field() {
-        // Vanilla 1.21 ItemPredicate has no `durability` field; unknown fields are ignored.
-        let pred = ItemPredicate::from_value(&json!({
-            "items": "minecraft:stone",
-            "durability": {"min": 100}
-        }));
-        assert!(pred.matches("minecraft:stone", 1, &[]));
     }
 
     #[test]
@@ -3411,51 +2605,6 @@ mod tests {
     }
 
     #[test]
-    fn location_light_and_fluid_predicates() {
-        let pred = LocationPredicate::from_value(&json!({
-            "light": { "light": { "min": 8, "max": 12 } },
-            "fluid": { "fluids": "minecraft:water" }
-        }));
-        let at = |light: Option<i64>, fluid: Option<&str>| {
-            pred.matches_at(
-                (0.0, 64.0, 0.0),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                light,
-                fluid,
-            )
-        };
-        assert!(at(Some(10), Some("water")));
-        assert!(!at(Some(6), Some("water")));
-        assert!(!at(Some(10), Some("lava")));
-        assert!(!at(None, Some("water")));
-
-        let shorthand = LocationPredicate::from_value(&json!({
-            "light": 7,
-            "fluid": { "fluids": "minecraft:water" }
-        }));
-        assert!(shorthand.matches_at(
-            (0.0, 64.0, 0.0),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(7),
-            Some("water"),
-        ));
-    }
-
-    #[test]
     fn matches_location_condition_works() {
         let cond = json!({
             "player": {
@@ -3478,7 +2627,6 @@ mod tests {
             None,
             None,
             None,
-            None,
             false,
         ));
         assert!(!matches_location_condition(
@@ -3487,7 +2635,6 @@ mod tests {
             Some("desert"),
             Some("minecraft:overworld"),
             &[],
-            None,
             None,
             None,
             None,
@@ -3510,111 +2657,6 @@ mod tests {
             &cond,
             None,
             "minecraft:the_end"
-        ));
-    }
-
-    #[test]
-    fn damage_type_tag_predicate_honours_expected() {
-        let projectile = DamageTypeTagPredicate {
-            tag: "#minecraft:is_projectile".to_string(),
-            expected: true,
-        };
-        let not_projectile = DamageTypeTagPredicate {
-            tag: "#minecraft:is_projectile".to_string(),
-            expected: false,
-        };
-        assert!(projectile.matches(&DamageType::ARROW));
-        assert!(!not_projectile.matches(&DamageType::ARROW));
-    }
-
-    #[test]
-    fn damage_predicate_checks_dealt_and_taken_separately() {
-        let predicate = DamagePredicate {
-            dealt: Some(FloatBounds {
-                min: Some(8.0),
-                max: Some(10.0),
-            }),
-            taken: Some(FloatBounds {
-                min: Some(4.0),
-                max: Some(5.0),
-            }),
-            ..DamagePredicate::default()
-        };
-        let pair = DamagePair {
-            original: 9.0,
-            actual: 4.5,
-        };
-        assert!(predicate.matches_with_damage_type(
-            false,
-            false,
-            false,
-            pair,
-            &DamageEntities::default(),
-            &DamageType::ARROW
-        ));
-        assert!(!predicate.matches_with_damage_type(
-            false,
-            false,
-            false,
-            DamagePair {
-                original: 9.0,
-                actual: 9.0,
-            },
-            &DamageEntities::default(),
-            &DamageType::ARROW
-        ));
-        assert!(!predicate.matches_with_damage_type(
-            false,
-            false,
-            false,
-            DamagePair {
-                original: 4.5,
-                actual: 4.5,
-            },
-            &DamageEntities::default(),
-            &DamageType::ARROW
-        ));
-    }
-
-    #[test]
-    fn damage_source_entity_predicate_uses_distance_and_baby() {
-        let predicate = DamagePredicate {
-            source_entity: Some(EntityPredicate::from_value(&json!({
-                "minecraft:entity_type": "minecraft:zombie",
-                "minecraft:distance": { "horizontal": { "max": 4.0 } },
-                "minecraft:flags": { "is_baby": false }
-            }))),
-            ..DamagePredicate::default()
-        };
-        let pair = DamagePair {
-            original: 10.0,
-            actual: 10.0,
-        };
-        let near = DamageEntities {
-            source_entity_type: Some("minecraft:zombie"),
-            source_distance: Some(EntityDistance::from_delta(3.0, 0.0, 0.0)),
-            source_is_baby: Some(false),
-            ..DamageEntities::default()
-        };
-        assert!(predicate.matches_with_damage_type(
-            false,
-            false,
-            false,
-            pair,
-            &near,
-            &DamageType::ARROW
-        ));
-        let far = DamageEntities {
-            source_distance: Some(EntityDistance::from_delta(9.0, 0.0, 0.0)),
-            ..near
-        };
-        assert!(!predicate.matches_with_damage_type(
-            false,
-            false,
-            false,
-            pair,
-            &far,
-            &DamageType::ARROW
         ));
     }
 
@@ -3655,42 +2697,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
-            ));
-        }
-    }
-
-    #[test]
-    fn location_structure_condition_matches_inside_that_structure() {
-        for structures in [json!("minecraft:fortress"), json!(["minecraft:fortress"])] {
-            let predicate = LocationPredicate::from_value(&json!({
-                "player": {
-                    "type": "minecraft:entity_properties",
-                    "entity": "this",
-                    "predicate": { "minecraft:location": { "structures": structures } }
-                }
-            }));
-            assert!(predicate.matches(
-                (0.0, 64.0, 0.0),
-                Some("nether_wastes"),
-                Some("minecraft:the_nether"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some("fortress"),
-            ));
-            assert!(!predicate.matches(
-                (0.0, 64.0, 0.0),
-                Some("nether_wastes"),
-                Some("minecraft:the_nether"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some("bastion_remnant"),
             ));
         }
     }
@@ -3739,146 +2745,26 @@ mod tests {
                 assert!(pred.matches(
                     "minecraft:copper_bulb",
                     "minecraft:redstone_torch",
-                    &[("lit".to_string(), "true".to_string())],
+                    Some(("lit", "true")),
                     None,
                     None
                 ));
                 assert!(!pred.matches(
                     "minecraft:copper_bulb",
                     "minecraft:redstone_torch",
-                    &[("lit".to_string(), "false".to_string())],
+                    Some(("lit", "false")),
                     None,
                     None
                 ));
                 assert!(!pred.matches(
                     "minecraft:tuff",
                     "minecraft:redstone_torch",
-                    &[("lit".to_string(), "true".to_string())],
+                    Some(("lit", "true")),
                     None,
                     None
                 ));
             }
             _ => panic!("Expected ItemUsedOnBlock variant"),
-        }
-    }
-
-    #[test]
-    fn item_used_on_block_matches_any_state_property() {
-        let cond = CriterionConditions::parse(
-            "minecraft:item_used_on_block",
-            r#"{
-                "location": {
-                    "condition": "minecraft:location_check",
-                    "predicate": {
-                        "block": {
-                            "blocks": "minecraft:farmland",
-                            "state": { "moisture": "7" }
-                        }
-                    }
-                }
-            }"#,
-        );
-        match &cond {
-            CriterionConditions::ItemUsedOnBlock(pred) => {
-                let state = [
-                    ("moisture".to_string(), "7".to_string()),
-                    ("waterlogged".to_string(), "false".to_string()),
-                ];
-                assert!(pred.matches(
-                    "minecraft:farmland",
-                    "minecraft:wheat_seeds",
-                    &state,
-                    None,
-                    None
-                ));
-                let wrong_value = [("moisture".to_string(), "1".to_string())];
-                assert!(!pred.matches(
-                    "minecraft:farmland",
-                    "minecraft:wheat_seeds",
-                    &wrong_value,
-                    None,
-                    None
-                ));
-                let absent_key = [("facing".to_string(), "north".to_string())];
-                assert!(!pred.matches(
-                    "minecraft:farmland",
-                    "minecraft:wheat_seeds",
-                    &absent_key,
-                    None,
-                    None
-                ));
-            }
-            _ => panic!("expected ItemUsedOnBlock"),
-        }
-    }
-
-    #[test]
-    fn item_used_on_block_all_of_any_of_inverted() {
-        let cond = CriterionConditions::parse(
-            "minecraft:item_used_on_block",
-            r#"{
-                "location": {
-                    "condition": "minecraft:all_of",
-                    "terms": [
-                        {
-                            "condition": "minecraft:location_check",
-                            "predicate": {
-                                "block": {"blocks": "minecraft:farmland"},
-                                "biome": "minecraft:plains"
-                            }
-                        },
-                        {
-                            "condition": "minecraft:any_of",
-                            "terms": [
-                                {
-                                    "condition": "minecraft:location_check",
-                                    "predicate": {"smokey": true}
-                                },
-                                {
-                                    "condition": "minecraft:inverted",
-                                    "term": {
-                                        "condition": "minecraft:location_check",
-                                        "predicate": {"biome": "minecraft:desert"}
-                                    }
-                                }
-                            ]
-                        }
-                    ]
-                }
-            }"#,
-        );
-        match &cond {
-            CriterionConditions::ItemUsedOnBlock(pred) => {
-                assert!(pred.matches(
-                    "minecraft:farmland",
-                    "minecraft:wheat_seeds",
-                    &[],
-                    Some(true),
-                    Some("minecraft:plains")
-                ));
-                assert!(pred.matches(
-                    "minecraft:farmland",
-                    "minecraft:wheat_seeds",
-                    &[],
-                    Some(false),
-                    Some("minecraft:plains")
-                ));
-                assert!(!pred.matches(
-                    "minecraft:dirt",
-                    "minecraft:wheat_seeds",
-                    &[],
-                    Some(true),
-                    Some("minecraft:plains")
-                ));
-                assert!(!pred.matches(
-                    "minecraft:farmland",
-                    "minecraft:wheat_seeds",
-                    &[],
-                    Some(false),
-                    Some("minecraft:desert")
-                ));
-            }
-            _ => panic!("expected ItemUsedOnBlock"),
         }
     }
 
@@ -3906,8 +2792,7 @@ mod tests {
                     None,
                     None,
                     Some("powder_snow"),
-                    Some("leather_boots"),
-                    None
+                    Some("leather_boots")
                 ));
                 assert!(!pred.matches(
                     (0.0, 64.0, 0.0),
@@ -3917,8 +2802,7 @@ mod tests {
                     None,
                     None,
                     Some("stone"),
-                    Some("leather_boots"),
-                    None
+                    Some("leather_boots")
                 ));
                 assert!(!pred.matches(
                     (0.0, 64.0, 0.0),
@@ -3928,8 +2812,7 @@ mod tests {
                     None,
                     None,
                     Some("powder_snow"),
-                    Some("diamond_boots"),
-                    None
+                    Some("diamond_boots")
                 ));
             }
             _ => panic!("Expected Location variant"),
@@ -3979,16 +2862,52 @@ mod tests {
     }
 
     #[test]
-    fn safe_armor_not_inferred_from_unrelated_conditions() {
-        let pred = EntityPredicate::from_value(&json!({
-            "type": "minecraft:inverted",
-            "term": {
-                "type": "minecraft:entity_properties",
-                "predicate": {"type": "minecraft:zombie"}
-            },
-            "comment": "piglin_safe_armor mentioned but not required"
-        }));
-        assert_eq!(pred.safe_armor_disallowed, None);
+    fn effects_changed_source_given_as_conditions() {
+        let source = |json: &str| match CriterionConditions::parse(
+            "minecraft:effects_changed",
+            &format!(r#"{{ "source": {json} }}"#),
+        ) {
+            CriterionConditions::EffectsChanged { source, .. } => source,
+            _ => None,
+        };
+        let condition = r#"{ "condition": "minecraft:entity_properties", "entity": "this",
+            "predicate": { "type": "minecraft:dolphin" } }"#;
+
+        let single = source(&format!("[{condition}]")).expect("a source");
+        assert!(single.matches("minecraft:dolphin", None, None));
+        assert!(!single.matches("minecraft:zombie", None, None));
+
+        let several = source(&format!("[{condition}, {condition}]")).expect("a source");
+        assert!(several.matches("minecraft:dolphin", None, None));
+        assert!(!several.matches("minecraft:zombie", None, None));
+        let adult = r#"{ "condition": "minecraft:entity_properties", "entity": "this",
+            "predicate": { "flags": { "is_baby": false } } }"#;
+        let adult_dolphin = source(&format!("[{condition}, {adult}]")).expect("a source");
+        assert!(adult_dolphin.matches("minecraft:dolphin", None, Some(false)));
+        assert!(!adult_dolphin.matches("minecraft:dolphin", None, Some(true)));
+
+        let all_of = source(&format!(
+            r#"{{ "type": "minecraft:all_of", "terms": [{condition}] }}"#
+        ))
+        .expect("a source");
+        assert!(all_of.matches("minecraft:dolphin", None, None));
+        assert!(!all_of.matches("minecraft:zombie", None, None));
+
+        let all_of = source(&format!(
+            r#"{{ "condition": "minecraft:all_of", "terms": [{condition}] }}"#
+        ))
+        .expect("a source");
+        assert!(!all_of.matches("minecraft:zombie", None, None));
+
+        let any_of = source(&format!(
+            r#"[{{ "condition": "minecraft:any_of", "terms": [{condition}, {{
+                "condition": "minecraft:entity_properties", "entity": "this",
+                "predicate": {{ "type": "minecraft:bee" }} }}] }}]"#
+        ))
+        .expect("a source");
+        assert!(any_of.matches("minecraft:dolphin", None, None));
+        assert!(any_of.matches("minecraft:bee", None, None));
+        assert!(!any_of.matches("minecraft:pufferfish", None, None));
     }
 
     #[test]
@@ -4046,431 +2965,27 @@ mod tests {
             }
             _ => panic!("Expected PlayerInteractedWithEntity variant"),
         }
-    }
 
-    fn effects_changed_condition(advancement: &Advancement) -> CriterionConditions {
-        advancement.criteria_definitions[0].conditions.into()
-    }
-
-    fn active(effect_type: &'static StatusEffect) -> Effect {
-        Effect {
-            effect_type,
-            duration: 200,
-            amplifier: 0,
-            ambient: false,
-            show_particles: true,
-            show_icon: true,
-            blend: false,
-        }
-    }
-
-    #[test]
-    fn effects_changed_requires_every_listed_effect() {
-        let cond = effects_changed_condition(Advancement::NETHER_ALL_EFFECTS);
-        let CriterionConditions::EffectsChanged {
-            effects: Some(effects_pred),
-            ..
-        } = &cond
-        else {
-            panic!("Expected EffectsChanged with effects");
-        };
-        let mut effects: Vec<Effect> = effects_pred
-            .effect_map
-            .iter()
-            .map(|p| active(StatusEffect::from_minecraft_name(&p.effect).unwrap()))
-            .collect();
-
-        assert!(!matches_effects_changed_condition(
-            &cond,
-            &[active(&StatusEffect::SPEED)],
-            None,
-            None
-        ));
-        assert!(matches_effects_changed_condition(
-            &cond, &effects, None, None
-        ));
-        effects.pop();
-        assert!(!matches_effects_changed_condition(
-            &cond, &effects, None, None
-        ));
-    }
-
-    #[test]
-    fn enter_block_condition_reads_block_field() {
-        assert!(matches_enter_block_condition(
-            &json!({"block": "minecraft:water"}),
-            "minecraft:water"
-        ));
-        assert!(!matches_enter_block_condition(
-            &json!({"block": "minecraft:water"}),
-            "minecraft:stone"
-        ));
-    }
-
-    #[test]
-    fn recipe_crafted_reads_recipe_id() {
         let cond = CriterionConditions::parse(
-            "minecraft:recipe_crafted",
-            r#"{"recipe_id": "minecraft:bread"}"#,
+            "minecraft:player_interacted_with_entity",
+            r##"{
+                "player": [
+                    { "condition": "minecraft:entity_properties", "entity": "this",
+                      "predicate": { "flags": { "is_baby": false } } },
+                    { "condition": "minecraft:inverted", "term": {
+                        "condition": "minecraft:entity_properties", "entity": "this",
+                        "predicate": { "equipment": { "head": { "items": "#minecraft:piglin_safe_armor" } } }
+                    } }
+                ]
+            }"##,
         );
         match &cond {
-            CriterionConditions::RecipeCrafted(pred) => {
-                assert!(pred.matches("minecraft:bread"));
-                assert!(!pred.matches("minecraft:cake"));
+            CriterionConditions::PlayerInteractedWithEntity { player, .. } => {
+                let player = player.as_ref().unwrap();
+                assert_eq!(player.safe_armor_disallowed, None);
+                assert!(player.disallows_safe_armor());
             }
-            _ => panic!("Expected RecipeCrafted variant"),
-        }
-    }
-
-    #[test]
-    fn container_loot_reads_loot_table() {
-        let cond = CriterionConditions::parse(
-            "minecraft:player_generates_container_loot",
-            r#"{"loot_table": "minecraft:chests/simple_dungeon"}"#,
-        );
-        match &cond {
-            CriterionConditions::PlayerGeneratesContainerLoot(lt) => {
-                assert_eq!(lt, "minecraft:chests/simple_dungeon");
-            }
-            _ => panic!("Expected PlayerGeneratesContainerLoot variant"),
-        }
-    }
-
-    #[test]
-    fn effects_changed_source_requires_a_source() {
-        let cond = effects_changed_condition(Advancement::HUSBANDRY_KILL_AXOLOTL_TARGET);
-        let effects = [active(&StatusEffect::REGENERATION)];
-
-        assert!(!matches_effects_changed_condition(
-            &cond, &effects, None, None
-        ));
-        assert!(!matches_effects_changed_condition(
-            &cond,
-            &effects,
-            Some("minecraft:zombie"),
-            None
-        ));
-        assert!(matches_effects_changed_condition(
-            &cond,
-            &effects,
-            Some("minecraft:axolotl"),
-            None
-        ));
-    }
-
-    #[test]
-    fn effects_changed_source_distance_is_checked() {
-        let cond = CriterionConditions::parse(
-            "minecraft:effects_changed",
-            r#"{"source": {"distance": {"absolute": {"max": 5.0}}}}"#,
-        );
-        let effects = [active(&StatusEffect::REGENERATION)];
-
-        assert!(!matches_effects_changed_condition(
-            &cond, &effects, None, None
-        ));
-        assert!(matches_effects_changed_condition(
-            &cond,
-            &effects,
-            Some("minecraft:zombie"),
-            Some(EntityDistance::from_delta(3.0, 0.0, 0.0))
-        ));
-        assert!(!matches_effects_changed_condition(
-            &cond,
-            &effects,
-            Some("minecraft:zombie"),
-            Some(EntityDistance::from_delta(6.0, 0.0, 0.0))
-        ));
-    }
-
-    #[test]
-    fn entity_distance_checks_horizontal_and_absolute_separately() {
-        let horizontal = EntityPredicate::from_value(&serde_json::json!({
-            "distance": {"horizontal": {"max": 5.0}}
-        }));
-        let absolute = EntityPredicate::from_value(&serde_json::json!({
-            "distance": {"absolute": {"max": 5.0}}
-        }));
-        // 3 blocks east and 10 blocks up: horizontal 3 (matches), absolute ~10.44 (fails).
-        let delta = EntityDistance::from_delta(3.0, 10.0, 0.0);
-        assert!(horizontal.matches("minecraft:zombie", Some(delta), None));
-        assert!(!absolute.matches("minecraft:zombie", Some(delta), None));
-    }
-
-    #[test]
-    fn entity_distance_checks_each_axis_separately() {
-        let y_max = EntityPredicate::from_value(&serde_json::json!({
-            "distance": {"y": {"max": 5.0}}
-        }));
-        let x_max = EntityPredicate::from_value(&serde_json::json!({
-            "distance": {"x": {"max": 5.0}}
-        }));
-        // 3 blocks west and 10 blocks up: x 3 (matches), y 10 (fails).
-        let delta = EntityDistance::from_delta(-3.0, 10.0, 0.0);
-        assert!(x_max.matches("minecraft:zombie", Some(delta), None));
-        assert!(!y_max.matches("minecraft:zombie", Some(delta), None));
-        // A scalar distance carries no per-axis delta, so an axis bound cannot pass.
-        let scalar = EntityDistance {
-            horizontal: 3.0,
-            absolute: 3.0,
-            axes: None,
-        };
-        assert!(!x_max.matches("minecraft:zombie", Some(scalar), None));
-    }
-
-    #[test]
-    fn sniper_duel_absolute_min_50_boundary() {
-        let pred = EntityPredicate::from_value(&serde_json::json!({
-            "distance": {"absolute": {"min": 50.0}}
-        }));
-        // Exactly 50 blocks straight up passes; 49 blocks horizontally fails the absolute bound.
-        assert!(pred.matches(
-            "minecraft:skeleton",
-            Some(EntityDistance::from_delta(0.0, 50.0, 0.0)),
-            None
-        ));
-        assert!(!pred.matches(
-            "minecraft:skeleton",
-            Some(EntityDistance::from_delta(49.0, 0.0, 0.0)),
-            None
-        ));
-        assert!(!pred.matches("minecraft:skeleton", None, None));
-    }
-
-    #[test]
-    fn item_count_bounds_use_actual_stack_count() {
-        let cond = json!({"item": {"items": "minecraft:stone", "count": {"min": 2}}});
-        assert!(!matches_placed_block_condition(
-            &cond,
-            "minecraft:stone",
-            Some("minecraft:stone"),
-            1,
-            &[]
-        ));
-        assert!(matches_placed_block_condition(
-            &cond,
-            "minecraft:stone",
-            Some("minecraft:stone"),
-            2,
-            &[]
-        ));
-        let consume = json!({"items": "minecraft:stone", "count": {"min": 2}});
-        assert!(!matches_item_condition(&consume, "minecraft:stone", 1));
-        assert!(matches_item_condition(&consume, "minecraft:stone", 2));
-    }
-
-    #[test]
-    fn bred_animals_matches_each_role_against_its_own_entity() {
-        let pred = BredAnimalsPredicate::from_value(&json!({
-            "parent": {"minecraft:entity_type": "minecraft:cow"},
-            "partner": {"minecraft:entity_type": "minecraft:sheep"},
-            "child": {"minecraft:entity_type": "minecraft:cow"}
-        }));
-
-        // Each role is checked against its own entity.
-        assert!(pred.matches("minecraft:cow", "minecraft:sheep", Some("minecraft:cow")));
-        // Parent and partner predicates are symmetric.
-        assert!(pred.matches("minecraft:sheep", "minecraft:cow", Some("minecraft:cow")));
-        // A wrong child type fails even when both parents match.
-        assert!(!pred.matches("minecraft:cow", "minecraft:sheep", Some("minecraft:sheep")));
-        // A present child predicate requires a child to exist.
-        assert!(!pred.matches("minecraft:cow", "minecraft:sheep", None));
-        // Both parents must match; the old OR-based check returned true here.
-        assert!(!pred.matches("minecraft:cow", "minecraft:pig", Some("minecraft:cow")));
-
-        // No role predicates matches anything.
-        assert!(BredAnimalsPredicate::default().matches("minecraft:cow", "minecraft:pig", None));
-    }
-
-    #[test]
-    fn fall_after_explosion_keeps_full_cause_predicate() {
-        let cond = CriterionConditions::parse(
-            "minecraft:fall_after_explosion",
-            r#"{"distance":{"y":{"min":2}},
-                "cause":{"condition":"minecraft:entity_properties","entity":"this",
-                  "predicate":{"type":"minecraft:wind_charge",
-                    "flags":{"is_baby":true},
-                    "distance":{"horizontal":{"min":3}}}}}"#,
-        );
-        let CriterionConditions::FallAfterExplosion {
-            distance,
-            cause_entity: Some(cause),
-        } = &cond
-        else {
-            panic!("expected FallAfterExplosion with a cause predicate");
-        };
-        assert!(
-            distance
-                .as_ref()
-                .is_some_and(|d| d.matches((0.0, 3.0, 0.0)))
-        );
-        // The whole cause predicate is kept, not just its entity type string.
-        assert_eq!(cause.is_baby, Some(true));
-        let delta = EntityDistance::from_delta(4.0, 0.0, 0.0);
-        assert!(cause.matches("minecraft:wind_charge", Some(delta), Some(true)));
-        // The baby flag and horizontal distance are both enforced.
-        assert!(!cause.matches("minecraft:wind_charge", Some(delta), Some(false)));
-        assert!(!cause.matches(
-            "minecraft:wind_charge",
-            Some(EntityDistance::from_delta(2.0, 0.0, 0.0)),
-            Some(true)
-        ));
-        assert!(!cause.matches("minecraft:creeper", Some(delta), Some(true)));
-    }
-
-    #[test]
-    fn entity_effects_and_equipment_are_enforced() {
-        let pred = EntityPredicate::from_value(&json!({
-            "effects": {"minecraft:speed": {"amplifier": {"min": 1}}},
-            "equipment": {"head": {"items": "minecraft:leather_helmet"}}
-        }));
-        let state = EntityState {
-            distance: None,
-            is_baby: None,
-            effects: vec![active(&StatusEffect::SPEED)],
-            equipment: vec![("head".to_string(), "minecraft:leather_helmet".to_string())],
-            stepping_block: None,
-            vehicle_type: None,
-            passenger_types: Vec::new(),
-            looking_at_type: None,
-            nbt: None,
-        };
-        assert!(!pred.matches_entity("minecraft:cow", &state));
-        let mut amplified = state;
-        if let Some(effect) = amplified.effects.first_mut() {
-            effect.amplifier = 1;
-        }
-        assert!(pred.matches_entity("minecraft:cow", &amplified));
-        let mut wrong_head = amplified.clone();
-        wrong_head.equipment = vec![("head".to_string(), "minecraft:diamond_helmet".to_string())];
-        assert!(!pred.matches_entity("minecraft:cow", &wrong_head));
-    }
-
-    #[test]
-    fn entity_vehicle_predicate_is_enforced() {
-        let pred = EntityPredicate::from_value(&json!({
-            "vehicle": {"type": "minecraft:boat"}
-        }));
-        let mut state = EntityState::default();
-        // Vanilla VehiclePredicate.matches returns false when the entity has no vehicle.
-        assert!(!pred.matches_entity("minecraft:player", &state));
-        state.vehicle_type = Some("minecraft:boat".to_string());
-        assert!(pred.matches_entity("minecraft:player", &state));
-        state.vehicle_type = Some("minecraft:minecart".to_string());
-        assert!(!pred.matches_entity("minecraft:player", &state));
-    }
-
-    #[test]
-    fn entity_passenger_predicate_is_enforced() {
-        let pred = EntityPredicate::from_value(&json!({
-            "vehicle": {"passenger": {"type": "minecraft:goat"}}
-        }));
-        let mut state = EntityState::default();
-        // Vanilla PassengerPredicate.matches fails when there is no passenger.
-        assert!(!pred.matches_entity("minecraft:boat", &state));
-        state.passenger_types.push("minecraft:pig".to_string());
-        assert!(!pred.matches_entity("minecraft:boat", &state));
-        state.passenger_types.push("minecraft:goat".to_string());
-        assert!(pred.matches_entity("minecraft:boat", &state));
-    }
-
-    #[test]
-    fn entity_feet_item_predicate_is_enforced() {
-        let pred = EntityPredicate::from_value(&json!({
-            "equipment": {"feet": {"items": "minecraft:diamond_boots"}}
-        }));
-        // equipment predicate already covers feet via the `equipment` list; the
-        // `feet_item` shorthand is parsed from the same field.
-        let state = EntityState {
-            distance: None,
-            is_baby: None,
-            effects: Vec::new(),
-            equipment: vec![("feet".to_string(), "minecraft:diamond_boots".to_string())],
-            stepping_block: None,
-            vehicle_type: None,
-            passenger_types: Vec::new(),
-            looking_at_type: None,
-            nbt: None,
-        };
-        assert!(pred.matches_entity("minecraft:player", &state));
-    }
-
-    #[test]
-    fn entity_nbt_predicate_partially_matches_entity_nbt() {
-        let pred = EntityPredicate::from_value(&json!({
-            "minecraft:nbt": "{Tags:[\"boss\"], Health:20.0f}"
-        }));
-        let mut nbt = NbtCompound::new();
-        nbt.put_string("id", "minecraft:zombie".to_string());
-        nbt.put_list(
-            "Tags",
-            vec![
-                NbtTag::String("boss".into()),
-                NbtTag::String("extra".into()),
-            ],
-        );
-        nbt.put("Health", 20.0f32);
-        let mut state = EntityState::default();
-        assert!(!pred.matches_entity("minecraft:zombie", &state));
-        state.nbt = Some(nbt.clone());
-        assert!(pred.matches_entity("minecraft:zombie", &state));
-        nbt.put("Health", 19.0f32);
-        state.nbt = Some(nbt);
-        assert!(!pred.matches_entity("minecraft:zombie", &state));
-    }
-
-    #[test]
-    fn entity_slots_predicate_checks_equipment_ranges() {
-        let pred = EntityPredicate::from_value(&json!({
-            "minecraft:slots": {"armor.feet": {"items": "minecraft:diamond_boots"}}
-        }));
-        let mut state = EntityState::default();
-        assert!(!pred.matches_entity("minecraft:zombie", &state));
-        state.equipment = vec![("feet".to_string(), "minecraft:diamond_boots".to_string())];
-        assert!(pred.matches_entity("minecraft:zombie", &state));
-        state.equipment = vec![("head".to_string(), "minecraft:diamond_boots".to_string())];
-        assert!(!pred.matches_entity("minecraft:zombie", &state));
-    }
-
-    #[test]
-    fn variant_taming_advancements_require_matching_entity_components() {
-        // Whole Pack and A Complete Catalogue must not be granted by taming a horse:
-        // every criterion carries the wolf/cat variant as an entity data component.
-        for (advancement, component) in [
-            (Advancement::HUSBANDRY_WHOLE_PACK, "minecraft:wolf/variant"),
-            (
-                Advancement::HUSBANDRY_COMPLETE_CATALOGUE,
-                "minecraft:cat/variant",
-            ),
-        ] {
-            for def in advancement.criteria_definitions {
-                let CriterionConditions::TameAnimal(pred) =
-                    CriterionConditions::from(def.conditions)
-                else {
-                    panic!("expected a TameAnimal criterion");
-                };
-                // A horse has no variant component, so it must satisfy no criterion.
-                assert!(
-                    !pred.matches_components(&[]),
-                    "taming a horse must not satisfy {}",
-                    def.name
-                );
-                // The named variant, when carried by the entity, must satisfy the criterion.
-                let (name, value) = pred
-                    .components
-                    .first()
-                    .unwrap_or_else(|| panic!("{} must require a variant", def.name));
-                assert_eq!(name.as_str(), component);
-                let expected = [((*name).clone(), (*value).clone())];
-                assert!(
-                    pred.matches_components(&expected),
-                    "{} must match its variant",
-                    def.name
-                );
-                // A different variant must not satisfy it.
-                let other = [((*name).clone(), "minecraft:__other__".to_string())];
-                assert!(!pred.matches_components(&other));
-            }
+            _ => panic!("Expected PlayerInteractedWithEntity variant"),
         }
     }
 }

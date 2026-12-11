@@ -39,99 +39,6 @@ pub struct CParticle<'a> {
     pub data: &'a [u8],
 }
 
-/// The payload that follows the particle ID for particle types whose vanilla
-/// `ParticleOptions` is not a plain `SimpleParticleType`.
-///
-/// The particle ID is taken from [`Self::particle`] rather than passed
-/// alongside, so a payload can never be paired with the wrong particle.
-/// Particles that take no options are spawned through [`CParticle`] directly
-/// with an empty `data`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ParticleOptions {
-    /// `minecraft:trail`, vanilla's `TrailParticleOption`.
-    Trail {
-        /// The position the trail travels towards.
-        target: Vector3<f64>,
-        /// The trail color, encoded as `0xRRGGBB`. The top bits are ignored.
-        color: i32,
-        /// Life time in ticks.
-        duration: i32,
-    },
-    /// `minecraft:effect`, vanilla's `SpellParticleOption`: the potion colour
-    /// (encoded as `0xRRGGBB`, `-1` for the default white) and the swirl power.
-    Spell {
-        /// The particle colour, encoded as `0xRRGGBB`. `-1` renders white.
-        color: i32,
-        /// The swirl power, vanilla `SpellParticleOption.create(type, color, 1.0)`.
-        power: f32,
-    },
-}
-
-impl ParticleOptions {
-    /// The particle this payload belongs to.
-    #[must_use]
-    pub const fn particle(&self) -> pumpkin_data::particle::Particle {
-        match self {
-            Self::Trail { .. } => pumpkin_data::particle::Particle::Trail,
-            Self::Spell { .. } => pumpkin_data::particle::Particle::Effect,
-        }
-    }
-
-    /// Whether `version` still has this particle under an ID of its own.
-    ///
-    /// On older versions the ID remap folds the particle
-    /// onto an unrelated one that reads a different payload — `trail` becomes
-    /// `entity_effect`, for instance — so no byte string we could write would be
-    /// read correctly and the packet has to be dropped instead.
-    #[must_use]
-    pub fn is_supported_by(&self, version: JavaMinecraftVersion) -> bool {
-        match self {
-            Self::Trail { .. } => version >= JavaMinecraftVersion::V_1_21_2,
-            // Vanilla replaced the plain `entity_effect` type with
-            // `SpellParticleOption` in 1.21.4.
-            Self::Spell { .. } => version >= JavaMinecraftVersion::V_1_21_4,
-        }
-    }
-
-    /// Writes the payload that follows the particle ID.
-    pub fn write(&self, write: impl Write) -> Result<(), WritingError> {
-        let mut write = write;
-        match *self {
-            Self::Trail {
-                target,
-                color,
-                duration,
-            } => {
-                write.write_f64_be(target.x)?;
-                write.write_f64_be(target.y)?;
-                write.write_f64_be(target.z)?;
-                write.write_i32_be(color)?;
-                write.write_var_int(&VarInt(duration))
-            }
-            Self::Spell { color, power } => {
-                // Vanilla `SpellParticleOption.STREAM_CODEC`: INT colour, then FLOAT power.
-                write.write_i32_be(color)?;
-                write.write_f32_be(power)
-            }
-        }
-    }
-
-    /// The payload to send to a client on `version`, or `None` when that client
-    /// cannot read this particle and the packet must be dropped instead.
-    ///
-    /// See [`Self::is_supported_by`] for when that happens. `None` also covers a
-    /// write failure, which a `Vec` sink cannot actually produce.
-    #[must_use]
-    pub fn encode_for(&self, version: JavaMinecraftVersion) -> Option<Vec<u8>> {
-        if !self.is_supported_by(version) {
-            return None;
-        }
-        let mut payload = Vec::new();
-        self.write(&mut payload).ok()?;
-        Some(payload)
-    }
-}
-
 impl<'a> CParticle<'a> {
     #[expect(clippy::too_many_arguments)]
     #[must_use]
@@ -258,32 +165,6 @@ impl ClientPacket for CParticle<'_> {
     ) -> Result<(), WritingError> {
         let mut write = write;
 
-        // 26.x uses the modern `ClientboundLevelParticlesPacket.STREAM_CODEC`
-        // layout: particle options first, then the two flags, position, offsets,
-        // three per-axis speeds, count and the randomization type.
-        if *version >= JavaMinecraftVersion::V_26_1 {
-            write.write_var_int(&self.particle_id)?;
-            write.write_slice(self.data)?;
-            // `force_spawn` is vanilla `overrideLimiter`, `important` is
-            // `alwaysShow`; the codec writes them in that order.
-            write.write_bool(self.force_spawn)?;
-            write.write_bool(self.important)?;
-            write.write_f64_be(self.position.x)?;
-            write.write_f64_be(self.position.y)?;
-            write.write_f64_be(self.position.z)?;
-            write.write_f32_be(self.offset.x)?;
-            write.write_f32_be(self.offset.y)?;
-            write.write_f32_be(self.offset.z)?;
-            // The vanilla command writes one max speed on each axis.
-            write.write_f32_be(self.max_speed)?;
-            write.write_f32_be(self.max_speed)?;
-            write.write_f32_be(self.max_speed)?;
-            write.write_var_int(&VarInt(self.particle_count))?;
-            // RandomizationType.DEFAULT encodes to id 0.
-            write.write_var_int(&VarInt(0))?;
-            return Ok(());
-        }
-
         if *version <= JavaMinecraftVersion::V_1_7_6 {
             let name = pumpkin_data::particle::Particle::from_id(self.particle_id.0 as u16)
                 .map_or("smoke", particle_name_for_v1_7);
@@ -294,6 +175,10 @@ impl ClientPacket for CParticle<'_> {
             } else {
                 write.write_i32_be(self.particle_id.0)?;
             }
+        } else if *version >= JavaMinecraftVersion::V_26_3 {
+            // The particle moved back to the front of the packet in 26.3
+            write.write_var_int(&self.particle_id)?;
+            write.write_slice(self.data)?;
         }
 
         if *version >= JavaMinecraftVersion::V_1_8 {
@@ -318,6 +203,15 @@ impl ClientPacket for CParticle<'_> {
         write.write_f32_be(self.offset.z)?;
 
         write.write_f32_be(self.max_speed)?;
+        if *version >= JavaMinecraftVersion::V_26_3 {
+            // Since 26.3 the speed is set per axis and the count is a var int, followed by the
+            // randomization type, 0 being the default one.
+            write.write_f32_be(self.max_speed)?;
+            write.write_f32_be(self.max_speed)?;
+            write.write_var_int(&VarInt(self.particle_count))?;
+            write.write_var_int(&VarInt(0))?;
+            return Ok(());
+        }
         write.write_i32_be(self.particle_count)?;
 
         if *version >= JavaMinecraftVersion::V_1_20_5 {
@@ -331,23 +225,6 @@ impl ClientPacket for CParticle<'_> {
 
 impl<'a> ServerPacket<'a> for CParticle<'a> {
     fn read(bytebuf: &mut &'a [u8], version: &JavaMinecraftVersion) -> Result<Self, ReadingError> {
-        if *version >= JavaMinecraftVersion::V_26_1 {
-            let particle_id = bytebuf.get_var_int()?;
-            // The payload length depends on the particle type, so keep the
-            // remaining bytes in `data` as the >= 1.20.5 path does.
-            let data = bytebuf.read_remaining_slice_borrowed(usize::MAX)?;
-            return Ok(Self {
-                force_spawn: false,
-                important: false,
-                position: Vector3::new(0.0, 0.0, 0.0),
-                offset: Vector3::new(0.0, 0.0, 0.0),
-                max_speed: 0.0,
-                particle_count: 0,
-                particle_id,
-                data,
-            });
-        }
-
         let (particle_id, important, force_spawn) = if *version <= JavaMinecraftVersion::V_1_7_6 {
             let name = bytebuf.get_str_bounded_borrowed(64)?;
             let id = particle_id_from_1_7_name(name);
@@ -362,7 +239,11 @@ impl<'a> ServerPacket<'a> for CParticle<'a> {
             (id, important, false)
         } else {
             let important = bytebuf.get_bool()?;
-            let force_spawn = *version >= JavaMinecraftVersion::V_1_21_4 && bytebuf.get_bool()?;
+            let force_spawn = if *version >= JavaMinecraftVersion::V_1_21_4 {
+                bytebuf.get_bool()?
+            } else {
+                false
+            };
             (VarInt(0), important, force_spawn)
         };
 
@@ -419,7 +300,7 @@ mod tests {
 
     use crate::{ClientPacket, VarInt};
 
-    use super::{CParticle, ParticleOptions};
+    use super::CParticle;
 
     #[test]
     fn particle_encoding_legacy_1_7_string() {
@@ -469,244 +350,6 @@ mod tests {
         assert_eq!(id, Particle::ExplosionEmitter as i32);
     }
 
-    /// `write_packet_data` writes the particle ID first for 26.x.
-    const PARTICLE_ID_OFFSET: usize = 0;
-
-    fn trail_options() -> ParticleOptions {
-        ParticleOptions::Trail {
-            target: Vector3::new(1.5, 2.25, -3.75),
-            color: 16_545_810,
-            duration: 23,
-        }
-    }
-
-    #[test]
-    fn spell_options_match_vanilla_stream_codec() {
-        let options = ParticleOptions::Spell {
-            color: -1,
-            power: 1.0,
-        };
-        let mut payload = Vec::new();
-        options.write(&mut payload).unwrap();
-
-        // Vanilla `SpellParticleOption.STREAM_CODEC`: INT colour, FLOAT power.
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&(-1i32).to_be_bytes());
-        expected.extend_from_slice(&1.0f32.to_be_bytes());
-
-        assert_eq!(payload, expected);
-        assert_eq!(
-            options.particle(),
-            Particle::Effect,
-            "the payload belongs to the effect particle"
-        );
-    }
-
-    fn trail_packet(options: &ParticleOptions) -> Vec<u8> {
-        let mut payload = Vec::new();
-        options.write(&mut payload).unwrap();
-        let packet = CParticle::new(
-            false,
-            false,
-            Vector3::new(0.0, 0.0, 0.0),
-            Vector3::new(0.0, 0.0, 0.0),
-            0.0,
-            1,
-            VarInt(options.particle() as i32),
-            &payload,
-        );
-        let mut bytes = Vec::new();
-        packet
-            .write_packet_data(&mut bytes, &JavaMinecraftVersion::V_26_2)
-            .unwrap();
-        bytes
-    }
-
-    #[test]
-    fn trail_options_match_vanilla_stream_codec() {
-        let mut payload = Vec::new();
-        trail_options().write(&mut payload).unwrap();
-
-        // Vanilla `TrailParticleOption.STREAM_CODEC`: Vec3, then INT, then VAR_INT.
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&1.5f64.to_be_bytes());
-        expected.extend_from_slice(&2.25f64.to_be_bytes());
-        expected.extend_from_slice(&(-3.75f64).to_be_bytes());
-        expected.extend_from_slice(&16_545_810i32.to_be_bytes());
-        expected.push(23);
-
-        assert_eq!(payload, expected);
-        assert_eq!(payload.len(), 29);
-    }
-
-    /// Decodes the packet the way `ClientboundLevelParticlesPacket` does and
-    /// checks the trail payload plus the fixed fields that follow it.
-    ///
-    /// Without the payload the client reads past the end of the buffer, which
-    /// is the disconnect reported in #3065.
-    #[test]
-    fn trail_packet_carries_a_complete_particle_option() {
-        use crate::ser::NetworkReadExt;
-
-        let options = trail_options();
-        let bytes = trail_packet(&options);
-
-        let mut tail = &bytes[PARTICLE_ID_OFFSET..];
-        assert_eq!(
-            VarInt::decode(&mut tail).unwrap(),
-            VarInt(Particle::Trail as i32)
-        );
-
-        let target = Vector3::new(
-            tail.get_f64_be().unwrap(),
-            tail.get_f64_be().unwrap(),
-            tail.get_f64_be().unwrap(),
-        );
-        let color = tail.get_i32_be().unwrap();
-        let duration = tail.get_var_int().unwrap();
-
-        assert_eq!(
-            options,
-            ParticleOptions::Trail {
-                target,
-                color,
-                duration: duration.0,
-            }
-        );
-
-        // The fixed fields follow the payload in the vanilla field order.
-        assert!(!tail.get_bool().unwrap()); // overrideLimiter
-        assert!(!tail.get_bool().unwrap()); // alwaysShow
-        for _ in 0..3 {
-            assert_eq!(tail.get_f64_be().unwrap(), 0.0); // position
-        }
-        for _ in 0..6 {
-            assert_eq!(tail.get_f32_be().unwrap(), 0.0); // offsets + three speeds
-        }
-        assert_eq!(tail.get_var_int().unwrap().0, 1); // count
-        assert_eq!(tail.get_var_int().unwrap().0, 0); // randomizationType
-        assert!(tail.is_empty(), "{} trailing bytes", tail.len());
-    }
-
-    /// A 26.x client must receive the particle option payload; without it the
-    /// client reads past the fixed fields and disconnects (#3065). Adding the
-    /// payload grows the packet by exactly its length.
-    ///
-    /// Measured through `serialize_packet`, the same call `Player` makes, so the
-    /// length includes the packet ID.
-    #[test]
-    fn trail_packet_no_longer_ends_at_the_particle_id() {
-        use crate::java::packet_encoder::serialize_packet;
-
-        let options = trail_options();
-        let mut payload = Vec::new();
-        options.write(&mut payload).unwrap();
-
-        let packet = |data: &[u8]| {
-            let packet = CParticle::new(
-                false,
-                false,
-                Vector3::new(0.0, 0.0, 0.0),
-                Vector3::new(0.0, 0.0, 0.0),
-                0.0,
-                1,
-                VarInt(options.particle() as i32),
-                data,
-            );
-            serialize_packet(&packet, &JavaMinecraftVersion::V_26_2)
-                .unwrap()
-                .len()
-        };
-
-        assert_eq!(packet(&[]), 54);
-        assert_eq!(packet(&payload), 54 + 29);
-    }
-
-    /// 26.3 shares the 26.2 `level_particles` layout: particle options first,
-    /// then two flags, position, offsets, three speeds, count and randomization.
-    /// Both versions must serialize identically (#4582).
-    #[test]
-    fn level_particles_encoding_matches_26_2_for_26_3() {
-        use crate::java::packet_encoder::serialize_packet;
-
-        let options = trail_options();
-        let mut payload = Vec::new();
-        options.write(&mut payload).unwrap();
-        let packet = CParticle::new(
-            false,
-            false,
-            Vector3::new(1.0, 2.0, 3.0),
-            Vector3::new(0.0, 0.0, 0.0),
-            0.0,
-            1,
-            VarInt(options.particle() as i32),
-            &payload,
-        );
-
-        assert_eq!(
-            serialize_packet(&packet, &JavaMinecraftVersion::V_26_3).unwrap(),
-            serialize_packet(&packet, &JavaMinecraftVersion::V_26_2).unwrap()
-        );
-    }
-
-    /// `encode_for` is the whole decision `Player::spawn_particle_with_options`
-    /// makes: which clients get a payload, and which get no packet at all.
-    #[test]
-    fn encode_for_yields_a_payload_only_where_the_particle_exists() {
-        let options = trail_options();
-        let mut written = Vec::new();
-        options.write(&mut written).unwrap();
-
-        for version in [
-            JavaMinecraftVersion::V_26_2,
-            JavaMinecraftVersion::V_1_21_4,
-            JavaMinecraftVersion::V_1_21_2,
-        ] {
-            assert_eq!(
-                options.encode_for(version).as_deref(),
-                Some(written.as_slice()),
-                "{version:?} should receive the full payload"
-            );
-        }
-
-        for version in [
-            JavaMinecraftVersion::V_1_21,
-            JavaMinecraftVersion::V_1_20_5,
-            JavaMinecraftVersion::V_1_8,
-        ] {
-            assert_eq!(
-                options.encode_for(version),
-                None,
-                "{version:?} should be sent no packet at all"
-            );
-        }
-    }
-
-    /// Below 1.21.2 the particle has no ID of its own, so those clients must be
-    /// skipped entirely.
-    #[test]
-    fn trail_options_are_gated_on_versions_that_have_the_particle() {
-        let options = trail_options();
-
-        for version in [
-            JavaMinecraftVersion::V_26_2,
-            JavaMinecraftVersion::V_1_21_11,
-            JavaMinecraftVersion::V_1_21_4,
-            JavaMinecraftVersion::V_1_21_2,
-        ] {
-            assert!(options.is_supported_by(version), "{version:?}");
-        }
-
-        for version in [
-            JavaMinecraftVersion::V_1_21,
-            JavaMinecraftVersion::V_1_20_5,
-            JavaMinecraftVersion::V_1_16,
-            JavaMinecraftVersion::V_1_8,
-        ] {
-            assert!(!options.is_supported_by(version), "{version:?}");
-        }
-    }
-
     #[test]
     fn particle_encoding_1_19_varint_id() {
         let packet = CParticle::new(
@@ -727,44 +370,5 @@ mod tests {
         let mut cursor = Cursor::new(bytes);
         let id = VarInt::decode(&mut cursor).unwrap();
         assert_eq!(id, VarInt(Particle::ExplosionEmitter as i32));
-    }
-
-    /// Byte-for-byte check of the decompiled 26.x
-    /// `ClientboundLevelParticlesPacket.STREAM_CODEC` field order.
-    #[test]
-    fn level_particles_26_x_matches_vanilla_field_order() {
-        let packet = CParticle::new(
-            true,  // force_spawn / overrideLimiter
-            false, // important / alwaysShow
-            Vector3::new(1.0, 2.0, 3.0),
-            Vector3::new(4.0, 5.0, 6.0),
-            7.0,
-            9,
-            VarInt(56),
-            &[0xAA, 0xBB],
-        );
-        let mut bytes = Vec::new();
-        packet
-            .write_packet_data(&mut bytes, &JavaMinecraftVersion::V_26_3)
-            .unwrap();
-
-        let mut expected = Vec::new();
-        expected.push(56); // particle id VAR_INT
-        expected.extend_from_slice(&[0xAA, 0xBB]); // particle payload
-        expected.push(1); // overrideLimiter = true
-        expected.push(0); // alwaysShow = false
-        expected.extend_from_slice(&1.0f64.to_be_bytes());
-        expected.extend_from_slice(&2.0f64.to_be_bytes());
-        expected.extend_from_slice(&3.0f64.to_be_bytes());
-        expected.extend_from_slice(&4.0f32.to_be_bytes());
-        expected.extend_from_slice(&5.0f32.to_be_bytes());
-        expected.extend_from_slice(&6.0f32.to_be_bytes());
-        expected.extend_from_slice(&7.0f32.to_be_bytes());
-        expected.extend_from_slice(&7.0f32.to_be_bytes());
-        expected.extend_from_slice(&7.0f32.to_be_bytes());
-        expected.push(9); // count VAR_INT
-        expected.push(0); // RandomizationType.DEFAULT id
-
-        assert_eq!(bytes, expected);
     }
 }

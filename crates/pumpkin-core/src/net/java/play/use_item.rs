@@ -29,17 +29,13 @@ impl JavaClient {
                 player.clone(),
                 item_in_hand.item.registry_key.to_string(),
             );
-        server
-            .plugin_manager
-            .fire_blocking(server, &mut consume_event);
+        consume_event = server.plugin_manager.fire_blocking(server, consume_event);
         if consume_event.cancelled {
             return;
         }
 
-        // Vanilla `ServerGamePacketListenerImpl.handleUseItem` never awards ITEM_USED;
-        // each item or component awards it once in its own use path (item behaviours,
-        // `Consumable.onConsume` and `Equippable.swapAndEquip`). Awarding generically
-        // here double-counts every item that already self-awards.
+        let (item_id, _item) = (item_in_hand.item.id, item_in_hand.item);
+        player.increment_stat(StatisticCategory::Used, item_id as i32, 1);
 
         let hit = player.world().clip(&pumpkin_world::clip::ClipContext::new(
             player.eye_position(),
@@ -52,7 +48,14 @@ impl JavaClient {
         ));
 
         let event = if hit.is_miss {
-            PlayerInteractEvent::new(player, InteractAction::RightClickAir, &Block::AIR, None)
+            PlayerInteractEvent::new(
+                player,
+                InteractAction::RightClickAir,
+                &Block::AIR,
+                None,
+                None,
+                hand,
+            )
         } else {
             let hit_pos = hit.block_pos;
             PlayerInteractEvent::new(
@@ -60,9 +63,11 @@ impl JavaClient {
                 InteractAction::RightClickBlock,
                 player.world().get_block(&hit_pos),
                 Some(hit_pos),
+                Some(hit.direction),
+                hand,
             )
         };
-        let stack_for_use = item_in_hand.clone();
+        let (item_for_use, stack_for_use) = (item_in_hand.item, item_in_hand.clone());
         let (use_yaw, use_pitch) = if self.version.load() >= JavaMinecraftVersion::V_1_21 {
             (use_item.yaw, use_item.pitch)
         } else {
@@ -70,21 +75,17 @@ impl JavaClient {
         };
         Self::prepare_hand_item_for_use(player, hand, &mut item_in_hand);
 
+        if !Self::should_continue_use_after_fish_event(server, player, hand, item_for_use) {
+            return;
+        }
+
         send_cancellable_blocking! {{
             server;
             event;
             'after: {
-                let result = server
+                server
                     .item_registry
                     .on_use_with_rotation(&stack_for_use, player, use_yaw, use_pitch, hand);
-                // Vanilla `handleUseItem` swings only on `Success.shouldSwing()`: CONSUME
-                // has swing source NONE, and FAIL/PASS are not successes.
-                if matches!(
-                    result,
-                    BlockActionResult::Success | BlockActionResult::SuccessServer
-                ) {
-                    player.swing_hand(hand, true);
-                }
             }
         }}
     }
@@ -128,7 +129,9 @@ impl JavaClient {
                     && (equippable.slot.slot_type()
                         == pumpkin_data::data_component_impl::EquipmentType::HumanoidArmor
                         || matches!(equippable.slot, EquipmentSlot::OffHand(_)))
-                    && equippable.can_be_equipped_by(player.get_entity().entity_type)
+                    && equippable.allowed_entities.as_ref().is_none_or(|allowed| {
+                        allowed.contains(&pumpkin_data::entity::EntityType::PLAYER)
+                    })
             })
             .map(|equippable| equippable.slot.clone());
         if let Some(slot) = equipment_slot {
@@ -165,8 +168,6 @@ impl JavaClient {
                 swapped_to_eq
             };
 
-            // Vanilla `Equippable.swapAndEquip` awards ITEM_USED to the newly equipped item.
-            player.increment_stat(StatisticCategory::Used, i32::from(equipped.item.id), 1);
             player.enqueue_equipment_change(&slot, &equipped);
             inventory
                 .entity_equipment
@@ -180,5 +181,29 @@ impl JavaClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .send_content_updates();
         }
+    }
+
+    fn should_continue_use_after_fish_event(
+        server: &Arc<Server>,
+        player: &Arc<Player>,
+        hand: Hand,
+        item_for_use: &Item,
+    ) -> bool {
+        if item_for_use.id != Item::FISHING_ROD.id {
+            return true;
+        }
+
+        // TODO: Apply fishing rod durability on retrieval based on catch type.
+        let mut fish_event = PlayerFishEvent::new(
+            player.clone(),
+            None,
+            uuid::Uuid::nil(),
+            String::new(),
+            PlayerFishState::Fishing,
+            hand,
+            0,
+        );
+        fish_event = server.plugin_manager.fire_blocking(server, fish_event);
+        !fish_event.cancelled
     }
 }

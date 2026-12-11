@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_nbt::compound::NbtCompound;
@@ -16,12 +17,13 @@ use crate::entity::ai::goal::zombie_attack::ZombieAttackGoal;
 use crate::entity::ai::pathfinder::node::PathType;
 use crate::entity::ai::util::goal_utils;
 use crate::entity::attributes::{Modifier, ModifierOperation};
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
     ai::behavior::neutral::apply_targets,
     mob::{
         Mob, MobEntity,
-        equipment::{PiglinFamily, RegionalDifficulty, piglin_family_spawn_weapon},
+        equipment::RegionalDifficulty,
         neutral::{NeutralData, NeutralMob},
         spawn::{EntitySpawnReason, SpawnGroupData},
         zombie::ZombieEntityBase,
@@ -36,6 +38,7 @@ const SPEED_MODIFIER_ATTACKING: f64 = 0.05;
 const FIRST_ANGER_SOUND_DELAY: std::ops::RangeInclusive<i32> = 0..=20;
 const ALERT_INTERVAL: std::ops::RangeInclusive<i32> = 80..=120;
 const LAVA_MALUS: f32 = 8.0;
+const GOLDEN_SPEAR_ODDS: i32 = 20;
 
 pub struct ZombifiedPiglinEntity {
     entity: Arc<ZombieEntityBase>,
@@ -46,7 +49,7 @@ pub struct ZombifiedPiglinEntity {
 
 impl ZombifiedPiglinEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let entity = ZombieEntityBase::with_behaviour_goals(entity, true, add_behaviour_goals);
+        let entity = ZombieEntityBase::with_behaviour_goals(entity, add_behaviour_goals);
         entity
             .mob_entity
             .navigator
@@ -143,7 +146,7 @@ impl NeutralMob for ZombifiedPiglinEntity {
         };
         let mut event =
             PigZombieAngerEvent::new(entity.entity_id, Some(target.get_entity().entity_id), ticks);
-        server.plugin_manager.fire_blocking(&server, &mut event);
+        event = server.plugin_manager.fire_blocking(&server, event);
         (!event.cancelled).then_some(event.new_anger)
     }
 
@@ -179,9 +182,9 @@ impl Mob for ZombifiedPiglinEntity {
         self.is_angry_at(player, &self.get_entity().world.load())
     }
 
-    fn check_spawn_obstruction(&self, world: &World) -> bool {
-        world.is_unobstructed(self.get_entity())
-            && !world.contains_any_liquid(self.get_entity().bounding_box.load())
+    fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
+        level.world().is_unobstructed(self.get_entity())
+            && !level.contains_any_liquid(self.get_entity().bounding_box.load())
     }
 
     fn finalize_spawn(
@@ -200,15 +203,13 @@ impl Mob for ZombifiedPiglinEntity {
 
     fn populate_default_equipment_slots(
         &self,
-        world: &Arc<World>,
+        _world: &Arc<World>,
         _difficulty: &RegionalDifficulty,
     ) {
-        let weapon = {
-            let mut rng = world
-                .loot_random
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            piglin_family_spawn_weapon(PiglinFamily::Zombified, &mut *rng)
+        let weapon = if rand::random_range(0..GOLDEN_SPEAR_ODDS) == 0 {
+            &Item::GOLDEN_SPEAR
+        } else {
+            &Item::GOLDEN_SWORD
         };
         self.get_mob_entity()
             .living_entity

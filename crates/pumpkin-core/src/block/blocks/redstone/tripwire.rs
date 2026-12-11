@@ -3,7 +3,6 @@ use std::sync::Arc;
 use pumpkin_data::item::Item;
 use pumpkin_data::{Block, BlockDirection, BlockStateId, block_properties::HorizontalFacing};
 use pumpkin_macros::pumpkin_block;
-use pumpkin_util::GameMode;
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 
@@ -106,12 +105,7 @@ impl BlockBehaviour for TripwireBlock {
                 pumpkin_data::game_event::GameEvent::Shear.name(),
                 args.position.to_centered_f64(),
             );
-            if !matches!(
-                args.player.gamemode.load(),
-                GameMode::Creative | GameMode::Spectator
-            ) {
-                args.player.damage_held_item(1);
-            }
+            // TODO: Deduct 1 durability from held shears (skip in Creative mode).
         }
     }
 
@@ -216,36 +210,5 @@ impl TripwireBlock {
         } else {
             block == &Block::TRIPWIRE
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_connect_to_matches_vanilla() {
-        // Vanilla TripWireBlock.shouldConnectTo: hook faces the neighbour, or any tripwire.
-        let tripwire = TripwireProperties::default(&Block::TRIPWIRE).to_state_id(&Block::TRIPWIRE);
-        assert!(TripwireBlock::should_connect_to(
-            tripwire,
-            BlockDirection::North
-        ));
-        assert!(!TripwireBlock::should_connect_to(
-            Block::AIR.default_state.id,
-            BlockDirection::North
-        ));
-
-        let mut hook = TripwireHookProperties::default(&Block::TRIPWIRE_HOOK);
-        hook.facing = HorizontalFacing::North;
-        let hook_state = hook.to_state_id(&Block::TRIPWIRE_HOOK);
-        assert!(TripwireBlock::should_connect_to(
-            hook_state,
-            BlockDirection::South
-        ));
-        assert!(!TripwireBlock::should_connect_to(
-            hook_state,
-            BlockDirection::North
-        ));
     }
 }

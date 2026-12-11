@@ -7,7 +7,7 @@ use pumpkin_data::{
     entity::EntityType,
 };
 use pumpkin_macros::pumpkin_block;
-use pumpkin_util::{Difficulty, math::vector3::Vector3};
+use pumpkin_util::{Difficulty, GameMode, math::vector3::Vector3};
 use rand::RngExt;
 use uuid::Uuid;
 
@@ -16,8 +16,8 @@ use crate::{
         BlockBehaviour, GetStateForNeighborUpdateArgs, OnEntityCollisionArgs, OnStateReplacedArgs,
         RandomTickArgs,
     },
-    entity::{EntityBase, mob::spawn::finalize_spawn, r#type::from_type},
-    world::World,
+    entity::{EntityBase, r#type::from_type},
+    world::{World, portal::nether::NetherPortal},
 };
 
 #[pumpkin_block("minecraft:nether_portal")]
@@ -30,22 +30,14 @@ impl NetherPortalBlock {
         let entity_type = entity.get_entity().entity_type;
         let level_info = world.level_info.load();
         match entity_type.id {
-            id if id == EntityType::PLAYER.id => {
-                (world.get_player_by_id(entity.get_entity().entity_id)).map_or(80, |player| {
-                    // Vanilla `NetherPortalBlock#getPortalTime` keys on `abilities.invulnerable`,
-                    // which spectators also set, not on the creative gamemode.
-                    let invulnerable = player
-                        .abilities
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .invulnerable;
-                    if invulnerable {
-                        level_info.game_rules.players_nether_portal_creative_delay as u32
-                    } else {
-                        level_info.game_rules.players_nether_portal_default_delay as u32
-                    }
-                })
-            }
+            id if id == EntityType::PLAYER.id => (world
+                .get_player_by_id(entity.get_entity().entity_id))
+            .map_or(80, |player| match player.gamemode.load() {
+                GameMode::Creative => {
+                    level_info.game_rules.players_nether_portal_creative_delay as u32
+                }
+                _ => level_info.game_rules.players_nether_portal_default_delay as u32,
+            }),
             _ => 0,
         }
     }
@@ -66,20 +58,16 @@ impl BlockBehaviour for NetherPortalBlock {
         // Vanilla logic: keep portal if direction is horizontal AND different from portal axis
         let is_horizontal_and_different =
             args.direction.is_horizontal() && direction_axis != state_axis_full;
-        // Vanilla keeps the portal block only when the neighbour is another portal block or
-        // the obsidian frame. Anything else in the portal plane (water flowing on it, a block
-        // placed next to it) destroys it, which is how water turns a portal off.
-        let neighbor_block = Block::from_state_id(args.neighbor_state_id);
         if is_horizontal_and_different
-            || neighbor_block == &Block::NETHER_PORTAL
-            || neighbor_block == &Block::OBSIDIAN
+            || args.neighbor_state_id == args.state_id
+            || NetherPortal::get_on_axis(args.world, args.position, state_axis)
+                .is_some_and(|e| e.was_already_valid())
         {
             return args.state_id;
         }
         Block::AIR.default_state.id
     }
 
-    /// Spawns a zombified piglin near the portal on vanilla's random tick chance.
     fn random_tick(&self, args: RandomTickArgs<'_>) {
         let level_info = args.world.level_info.load();
         let difficulty = level_info.difficulty;
@@ -125,13 +113,6 @@ impl BlockBehaviour for NetherPortalBlock {
                 args.world,
                 Uuid::new_v4(),
             );
-            // Vanilla spawns it through `EntityType.spawn`, which finalizes the spawn.
-            finalize_spawn(
-                &mob,
-                args.world,
-                crate::entity::mob::spawn::EntitySpawnReason::Structure,
-                None,
-            );
             mob.get_entity()
                 .portal_cooldown
                 .store(300, Ordering::Relaxed);
@@ -139,22 +120,13 @@ impl BlockBehaviour for NetherPortalBlock {
         }
     }
 
-    /// Teleports a colliding entity between the Overworld and the Nether; does nothing when the
-    /// Nether is disabled.
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
-        if !args.server.basic_config.allow_nether {
-            return;
-        }
-
-        let target_dimension =
+        let target_world =
             if args.world.dimension.minecraft_name == Dimension::THE_NETHER.minecraft_name {
-                &Dimension::OVERWORLD
+                args.server.get_world_from_dimension(&Dimension::OVERWORLD)
             } else {
-                &Dimension::THE_NETHER
+                args.server.get_world_from_dimension(&Dimension::THE_NETHER)
             };
-        let Some(target_world) = args.server.get_world_from_dimension(target_dimension) else {
-            return;
-        };
 
         if Arc::ptr_eq(&target_world, args.world) {
             return;
@@ -167,7 +139,7 @@ impl BlockBehaviour for NetherPortalBlock {
         );
         args.entity
             .get_entity()
-            .try_use_portal(target_world, *args.position);
+            .try_use_portal(args.entity, target_world, *args.position);
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {

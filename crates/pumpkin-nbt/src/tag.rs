@@ -485,9 +485,7 @@ impl NbtTag {
         }
     }
 
-    /// Converts any numeric tag to an int the way `Codec.INT` reads NBT (`Number.intValue`).
-    ///
-    /// Floating-point values truncate toward zero, unlike `NumericTag.intValue`, which floors.
+    /// Converts any numeric tag to an int, `NumericTag.intValue`.
     #[must_use]
     #[expect(clippy::cast_possible_truncation)]
     pub fn as_numeric_int(&self) -> Option<i32> {
@@ -496,23 +494,8 @@ impl NbtTag {
             Self::Short(short) => Some(short.into()),
             Self::Int(int) => Some(int),
             Self::Long(long) => Some(long as i32),
-            Self::Float(float) => Some(float as i32),
-            Self::Double(double) => Some(double as i32),
-            _ => None,
-        }
-    }
-
-    /// Converts any numeric tag to a float, `NumericTag.floatValue`.
-    #[must_use]
-    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    pub fn as_numeric_float(&self) -> Option<f32> {
-        match *self {
-            Self::Byte(byte) => Some(byte.into()),
-            Self::Short(short) => Some(short.into()),
-            Self::Int(int) => Some(int as f32),
-            Self::Long(long) => Some(long as f32),
-            Self::Float(float) => Some(float),
-            Self::Double(double) => Some(double as f32),
+            Self::Float(float) => Some(float.floor() as i32),
+            Self::Double(double) => Some(double.floor() as i32),
             _ => None,
         }
     }
@@ -528,6 +511,21 @@ impl NbtTag {
             Self::Long(long) => Some(long as f64),
             Self::Float(float) => Some(float.into()),
             Self::Double(double) => Some(double),
+            _ => None,
+        }
+    }
+
+    /// Converts any numeric tag to a float, `NumericTag.floatValue`.
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn as_numeric_float(&self) -> Option<f32> {
+        match *self {
+            Self::Byte(byte) => Some(byte.into()),
+            Self::Short(short) => Some(short.into()),
+            Self::Int(int) => Some(int as f32),
+            Self::Long(long) => Some(long as f32),
+            Self::Float(float) => Some(float),
+            Self::Double(double) => Some(double as f32),
             _ => None,
         }
     }

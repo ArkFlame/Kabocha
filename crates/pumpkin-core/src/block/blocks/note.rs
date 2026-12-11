@@ -33,11 +33,11 @@ impl NoteBlock {
         if !is_base_block(props.instrument) || world.get_block_state(&pos.up()).is_air() {
             let mut event = crate::plugin::api::events::block::note_play::NotePlayEvent::new(
                 *pos,
-                props.instrument.to_value().to_owned(),
+                format!("{:?}", props.instrument),
                 props.note,
             );
             if let Some(server) = world.server.upgrade() {
-                server.plugin_manager.fire_blocking(&server, &mut event);
+                event = server.plugin_manager.fire_blocking(&server, event);
             }
             if event.cancelled {
                 return;
@@ -179,24 +179,28 @@ impl BlockBehaviour for NoteBlock {
             let Some(sound_name) = custom_sound else {
                 return false;
             };
-            // Vanilla wraps the id in SoundEvent.createVariableRangeEvent: no fixed range in the
-            // packet, the audible radius still scales with volume.
-            args.world.play_custom_sound(
-                &sound_name,
+            let sound_event = pumpkin_data::data_component_impl::IdOr::Value(
+                pumpkin_data::data_component_impl::SoundEvent {
+                    sound_name,
+                    range: None,
+                },
+            );
+            args.world.play_sound_event_fine(
+                &sound_event,
                 SoundCategory::Records,
                 &args.position.to_centered_f64(),
                 3.0,
                 pitch,
             );
-        } else {
-            args.world.play_sound_raw(
-                convert_instrument_to_sound(instrument) as u16,
-                SoundCategory::Records,
-                &args.position.to_centered_f64(),
-                3.0,
-                pitch,
-            );
+            return true;
         }
+        args.world.play_sound_raw(
+            convert_instrument_to_sound(instrument) as u16,
+            SoundCategory::Records,
+            &args.position.to_centered_f64(),
+            3.0,
+            pitch,
+        );
         true
     }
 

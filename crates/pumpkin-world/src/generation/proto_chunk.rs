@@ -37,9 +37,8 @@ use super::{
 use crate::biome::BiomeSupplier;
 use crate::chunk::format::LightContainer;
 use crate::chunk::palette::BlockPalette;
-use crate::chunk::{ChunkData, ChunkHeightmapType, ChunkLight};
+use crate::chunk::{ChunkData, ChunkHeightmapType, ChunkHeightmaps, ChunkLight, ChunkSections};
 use crate::chunk_system::{StagedChunkEnum, generation_cache::SurfaceBiomeNeighborhood};
-use crate::generation::generator::flat::{FlatFeature, FlatGenerator};
 use crate::generation::height_limit::HeightLimitView;
 use crate::generation::noise::aquifer_sampler::{FluidLevel, FluidLevelSamplerImpl};
 use crate::generation::noise::perlin::DoublePerlinNoiseSampler;
@@ -56,6 +55,7 @@ use crate::generation::structure::structures::{
     StructureGeneratorContext, StructureInstance, StructurePiecesCollector, create_chunk_random,
 };
 use crate::generation::surface::rule::try_apply_material_rule;
+use crate::lighting::engine::{BlockLightProvider, SkyLightProvider, proto_light};
 use crate::lighting::section_flags::SectionMask;
 use crate::{
     chunk::CHUNK_AREA,
@@ -78,7 +78,9 @@ pub trait GenerationCache: HeightLimitView + BlockAccessor {
     fn try_get_proto_chunk(&self, chunk_x: i32, chunk_z: i32) -> Option<&ProtoChunk>;
 
     fn get_block_state(&self, pos: &Vector3<i32>) -> BlockStateId;
-    fn get_fluid_and_fluid_state(&self, position: &Vector3<i32>) -> (Fluid, FluidState);
+    fn get_fluid_and_fluid_state(&self, position: &Vector3<i32>) -> (&'static Fluid, FluidState);
+    fn get_sky_light_level(&self, pos: &BlockPos) -> u8;
+    fn get_block_light_level(&self, pos: &BlockPos) -> u8;
     fn set_block_state(&mut self, pos: &Vector3<i32>, block_state: &BlockState);
     fn add_block_entity(&mut self, pos: &Vector3<i32>, nbt: NbtCompound);
     fn top_motion_blocking_block_height_exclusive(&self, x: i32, z: i32) -> i32;
@@ -101,10 +103,6 @@ pub trait GenerationCache: HeightLimitView + BlockAccessor {
     ) -> Option<&crate::generation::blender::blending_data::BlendingData>;
     fn get_sea_level(&self) -> i32 {
         self.get_center_chunk().get_sea_level()
-    }
-    /// World seed for seed-derived features; 0 for caches without a seed.
-    fn world_seed(&self) -> u64 {
-        0
     }
 }
 
@@ -145,8 +143,6 @@ pub struct ProtoChunk {
     pub z: i32,
     pub default_block: &'static BlockState,
     biome_mixer_seed: i64,
-    /// World seed for seed-derived features (End spikes); 0 for custom generators.
-    world_seed: u64,
     pub(crate) flat_block_map: Vec<BlockStateId>,
     /// Sections holding a light emitting block. Set as blocks are written and never cleared, so
     /// it can name a section that no longer emits, but never miss one that does.
@@ -169,26 +165,20 @@ pub struct ProtoChunk {
     pub stage: StagedChunkEnum,
     pub light: ChunkLight,
     pub blending_data: Option<crate::generation::blender::blending_data::BlendingData>,
-    pub(crate) vanilla_structures: Option<Box<NbtCompound>>,
     pub pending_block_entities: Vec<NbtCompound>,
-    pending_structure_entities: Vec<StructureEntity>,
+    pending_structure_entities: Vec<NbtCompound>,
+    pending_template_entities: Vec<(NbtCompound, bool)>,
     pub fluid_ticks: Vec<ScheduledTick<&'static Fluid>>,
     pub sky_light_height: u32,
     /// `PumpkinCustomData` carried through generation so a chunk that is loaded, demoted
     /// to a proto chunk and rebuilt does not silently lose it. Plugins own most of what
     /// lives in here; dropping it is data loss, not a recomputable cache miss.
     pub custom_data: NbtCompound,
+    /// Root tags Pumpkin does not model, carried for the same reason as `custom_data`.
+    pub preserved_tags: NbtCompound,
     pub(crate) surface_height_cache: FxHashMap<u64, i32>,
     pub(crate) aquifer_sampler:
         Option<Box<crate::generation::noise::aquifer_sampler::WorldAquiferSampler>>,
-}
-
-/// An entity a structure placed, spawned once its chunk is generated.
-pub struct StructureEntity {
-    pub nbt: NbtCompound,
-    /// Vanilla runs `finalizeSpawn` (reason `STRUCTURE`) on a mob spawned by a structure's
-    /// data marker or jigsaw piece, but not on one from a plain template.
-    pub finalize: bool,
 }
 
 pub struct TerrainCache {
@@ -266,12 +256,6 @@ impl ProtoChunk {
             super::generator::WorldGenerator::Custom(custom_gen) => custom_gen.biome_mixer_seed(),
         };
 
-        let world_seed = match generator {
-            super::generator::WorldGenerator::Noise(noise_gen) => noise_gen.random_config.seed,
-            super::generator::WorldGenerator::Flat(flat_gen) => flat_gen.seed,
-            super::generator::WorldGenerator::Custom(_) => 0,
-        };
-
         let default_heightmap = [(bottom_y as i16) - 1; CHUNK_AREA];
         let unprimed_wg_heightmap = [i16::MIN; CHUNK_AREA];
         Self {
@@ -279,7 +263,6 @@ impl ProtoChunk {
             z,
             default_block,
             biome_mixer_seed,
-            world_seed,
             flat_block_map: Vec::new(),
             emitter_sections: SectionMask::default(),
             flat_biome_map: vec![
@@ -312,19 +295,19 @@ impl ProtoChunk {
                     .collect(),
             },
             blending_data: None,
-            vanilla_structures: None,
             pending_block_entities: Vec::new(),
             pending_structure_entities: Vec::new(),
+            pending_template_entities: Vec::new(),
             fluid_ticks: Vec::new(),
             sky_light_height: 0,
             custom_data: NbtCompound::new(),
+            preserved_tags: NbtCompound::new(),
             surface_height_cache: FxHashMap::default(),
             aquifer_sampler: None,
         }
     }
 
     #[must_use]
-    #[expect(clippy::too_many_lines)]
     pub fn from_chunk_data(
         chunk_data: &ChunkData,
         generator: &super::generator::WorldGenerator,
@@ -347,8 +330,11 @@ impl ProtoChunk {
         crate::lighting::SkyLightHeightMigration::persist_locked(chunk_data, &mut custom_data);
         proto_chunk.custom_data = custom_data.clone();
         drop(custom_data);
-
-        proto_chunk.vanilla_structures = chunk_data.vanilla_structures().map(Box::new);
+        proto_chunk.preserved_tags = chunk_data
+            .preserved_tags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
 
         // Chunks loaded from disk carry their block entities in the chunk data.
         // Keep them so the world can create the block entities when the chunk
@@ -361,121 +347,16 @@ impl ProtoChunk {
             .cloned()
             .collect();
 
-        let section_data = &chunk_data.section;
-        let heightmap_data = chunk_data
-            .heightmap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let block_sections_guard = section_data
-            .block_sections
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let biome_sections_guard = section_data
-            .biome_sections
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let height = i32::from(proto_chunk.height());
-        let y_offset = section_data.min_y - i32::from(proto_chunk.bottom_y());
-        for (section_idx, block_palette) in block_sections_guard.iter().enumerate() {
-            let section_base_y = section_idx as i32 * 16;
-
-            if section_base_y >= height {
-                continue;
-            }
-
-            // A new proto chunk is all air, so only other blocks need copying. The heightmaps
-            // are restored below instead of being updated block by block.
-            if !matches!(block_palette, BlockPalette::Homogeneous(id) if *id == BlockStateId::AIR) {
-                for x in 0..16 {
-                    for y in 0..16 {
-                        let local_y = section_base_y + y as i32 + y_offset;
-                        if !(0..height).contains(&local_y) {
-                            continue;
-                        }
-                        for z in 0..16 {
-                            let block_state_id = block_palette.get(x, y, z);
-                            if block_state_id != BlockStateId::AIR {
-                                let index =
-                                    Self::local_pos_to_block_index(x as i32, local_y, z as i32);
-                                if index >= proto_chunk.flat_block_map.len() {
-                                    proto_chunk.reserve_block_section(local_y);
-                                }
-                                proto_chunk.flat_block_map[index] = block_state_id;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(biome_palette) = biome_sections_guard.get(section_idx) {
-                for x in 0..4 {
-                    for y in 0..4 {
-                        for z in 0..4 {
-                            let biome_id = biome_palette.get(x, y, z);
-                            let biome_y_idx = (section_idx * 4) + y;
-                            let index = proto_chunk.local_biome_pos_to_biome_index(
-                                x as i32,
-                                biome_y_idx as i32,
-                                z as i32,
-                            );
-                            proto_chunk.flat_biome_map[index] = biome_id;
-                        }
-                    }
-                }
-            }
-        }
-        drop(block_sections_guard);
-        drop(biome_sections_guard);
-
-        let populated_height = (proto_chunk.flat_block_map.len() / CHUNK_AREA) as i32;
-        let bottom_y = i32::from(proto_chunk.bottom_y());
-        for z in 0..16 {
-            for x in 0..16 {
-                let index = Self::local_position_to_height_map_index(x, z);
-
-                proto_chunk.flat_motion_blocking_height_map[index] = heightmap_data.get(
-                    ChunkHeightmapType::MotionBlocking,
-                    x,
-                    z,
-                    section_data.min_y,
-                ) as i16;
-
-                proto_chunk.flat_motion_blocking_no_leaves_height_map[index] = heightmap_data.get(
-                    ChunkHeightmapType::MotionBlockingNoLeaves,
-                    x,
-                    z,
-                    section_data.min_y,
-                )
-                    as i16;
-
-                let surface_height =
-                    heightmap_data.get(ChunkHeightmapType::WorldSurface, x, z, section_data.min_y)
-                        as i16;
-                proto_chunk.flat_surface_height_map[index] = surface_height;
-                proto_chunk.flat_surface_wg_height_map[index] = surface_height;
-
-                // The ocean floor heightmap is not saved, so take the highest block that
-                // blocks movement.
-                let ocean_floor = (0..populated_height).rev().find(|&local_y| {
-                    let state_id =
-                        proto_chunk.flat_block_map[Self::local_pos_to_block_index(x, local_y, z)];
-                    if state_id == BlockStateId::AIR {
-                        return false;
-                    }
-                    let state = state_id.to_state();
-                    !state.is_air() && blocks_movement(state, BlockId::from_state_id(state_id))
-                });
-                if let Some(local_y) = ocean_floor {
-                    proto_chunk.flat_ocean_floor_height_map[index] = (bottom_y + local_y) as i16;
-                }
-                proto_chunk.flat_ocean_floor_wg_height_map[index] =
-                    proto_chunk.flat_ocean_floor_height_map[index];
-            }
-        }
+        proto_chunk.copy_sections_from(&chunk_data.section);
 
         let saved_stage = StagedChunkEnum::from(chunk_data.status);
+        // From the carvers on the heightmaps follow the blocks. Stored ones can be stale
+        // (older builds wrote them transposed), and the light pass reads them as column tops.
+        if saved_stage >= StagedChunkEnum::Carvers {
+            proto_chunk.recompute_heightmaps_from_blocks();
+        } else {
+            proto_chunk.copy_heightmaps_from(&chunk_data.heightmap, chunk_data.section.min_y);
+        }
         proto_chunk.stage = saved_stage;
         if let super::generator::WorldGenerator::Noise(generator) = generator
             && (StagedChunkEnum::StructureStart..StagedChunkEnum::Features).contains(&saved_stage)
@@ -491,6 +372,117 @@ impl ProtoChunk {
             proto_chunk.stage = saved_stage;
         }
         proto_chunk
+    }
+
+    /// Copies block states and biomes of every section below `height`.
+    fn copy_sections_from(&mut self, section_data: &ChunkSections) {
+        let block_sections_guard = section_data
+            .block_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let biome_sections_guard = section_data
+            .biome_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let height = i32::from(self.height());
+        let y_offset = section_data.min_y - i32::from(self.bottom_y());
+        for (section_idx, block_palette) in block_sections_guard.iter().enumerate() {
+            let section_base_y = section_idx as i32 * 16;
+
+            if section_base_y >= height {
+                continue;
+            }
+
+            // A new proto chunk is all air, so only other blocks need copying. The heightmaps
+            // are restored from the saved ones instead of being updated block by block.
+            if !matches!(block_palette, BlockPalette::Homogeneous(id) if *id == BlockStateId::AIR) {
+                // Writes bypass set_block_state, so mark emitters here. Over-marking only costs
+                // the light pass a scan.
+                let emits = block_palette.max_luminance() > 0;
+                for x in 0..16 {
+                    for y in 0..16 {
+                        let local_y = section_base_y + y as i32 + y_offset;
+                        if !(0..height).contains(&local_y) {
+                            continue;
+                        }
+                        if emits {
+                            self.emitter_sections.set((local_y >> 4) as usize);
+                        }
+                        for z in 0..16 {
+                            let block_state_id = block_palette.get(x, y, z);
+                            if block_state_id != BlockStateId::AIR {
+                                let index =
+                                    Self::local_pos_to_block_index(x as i32, local_y, z as i32);
+                                if index >= self.flat_block_map.len() {
+                                    self.reserve_block_section(local_y);
+                                }
+                                self.flat_block_map[index] = block_state_id;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(biome_palette) = biome_sections_guard.get(section_idx) {
+                for x in 0..4 {
+                    for y in 0..4 {
+                        for z in 0..4 {
+                            let biome_id = biome_palette.get(x, y, z);
+                            let biome_y_idx = (section_idx * 4) + y;
+                            let index = self.local_biome_pos_to_biome_index(
+                                x as i32,
+                                biome_y_idx as i32,
+                                z as i32,
+                            );
+                            self.flat_biome_map[index] = biome_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copies the stored heightmaps into the flat maps.
+    fn copy_heightmaps_from(&mut self, heightmaps: &std::sync::Mutex<ChunkHeightmaps>, min_y: i32) {
+        let heightmap_data = heightmaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let populated_height = (self.flat_block_map.len() / CHUNK_AREA) as i32;
+        let bottom_y = i32::from(self.bottom_y());
+        for z in 0..16 {
+            for x in 0..16 {
+                let index = Self::local_position_to_height_map_index(x, z);
+
+                self.flat_motion_blocking_height_map[index] =
+                    heightmap_data.get(ChunkHeightmapType::MotionBlocking, x, z, min_y) as i16;
+                self.flat_motion_blocking_no_leaves_height_map[index] =
+                    heightmap_data.get(ChunkHeightmapType::MotionBlockingNoLeaves, x, z, min_y)
+                        as i16;
+                let surface_height =
+                    heightmap_data.get(ChunkHeightmapType::WorldSurface, x, z, min_y) as i16;
+                self.flat_surface_height_map[index] = surface_height;
+                self.flat_surface_wg_height_map[index] = surface_height;
+
+                // The ocean floor heightmap is not saved, so take the highest block that
+                // blocks movement.
+                let ocean_floor = (0..populated_height).rev().find(|&local_y| {
+                    let state_id =
+                        self.flat_block_map[Self::local_pos_to_block_index(x, local_y, z)];
+                    if state_id == BlockStateId::AIR {
+                        return false;
+                    }
+                    let state = state_id.to_state();
+                    !state.is_air() && blocks_movement(state, BlockId::from_state_id(state_id))
+                });
+                if let Some(local_y) = ocean_floor {
+                    self.flat_ocean_floor_height_map[index] = (bottom_y + local_y) as i16;
+                }
+                self.flat_ocean_floor_wg_height_map[index] =
+                    self.flat_ocean_floor_height_map[index];
+            }
+        }
     }
 
     #[inline]
@@ -527,13 +519,20 @@ impl ProtoChunk {
         std::mem::take(&mut self.pending_block_entities)
     }
 
-    pub fn add_structure_entity(&mut self, nbt: NbtCompound, finalize: bool) {
-        self.pending_structure_entities
-            .push(StructureEntity { nbt, finalize });
+    pub fn add_structure_entity(&mut self, nbt: NbtCompound) {
+        self.pending_structure_entities.push(nbt);
     }
 
-    pub fn take_pending_structure_entities(&mut self) -> Vec<StructureEntity> {
+    pub fn add_template_entity(&mut self, nbt: NbtCompound, finalize: bool) {
+        self.pending_template_entities.push((nbt, finalize));
+    }
+
+    pub fn take_pending_structure_entities(&mut self) -> Vec<NbtCompound> {
         std::mem::take(&mut self.pending_structure_entities)
+    }
+
+    pub fn take_pending_template_entities(&mut self) -> Vec<(NbtCompound, bool)> {
+        std::mem::take(&mut self.pending_template_entities)
     }
 
     pub fn schedule_fluid_tick(&mut self, x: i32, y: i32, z: i32, fluid: &'static Fluid) {
@@ -666,7 +665,6 @@ impl ProtoChunk {
         let bottom_y = self.generation_bottom_y() as i32;
         let max_populated_y = bottom_y + (self.flat_block_map.len() / CHUNK_AREA) as i32 - 1;
         let top_y = (bottom_y + self.generation_height() as i32 - 1).min(max_populated_y);
-        let default_y = (self.bottom_y() as i32 - 1) as i16;
 
         for lx in 0..16 {
             for lz in 0..16 {
@@ -677,57 +675,79 @@ impl ProtoChunk {
                 } else {
                     (prev_surface as i32).min(top_y)
                 };
-                let mut surface_found = false;
-                let mut ocean_floor_found = false;
-                let mut motion_blocking_found = false;
-                let mut motion_blocking_no_leaves_found = false;
+                self.scan_heightmap_column(index, lx, lz, bottom_y, col_top_y);
+            }
+        }
+    }
 
-                self.flat_surface_height_map[index] = default_y;
-                self.flat_ocean_floor_height_map[index] = default_y;
-                self.flat_motion_blocking_height_map[index] = default_y;
-                self.flat_motion_blocking_no_leaves_height_map[index] = default_y;
+    /// Rebuilds every heightmap from the blocks, over the whole stored column. A chunk
+    /// loaded from disk can carry stale heightmaps, and can hold blocks above the
+    /// generation height, which `prime_heightmaps` stops at.
+    pub fn recompute_heightmaps_from_blocks(&mut self) {
+        let bottom_y = self.bottom_y() as i32;
+        let top_y = bottom_y + (self.flat_block_map.len() / CHUNK_AREA) as i32 - 1;
+        for lx in 0..16 {
+            for lz in 0..16 {
+                let index = Self::local_position_to_height_map_index(lx, lz);
+                self.scan_heightmap_column(index, lx, lz, bottom_y, top_y);
+            }
+        }
+        self.snapshot_wg_heightmaps();
+    }
 
-                for y in (bottom_y..=col_top_y).rev() {
-                    let block_index = Self::local_pos_to_block_index(lx, y - bottom_y, lz);
-                    let Some(&state_id) = self.flat_block_map.get(block_index) else {
-                        continue;
-                    };
-                    if state_id == BlockStateId::AIR {
-                        continue;
-                    }
-                    let state = state_id.to_state();
-                    if !state.is_air() {
-                        if !surface_found {
-                            self.flat_surface_height_map[index] = y as i16;
-                            surface_found = true;
-                        }
-                        let block = BlockId::from_state_id(state_id);
-                        let blocks_movement = blocks_movement(state, block);
-                        if blocks_movement && !ocean_floor_found {
-                            self.flat_ocean_floor_height_map[index] = y as i16;
-                            ocean_floor_found = true;
-                        }
-                        let is_liquid = state.is_liquid();
-                        if (blocks_movement || is_liquid) && !motion_blocking_found {
-                            self.flat_motion_blocking_height_map[index] = y as i16;
-                            motion_blocking_found = true;
-                        }
-                        if (blocks_movement || is_liquid)
-                            && !block.has_tag(tag::Block::MINECRAFT_LEAVES)
-                            && !motion_blocking_no_leaves_found
-                        {
-                            self.flat_motion_blocking_no_leaves_height_map[index] = y as i16;
-                            motion_blocking_no_leaves_found = true;
-                        }
-                    }
-                    if surface_found
-                        && ocean_floor_found
-                        && motion_blocking_found
-                        && motion_blocking_no_leaves_found
-                    {
-                        break;
-                    }
+    /// Sets the four heightmaps of one column from its highest matching block at or below
+    /// `top_y`, or to below the world when there is none.
+    fn scan_heightmap_column(&mut self, index: usize, lx: i32, lz: i32, bottom_y: i32, top_y: i32) {
+        let default_y = (self.bottom_y() as i32 - 1) as i16;
+        let mut surface_found = false;
+        let mut ocean_floor_found = false;
+        let mut motion_blocking_found = false;
+        let mut motion_blocking_no_leaves_found = false;
+
+        self.flat_surface_height_map[index] = default_y;
+        self.flat_ocean_floor_height_map[index] = default_y;
+        self.flat_motion_blocking_height_map[index] = default_y;
+        self.flat_motion_blocking_no_leaves_height_map[index] = default_y;
+
+        for y in (bottom_y..=top_y).rev() {
+            let block_index = Self::local_pos_to_block_index(lx, y - bottom_y, lz);
+            let Some(&state_id) = self.flat_block_map.get(block_index) else {
+                continue;
+            };
+            if state_id == BlockStateId::AIR {
+                continue;
+            }
+            let state = state_id.to_state();
+            if !state.is_air() {
+                if !surface_found {
+                    self.flat_surface_height_map[index] = y as i16;
+                    surface_found = true;
                 }
+                let block = BlockId::from_state_id(state_id);
+                let blocks_movement = blocks_movement(state, block);
+                if blocks_movement && !ocean_floor_found {
+                    self.flat_ocean_floor_height_map[index] = y as i16;
+                    ocean_floor_found = true;
+                }
+                let is_liquid = state.is_liquid();
+                if (blocks_movement || is_liquid) && !motion_blocking_found {
+                    self.flat_motion_blocking_height_map[index] = y as i16;
+                    motion_blocking_found = true;
+                }
+                if (blocks_movement || is_liquid)
+                    && !block.has_tag(tag::Block::MINECRAFT_LEAVES)
+                    && !motion_blocking_no_leaves_found
+                {
+                    self.flat_motion_blocking_no_leaves_height_map[index] = y as i16;
+                    motion_blocking_no_leaves_found = true;
+                }
+            }
+            if surface_found
+                && ocean_floor_found
+                && motion_blocking_found
+                && motion_blocking_no_leaves_found
+            {
+                break;
             }
         }
     }
@@ -853,20 +873,7 @@ impl ProtoChunk {
         if local_y < 0 || local_y >= self.height() as i32 {
             return;
         }
-        self.set_block_state_direct(local_x, local_y, local_z, y as i16, block_state);
-    }
 
-    /// The noise-generation fast path: coordinates are chunk-local and already
-    /// checked against the dimension height by the caller.
-    #[inline]
-    fn set_block_state_direct(
-        &mut self,
-        local_x: i32,
-        local_y: i32,
-        local_z: i32,
-        block_y: i16,
-        block_state: &BlockState,
-    ) {
         if block_state.luminance > 0 {
             self.emitter_sections.set((local_y >> 4) as usize);
         }
@@ -883,7 +890,7 @@ impl ProtoChunk {
         self.flat_block_map[index] = block_state.id;
 
         let hm_index = Self::local_position_to_height_map_index(local_x, local_z);
-        self.update_height_map_column(hm_index, local_x, local_y, local_z, block_y, block_state);
+        self.update_height_map_column(hm_index, local_x, local_y, local_z, y as i16, block_state);
     }
 
     #[inline]
@@ -1195,6 +1202,7 @@ impl ProtoChunk {
     ) {
         let volume = *noise_sampler.volume();
         let densities = noise_sampler.sample_density();
+
         for z in 0..volume.size_z {
             let block_z = volume.block_z(z);
             for x in 0..volume.size_x {
@@ -1238,13 +1246,17 @@ impl ProtoChunk {
         block_registry.spawn_mobs_for_chunk_generation(cache, biome, x, z);
 
         let center = cache.get_center_chunk_mut();
-        let entities = center
+        let piece_entities = center
             .take_pending_structure_entities()
             .into_iter()
-            .map(|entity| {
-                let entity_biome = structure_entity_position(&entity.nbt)
+            .map(|nbt| (nbt, true));
+        let template_entities = center.take_pending_template_entities().into_iter();
+        let entities = piece_entities
+            .chain(template_entities)
+            .map(|(nbt, finalize)| {
+                let entity_biome = structure_entity_position(&nbt)
                     .map_or(biome, |(x, y, z)| center.get_terrain_gen_biome(x, y, z));
-                (entity, entity_biome)
+                (nbt, entity_biome, finalize)
             })
             .collect();
         block_registry.spawn_structure_entities(entities);
@@ -1388,13 +1400,13 @@ impl ProtoChunk {
                 let mut fluid_height = i32::MIN;
                 for y in (min_y as i32..=top_block).rev() {
                     let pos = Vector3::new(x, y, z);
-                    let raw_state = self.get_block_state(&pos);
-                    if raw_state == BlockStateId::AIR {
+                    let state_id = self.get_block_state(&pos);
+                    if state_id == BlockStateId::AIR {
                         stone_depth_above = 0;
                         fluid_height = i32::MIN;
                         continue;
                     }
-                    let state = raw_state.to_state();
+                    let state = state_id.to_state();
                     if state.is_air() {
                         stone_depth_above = 0;
                         fluid_height = i32::MIN;
@@ -1404,16 +1416,6 @@ impl ProtoChunk {
                         if fluid_height == i32::MIN {
                             fluid_height = y + 1;
                         }
-                        continue;
-                    }
-                    // Surface rules should only replace uncarved base noise terrain
-                    // (dimension default block such as stone/netherrack, or deepslate).
-                    // If neighbor chunk features (tree canopies, fallen logs) are
-                    // already written into this column, leave untouched and do not
-                    // increment stone depth.
-                    let is_base_terrain = state.id == settings.default_block.id
-                        || raw_state.to_block_id() == Block::DEEPSLATE;
-                    if !is_base_terrain {
                         continue;
                     }
                     if min >= y {
@@ -1552,60 +1554,6 @@ impl ProtoChunk {
                         &mut random,
                         origin_pos,
                     );
-                }
-            }
-        }
-
-        cache.get_center_chunk_mut().stage = StagedChunkEnum::Features;
-    }
-
-    /// Vanilla `ChunkGenerator.applyBiomeDecoration` for a flat world: its only biome's
-    /// decorations come from [`FlatGenerator::feature_steps`], and it has no structures.
-    pub fn generate_flat_features<T: GenerationCache>(
-        cache: &mut T,
-        block_registry: &dyn WorldPortalExt,
-        flat: &FlatGenerator,
-    ) {
-        let (center_x, center_z, min_y, generation_min_y, generation_height) = {
-            let chunk = cache.get_center_chunk();
-            (
-                chunk.x,
-                chunk.z,
-                chunk.bottom_y() as i32,
-                chunk.generation_bottom_y(),
-                chunk.generation_height(),
-            )
-        };
-        let start_block_x = chunk_pos::start_block_x(center_x);
-        let start_block_z = chunk_pos::start_block_z(center_z);
-        let origin_pos = BlockPos::new(start_block_x, min_y, start_block_z);
-        let population_seed =
-            WorldgenRandom::get_population_seed(flat.seed, start_block_x, start_block_z);
-
-        for (step, features) in flat.feature_steps().iter().enumerate() {
-            for (index, feature) in features.iter().enumerate() {
-                match feature {
-                    FlatFeature::Placed(feature_enum) => {
-                        let Some(feature) = PLACED_FEATURES.get(feature_enum) else {
-                            continue;
-                        };
-                        let decorator_seed =
-                            get_decorator_seed(population_seed, index as u64, step as u64);
-                        let mut random =
-                            RandomGenerator::Worldgen(WorldgenRandom::from_seed(decorator_seed));
-                        feature.generate(
-                            cache,
-                            block_registry,
-                            generation_min_y,
-                            generation_height,
-                            *feature_enum,
-                            &mut random,
-                            origin_pos,
-                        );
-                    }
-                    FlatFeature::FillLayer(layer) => {
-                        layer.fill(cache, generation_min_y, origin_pos);
-                    }
                 }
             }
         }
@@ -2120,15 +2068,16 @@ impl BlockPlacer for ProtoChunk {
         self.add_block_entity(nbt);
     }
 
+    fn add_template_entity(&mut self, nbt: NbtCompound, finalize: bool) {
+        self.add_template_entity(nbt, finalize);
+    }
+
     fn get_height(&self, heightmap: HeightMap, x: i32, z: i32) -> Option<i32> {
         Some(self.get_top_y(&heightmap, x, z))
     }
 }
 
 impl GenerationCache for ProtoChunk {
-    fn world_seed(&self) -> u64 {
-        self.world_seed
-    }
     fn get_center_chunk_mut(&mut self) -> &mut ProtoChunk {
         self
     }
@@ -2147,27 +2096,8 @@ impl GenerationCache for ProtoChunk {
     fn get_block_state(&self, pos: &Vector3<i32>) -> BlockStateId {
         Self::get_block_state(self, pos)
     }
-    fn get_fluid_and_fluid_state(&self, pos: &Vector3<i32>) -> (Fluid, FluidState) {
-        let id = GenerationCache::get_block_state(self, pos);
-        let Some(fluid) = Fluid::from_state_id(id) else {
-            let fluid = if id.is_waterlogged()
-                || matches!(
-                    id.to_block_id(),
-                    pumpkin_data::BlockId::KELP
-                        | pumpkin_data::BlockId::KELP_PLANT
-                        | pumpkin_data::BlockId::SEAGRASS
-                        | pumpkin_data::BlockId::TALL_SEAGRASS
-                        | pumpkin_data::BlockId::BUBBLE_COLUMN
-                ) {
-                Fluid::WATER
-            } else {
-                Fluid::EMPTY
-            };
-            let state = fluid.states[0].clone();
-            return (fluid, state);
-        };
-        let state = fluid.states[0].clone();
-        (fluid.clone(), state)
+    fn get_fluid_and_fluid_state(&self, pos: &Vector3<i32>) -> (&'static Fluid, FluidState) {
+        Fluid::fluid_state_of(GenerationCache::get_block_state(self, pos))
     }
     fn set_block_state(&mut self, pos: &Vector3<i32>, block_state: &BlockState) {
         Self::set_block_state(self, pos.x, pos.y, pos.z, block_state);
@@ -2199,6 +2129,12 @@ impl GenerationCache for ProtoChunk {
     fn is_air(&self, local_pos: &Vector3<i32>) -> bool {
         self.is_air(local_pos)
     }
+    fn get_sky_light_level(&self, pos: &BlockPos) -> u8 {
+        proto_light::<SkyLightProvider>(self, pos)
+    }
+    fn get_block_light_level(&self, pos: &BlockPos) -> u8 {
+        proto_light::<BlockLightProvider>(self, pos)
+    }
     fn get_biome_for_terrain_gen(&self, x: i32, y: i32, z: i32) -> &'static Biome {
         let biome_pos = self.get_terrain_gen_biome_pos(x, y, z);
         Self::get_biome(self, biome_pos.x, biome_pos.y, biome_pos.z)
@@ -2223,73 +2159,4 @@ fn structure_entity_position(nbt: &NbtCompound) -> Option<(i32, i32, i32)> {
             .map(|value| value.floor() as i32)
     };
     Some((coordinate(0)?, coordinate(1)?, coordinate(2)?))
-}
-
-#[cfg(test)]
-mod direct_block_write_tests {
-    use super::ProtoChunk;
-    use crate::generation::get_world_gen;
-    use pumpkin_data::{Block, dimension::Dimension};
-    use pumpkin_util::world_seed::Seed;
-
-    #[test]
-    fn direct_writes_match_world_coordinate_writes_across_chunk_heights() {
-        for dimension in [
-            Dimension::OVERWORLD,
-            Dimension::THE_NETHER,
-            Dimension::THE_END,
-        ] {
-            let generator = get_world_gen(Seed(42), dimension, false, Vec::new(), String::new());
-            for (chunk_x, chunk_z) in [(0, 0), (-3, 5)] {
-                let mut normal = ProtoChunk::new(chunk_x, chunk_z, &generator);
-                let mut direct = ProtoChunk::new(chunk_x, chunk_z, &generator);
-                let bottom_y = i32::from(normal.bottom_y());
-                let height = i32::from(normal.height());
-                for step in 0..2048 {
-                    let local_x = (step * 7) % 16;
-                    let local_z = (step * 13) % 16;
-                    // Include Y values outside the dimension, which must be ignored.
-                    let block_y = bottom_y + (step * 17) % (height + 32) - 16;
-                    let state = match step % 3 {
-                        0 => Block::AIR.default_state,
-                        1 => Block::STONE.default_state,
-                        _ => Block::WATER.default_state,
-                    };
-                    normal.set_block_state(
-                        normal.start_block_x() + local_x,
-                        block_y,
-                        normal.start_block_z() + local_z,
-                        state,
-                    );
-                    let local_y = block_y - bottom_y;
-                    if (0..height).contains(&local_y) {
-                        direct.set_block_state_direct(
-                            local_x,
-                            local_y,
-                            local_z,
-                            block_y as i16,
-                            state,
-                        );
-                    }
-                }
-                assert_eq!(normal.flat_block_map, direct.flat_block_map);
-                assert_eq!(
-                    normal.flat_surface_height_map,
-                    direct.flat_surface_height_map
-                );
-                assert_eq!(
-                    normal.flat_ocean_floor_height_map,
-                    direct.flat_ocean_floor_height_map
-                );
-                assert_eq!(
-                    normal.flat_motion_blocking_height_map,
-                    direct.flat_motion_blocking_height_map
-                );
-                assert_eq!(
-                    normal.flat_motion_blocking_no_leaves_height_map,
-                    direct.flat_motion_blocking_no_leaves_height_map
-                );
-            }
-        }
-    }
 }

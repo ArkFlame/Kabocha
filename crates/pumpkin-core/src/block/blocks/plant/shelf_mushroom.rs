@@ -10,8 +10,9 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::{BlockAccessor, BlockFlags};
 
 use crate::block::{
-    BlockBehaviour, BonemealArgs, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
-    PathComputationType, UpdateEntityMovementAfterFallOnArgs, bounce_entity_after_fall,
+    BlockBehaviour, BlockIsReplacing, BonemealArgs, CanPlaceAtArgs, GetStateForNeighborUpdateArgs,
+    OnPlaceArgs, PathComputationType, UpdateEntityMovementAfterFallOnArgs,
+    bounce_entity_after_fall,
 };
 use crate::entity::EntityBase;
 
@@ -54,9 +55,7 @@ impl BlockBehaviour for ShelfMushroomBlock {
         let mut props = ShelfMushroomProperties::default(args.block);
         props.age = 0;
 
-        // Vanilla `BlockPlaceContext.getNearestLookingDirections` reorders only when the
-        // clicked block does not give way, i.e. the block lands at the relative position.
-        if *args.position != args.use_item_on.position
+        if args.replacing == BlockIsReplacing::None
             && args.direction != BlockDirection::Up
             && args.direction != BlockDirection::Down
             && let Some(facing) = args.direction.opposite().to_horizontal_facing()
@@ -113,20 +112,13 @@ impl BlockBehaviour for ShelfMushroomBlock {
     }
 
     fn update_entity_movement_after_fall_on(&self, args: UpdateEntityMovementAfterFallOnArgs<'_>) {
+        bounce_entity_after_fall(args.entity, f64::from(args.block.bounce_restitution));
         let entity = args.entity.get_entity();
-        if entity.entity_type != &EntityType::TNT {
-            bounce_entity_after_fall(args.entity, f64::from(args.block.bounce_restitution));
-        }
         if entity.entity_type != &EntityType::ITEM && entity.entity_type != &EntityType::TNT {
-            let pos = entity
-                .supporting_block_pos
-                .load()
-                .unwrap_or_else(|| entity.block_pos.load())
-                .to_centered_f64();
             entity.world.load().play_sound(
                 Sound::BlockShelfMushroomBounce,
                 SoundCategory::Blocks,
-                &pos,
+                &entity.pos.load(),
             );
         }
     }

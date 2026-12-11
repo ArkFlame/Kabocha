@@ -40,25 +40,6 @@ impl HuskEntity {
 const CAMEL_HUSK_JOCKEY_CHANCE: f32 = 0.1;
 const HUNGER_TICKS_PER_DIFFICULTY: i32 = 140;
 
-/// Vanilla `Husk.finalizeSpawn`: a non-natural spawn marks the group as tried up front
-/// (`triedToSpawnCamelHusk = spawnReason != NATURAL`), and once empty space is found the
-/// group is marked as tried before the 10% roll, so a failed roll still stops later husks.
-fn claim_camel_jockey_attempt(
-    tried: &mut bool,
-    reason: EntitySpawnReason,
-    has_space: bool,
-) -> bool {
-    if reason != EntitySpawnReason::Natural {
-        *tried = true;
-        return false;
-    }
-    if *tried || !has_space {
-        return false;
-    }
-    *tried = true;
-    true
-}
-
 impl Mob for HuskEntity {
     crate::zombie_mob_hooks!(entity);
 
@@ -68,7 +49,7 @@ impl Mob for HuskEntity {
         reason: EntitySpawnReason,
         group_data: Option<SpawnGroupData>,
     ) -> Option<SpawnGroupData> {
-        let mut group_data = self
+        let group_data = self
             .entity
             .finalize_zombie_spawn(self, world, reason, group_data);
         let mut rng = self.get_random();
@@ -79,22 +60,18 @@ impl Mob for HuskEntity {
                 rng.random::<f32>() < MobEntity::MAX_PICKUP_LOOT_CHANCE * difficulty_modifier,
             );
         }
-        if let Some(SpawnGroupData::Zombie {
-            tried_spawn_camel_husk,
-            ..
-        }) = &mut group_data
-            && claim_camel_jockey_attempt(tried_spawn_camel_husk, reason, {
-                let block_pos = self.get_entity().block_pos.load();
-                world.is_space_empty(EntityType::CAMEL_HUSK.get_spawn_aabb(
-                    f64::from(block_pos.0.x) + 0.5,
-                    f64::from(block_pos.0.y),
-                    f64::from(block_pos.0.z) + 0.5,
-                ))
-            })
+        let entity = self.get_entity();
+        let pos = entity.pos.load();
+        let block_pos = entity.block_pos.load();
+        if group_data.is_some()
+            && reason == EntitySpawnReason::Natural
+            && world.is_space_empty(EntityType::CAMEL_HUSK.get_spawn_aabb(
+                f64::from(block_pos.0.x) + 0.5,
+                f64::from(block_pos.0.y),
+                f64::from(block_pos.0.z) + 0.5,
+            ))
             && rng.random::<f32>() < CAMEL_HUSK_JOCKEY_CHANCE
         {
-            let entity = self.get_entity();
-            let pos = entity.pos.load();
             self.get_mob_entity().set_item_slot(
                 &EquipmentSlot::MAIN_HAND,
                 ItemStack::new(1, &Item::IRON_SPEAR),
@@ -140,15 +117,18 @@ impl Mob for HuskEntity {
             let world = self.get_entity().world.load_full();
             let difficulty =
                 RegionalDifficulty::at(&world, self.get_entity().pos.load()).effective_difficulty;
-            living.add_effect(Effect {
-                effect_type: &StatusEffect::HUNGER,
-                duration: HUNGER_TICKS_PER_DIFFICULTY * difficulty as i32,
-                amplifier: 0,
-                ambient: false,
-                show_particles: true,
-                show_icon: true,
-                blend: false,
-            });
+            living.add_effect_with_source(
+                Effect {
+                    effect_type: &StatusEffect::HUNGER,
+                    duration: HUNGER_TICKS_PER_DIFFICULTY * difficulty as i32,
+                    amplifier: 0,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                    blend: false,
+                },
+                Some(self),
+            );
         }
         true
     }
@@ -173,55 +153,5 @@ impl Mob for HuskEntity {
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
         self.entity.read_nbt(self, nbt);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hunger_ticks_per_difficulty_matches_vanilla() {
-        assert_eq!(HUNGER_TICKS_PER_DIFFICULTY, 140);
-    }
-
-    #[test]
-    fn camel_jockey_attempt_is_once_per_group() {
-        let mut tried = false;
-        assert!(claim_camel_jockey_attempt(
-            &mut tried,
-            EntitySpawnReason::Natural,
-            true
-        ));
-        assert!(tried);
-        assert!(!claim_camel_jockey_attempt(
-            &mut tried,
-            EntitySpawnReason::Natural,
-            true
-        ));
-    }
-
-    #[test]
-    fn camel_jockey_attempt_skips_non_natural_and_blocked_space() {
-        let mut tried = false;
-        assert!(!claim_camel_jockey_attempt(
-            &mut tried,
-            EntitySpawnReason::Conversion,
-            true
-        ));
-        // A non-natural spawn marks the group as tried up front (vanilla).
-        assert!(tried);
-        let mut tried = false;
-        assert!(!claim_camel_jockey_attempt(
-            &mut tried,
-            EntitySpawnReason::Natural,
-            false
-        ));
-        assert!(!tried);
-        assert!(claim_camel_jockey_attempt(
-            &mut tried,
-            EntitySpawnReason::Natural,
-            true
-        ));
     }
 }

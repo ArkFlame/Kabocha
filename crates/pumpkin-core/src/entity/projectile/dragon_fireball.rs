@@ -111,7 +111,6 @@ impl EntityBase for DragonFireballEntity {
 
         let entity = self.get_entity();
         let world = entity.world.load();
-        let owner = self.thrown.owner.get(&world);
         let fireball_pos = entity.pos.load();
         let search_box =
             entity
@@ -126,9 +125,11 @@ impl EntityBase for DragonFireballEntity {
         }
 
         for candidate in candidates {
-            // Vanilla picks from `getEntitiesOfClass(LivingEntity.class, box)`: the owner,
-            // spectators and dying entities are all candidates, only the type is filtered.
-            if candidate.get_living_entity().is_none() {
+            if candidate.get_living_entity().is_none()
+                || !candidate.get_entity().is_alive()
+                || candidate.is_spectator()
+                || self.is_owned_entity(candidate.as_ref())
+            {
                 continue;
             }
             let cand_pos = candidate.get_entity().pos.load();
@@ -138,6 +139,7 @@ impl EntityBase for DragonFireballEntity {
             }
         }
 
+        let owner = self.thrown.owner.get(&world);
         let living_owner = owner
             .as_ref()
             .filter(|o| o.get_living_entity().is_some())

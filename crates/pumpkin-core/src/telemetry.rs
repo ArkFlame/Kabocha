@@ -12,10 +12,7 @@ use crate::entity::player::Player;
 use crate::net::ClientPlatform;
 use crate::server::Server;
 
-/// Maximum number of online player entries included in a single heartbeat payload.
-///
-/// Completed sessions buffered since the previous heartbeat are reported on top of this,
-/// bounded separately by [`MAX_COMPLETED_SESSIONS_PER_HEARTBEAT`].
+/// Maximum number of player breakdown entries included in a single heartbeat payload.
 pub const MAX_TELEMETRY_PLAYERS: usize = 500;
 
 /// Maximum number of completed player sessions buffered between heartbeats.
@@ -38,23 +35,6 @@ pub const HEADER_TIMESTAMP: &str = "X-Telemetry-Timestamp";
 
 /// Maximum allowable clock drift between telemetry client and server (300 seconds / 5 minutes).
 pub const MAX_CLOCK_DRIFT_SECS: u64 = 300;
-
-/// HTTP header name for the replay-protection nonce (lowercase hex).
-///
-/// The authoritative copy is embedded in the signed JSON body; the header is provided for
-/// verifier convenience only.
-pub const HEADER_NONCE: &str = "X-Telemetry-Nonce";
-
-/// JSON field carrying the replay-protection nonce inside the signed request body.
-pub const NONCE_FIELD: &str = "nonce";
-
-/// How long a seen nonce is retained by a verifier, twice the drift window to cover
-/// the worst-case skew between a request's timestamp and the time it was first seen.
-pub const NONCE_CACHE_TTL_SECS: u64 = MAX_CLOCK_DRIFT_SECS * 2;
-
-/// Minimum heartbeat interval in seconds, applied to the configured value and to backend
-/// recommendations.
-pub const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 
 /// Information about an active plugin on the server.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -191,10 +171,6 @@ impl TelemetrySessionTracker {
                 joined_at,
                 left_at,
             });
-        } else {
-            tracing::debug!(
-                "Telemetry session buffer is full ({MAX_COMPLETED_SESSIONS_PER_HEARTBEAT}), dropping completed session"
-            );
         }
     }
 
@@ -251,19 +227,26 @@ impl TelemetrySessionTracker {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
         server.for_each_player(|player| {
-            if sessions.len() >= MAX_COMPLETED_SESSIONS_PER_HEARTBEAT {
-                tracing::debug!("Telemetry session cap reached, omitting the remaining sessions");
+            if matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
                 return;
             }
-            // A player without a recorded join has no known session; skip it instead of
-            // reporting a fake zero-length one.
-            let Some((join_instant, joined_at)) = active.remove(&player.gameprofile.id) else {
+            if sessions.len() >= MAX_COMPLETED_SESSIONS_PER_HEARTBEAT {
                 return;
-            };
-            let (joined_at, left_at) = (
-                joined_at,
-                joined_at.saturating_add(join_instant.elapsed().as_secs()),
+            }
+            let (joined_at, left_at) = active.remove(&player.gameprofile.id).map_or(
+                (now_unix, now_unix),
+                |(join_instant, joined_at)| {
+                    (
+                        joined_at,
+                        joined_at.saturating_add(join_instant.elapsed().as_secs()),
+                    )
+                },
             );
             let (edition, client_brand, locale, view_distance) = extract_player_client_meta(player);
             sessions.push(PlayerTelemetryInfo {
@@ -311,11 +294,9 @@ pub struct HeartbeatPayload {
     pub protocol_version: i32,
     /// Current number of connected players.
     pub online_players: usize,
-    /// Capacity reported to the backend. With both listeners enabled the larger of their
-    /// `max_players` values is used; with a single listener that listener's value is used.
+    /// Maximum number of players allowed.
     pub max_players: u32,
-    /// true only when every enabled listener enforces online mode authentication.
-    /// Per-listener modes are not represented; a single all-listeners summary is reported.
+    /// Whether online mode authentication is enforced on enabled listeners.
     pub online_mode: bool,
     /// Host operating system name.
     pub os: String,
@@ -325,7 +306,7 @@ pub struct HeartbeatPayload {
     pub cpu_cores: usize,
     /// CPU model name or brand.
     pub cpu_model: String,
-    /// Resident memory of the server process in MiB.
+    /// RAM allocated/used by the system in MiB.
     pub ram_allocated_mb: u64,
     /// Total physical RAM available to the system in MiB.
     pub total_ram_mb: u64,
@@ -334,10 +315,6 @@ pub struct HeartbeatPayload {
     /// Anonymous player sessions (`left_at: None` for currently online, `left_at: Some(...)` for disconnected).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub players: Vec<PlayerTelemetryInfo>,
-    /// True when more than [`MAX_TELEMETRY_PLAYERS`] were online, so some online entries
-    /// were omitted from `players`; `online_players` still reports the full count.
-    #[serde(default)]
-    pub players_truncated: bool,
     /// Whether the server has opted into public directory listing.
     pub is_public: bool,
     /// Public name of the server if opted into public directory listing.
@@ -369,28 +346,6 @@ pub fn compute_signed_data(timestamp_str: &str, body_bytes: &[u8]) -> Vec<u8> {
     signed_data.push(b'.');
     signed_data.extend_from_slice(body_bytes);
     signed_data
-}
-
-/// Generates a fresh random replay-protection nonce as 32 lowercase hex characters.
-fn generate_nonce() -> String {
-    hex::encode(rand::random::<[u8; 16]>())
-}
-
-/// Serializes a telemetry payload and embeds a fresh nonce in the resulting signed body.
-///
-/// The nonce goes into the JSON body so it is covered by the Ed25519 signature: a captured
-/// request cannot be replayed with a swapped nonce without invalidating the signature.
-fn serialize_signed_body<T: Serialize>(payload: &T, nonce: &str) -> Vec<u8> {
-    #[allow(clippy::expect_used)]
-    let mut value = serde_json::to_value(payload).expect("Serialization failed");
-    if let serde_json::Value::Object(map) = &mut value {
-        map.insert(
-            NONCE_FIELD.to_string(),
-            serde_json::Value::String(nonce.to_string()),
-        );
-    }
-    #[allow(clippy::expect_used)]
-    serde_json::to_vec(&value).expect("Serialization failed")
 }
 
 /// Signs telemetry message data using an Ed25519 signing key and returns `(public_key_hex, signature_hex)`.
@@ -426,10 +381,6 @@ pub enum TelemetryVerificationError {
     InvalidSignature(String),
     #[error("Signature verification failed: {0}")]
     VerificationFailed(String),
-    #[error("Replay protection: signed request body is missing a valid nonce")]
-    InvalidNonce,
-    #[error("Replay detected: this request nonce has already been seen")]
-    ReplayDetected,
 }
 
 /// Verifies a signed telemetry request against an Ed25519 public key and timestamp.
@@ -468,92 +419,22 @@ pub fn verify_telemetry_request(
     Ok(())
 }
 
-/// Time-bounded cache of nonces already accepted by a telemetry verifier.
-///
-/// Entries older than [`NONCE_CACHE_TTL_SECS`] are pruned on each check, so the cache stays
-/// bounded: a nonce whose request timestamp is that old can no longer pass the drift window.
-#[derive(Debug, Default)]
-pub struct NonceCache {
-    seen: Mutex<FxHashMap<String, u64>>,
-}
-
-impl NonceCache {
-    /// Creates an empty replay-protection nonce cache.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Records a nonce and returns `true` when it was unseen, or `false` on a replay.
-    pub fn check_and_insert(&self, nonce: &str, current_time_secs: u64) -> bool {
-        let mut seen = self
-            .seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        seen.retain(|_, seen_at| {
-            current_time_secs.saturating_sub(*seen_at) <= NONCE_CACHE_TTL_SECS
-        });
-        if seen.contains_key(nonce) {
-            return false;
-        }
-        seen.insert(nonce.to_string(), current_time_secs);
-        true
-    }
-}
-
-/// Verifies a signed telemetry request and rejects replays via its signed-body nonce.
-///
-/// The nonce is read from the signature-verified body, so an attacker cannot swap in a fresh
-/// nonce to bypass the seen-nonce cache. Signature and drift checks run before the cache.
-pub fn verify_telemetry_request_with_replay_protection(
-    cache: &NonceCache,
-    pubkey_hex: &str,
-    sig_hex: &str,
-    timestamp_str: &str,
-    body_bytes: &[u8],
-    current_time_secs: u64,
-) -> Result<(), TelemetryVerificationError> {
-    verify_telemetry_request(
-        pubkey_hex,
-        sig_hex,
-        timestamp_str,
-        body_bytes,
-        current_time_secs,
-    )?;
-    let body: serde_json::Value =
-        serde_json::from_slice(body_bytes).map_err(|_| TelemetryVerificationError::InvalidNonce)?;
-    let nonce = body
-        .get(NONCE_FIELD)
-        .and_then(serde_json::Value::as_str)
-        .ok_or(TelemetryVerificationError::InvalidNonce)?;
-    if cache.check_and_insert(nonce, current_time_secs) {
-        Ok(())
-    } else {
-        Err(TelemetryVerificationError::ReplayDetected)
-    }
-}
-
-/// Derives the shutdown endpoint from an endpoint or its heartbeat-stripped prefix.
-///
-/// Endpoints that already carry an API-version path keep that path on shutdown;
-/// bare hosts get the canonical `/v1/shutdown` suffix.
-fn shutdown_url_for(prefix: &str) -> String {
-    if prefix.ends_with("/v1")
-        || prefix.ends_with("/api/v1/telemetry")
-        || prefix.ends_with("/api/v1/rest/telemetry")
-    {
-        format!("{prefix}/shutdown")
-    } else {
-        format!("{prefix}/v1/shutdown")
-    }
-}
-
 fn resolve_telemetry_urls(endpoint: &str) -> (String, String) {
     let trimmed = endpoint.trim_end_matches('/');
     trimmed.strip_suffix("/heartbeat").map_or_else(
-        || (trimmed.to_string(), shutdown_url_for(trimmed)),
+        || {
+            let shutdown_url = if trimmed.ends_with("/v1")
+                || trimmed.ends_with("/api/v1/telemetry")
+                || trimmed.ends_with("/api/v1/rest/telemetry")
+            {
+                format!("{trimmed}/shutdown")
+            } else {
+                format!("{trimmed}/v1/shutdown")
+            };
+            (trimmed.to_string(), shutdown_url)
+        },
         |prefix| {
-            let shutdown_url = shutdown_url_for(prefix);
+            let shutdown_url = format!("{prefix}/shutdown");
             let base_url = prefix
                 .strip_suffix("/api/v1/rest/telemetry")
                 .or_else(|| prefix.strip_suffix("/api/v1/telemetry"))
@@ -598,25 +479,16 @@ impl TelemetryClient {
     /// Loads an existing Ed25519 private key/seed from the given path or generates and persists a new one.
     pub fn load_or_generate_key(key_path: &Path) -> Result<SigningKey, std::io::Error> {
         if key_path.exists() {
-            match std::fs::read(key_path) {
-                Ok(bytes) => {
-                    // The identity key is a secret; tighten permissions inherited from older versions.
-                    restrict_key_permissions(key_path);
-                    if bytes.len() == 32 {
-                        let mut seed = [0u8; 32];
-                        seed.copy_from_slice(&bytes);
-                        return Ok(SigningKey::from_bytes(&seed));
-                    }
-                    tracing::warn!(
-                        "Failed to read valid 32-byte identity key from {}, generating a new one",
-                        key_path.display()
-                    );
-                }
-                Err(err) => tracing::warn!(
-                    "Failed to read identity key from {} ({err}), generating a new one",
-                    key_path.display()
-                ),
+            let bytes = std::fs::read(key_path)?;
+            if bytes.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&bytes);
+                return Ok(SigningKey::from_bytes(&seed));
             }
+            tracing::warn!(
+                "Failed to read valid 32-byte identity key from {}, generating a new one",
+                key_path.display()
+            );
         }
 
         // Generate new key
@@ -628,7 +500,13 @@ impl TelemetryClient {
         {
             std::fs::create_dir_all(parent)?;
         }
-        write_private_key(key_path, &seed)?;
+        std::fs::write(key_path, seed)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+        }
 
         Ok(key)
     }
@@ -638,8 +516,8 @@ impl TelemetryClient {
         &self,
         payload: &HeartbeatPayload,
     ) -> Result<HeartbeatResponse, reqwest::Error> {
-        let nonce = generate_nonce();
-        let body_bytes = serialize_signed_body(payload, &nonce);
+        #[allow(clippy::expect_used)]
+        let body_bytes = serde_json::to_vec(payload).expect("Serialization failed");
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -656,7 +534,6 @@ impl TelemetryClient {
             .header(HEADER_PUBLIC_KEY, pubkey_hex)
             .header(HEADER_SIGNATURE, sig_hex)
             .header(HEADER_TIMESTAMP, timestamp_str)
-            .header(HEADER_NONCE, nonce)
             .body(body_bytes)
             .send()
             .await?
@@ -677,8 +554,8 @@ impl TelemetryClient {
             reason: reason.unwrap_or("server shutdown").to_string(),
             players,
         };
-        let nonce = generate_nonce();
-        let body_bytes = serialize_signed_body(&payload, &nonce);
+        #[allow(clippy::expect_used)]
+        let body_bytes = serde_json::to_vec(&payload).expect("Serialization failed");
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -688,114 +565,50 @@ impl TelemetryClient {
         let (pubkey_hex, sig_hex) =
             sign_telemetry_payload(&self.signing_key, &timestamp_str, &body_bytes);
 
-        self.http_client
+        let _ = self
+            .http_client
             .post(&self.shutdown_endpoint)
             .header("Content-Type", "application/json")
             .header(HEADER_PUBLIC_KEY, pubkey_hex)
             .header(HEADER_SIGNATURE, sig_hex)
             .header(HEADER_TIMESTAMP, timestamp_str)
-            .header(HEADER_NONCE, nonce)
             .body(body_bytes)
             .send()
-            .await?
-            .error_for_status()?;
+            .await;
 
         Ok(())
     }
-}
-
-/// Restricts the identity key file to owner read/write on Unix.
-fn restrict_key_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!(
-                "Failed to restrict telemetry identity key permissions at {}: {err}",
-                path.display()
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
-/// Persists the identity key seed, creating the file with owner-only permissions.
-fn write_private_key(path: &Path, seed: &[u8; 32]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(seed)?;
-        restrict_key_permissions(path);
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, seed)
-    }
-}
-
-/// Loads an existing identity key without generating or writing one.
-///
-/// An unreadable or corrupt file is treated as a missing candidate so the caller can try the
-/// next configured location; the file itself is left untouched.
-fn load_existing_identity_key(path: &Path) -> Option<SigningKey> {
-    if !path.exists() {
-        return None;
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(
-                "Existing telemetry identity key at {} is unreadable: {err}",
-                path.display()
-            );
-            return None;
-        }
-    };
-    if bytes.len() != 32 {
-        tracing::warn!(
-            "Existing telemetry identity key at {} is not a 32-byte seed, ignoring it",
-            path.display()
-        );
-        return None;
-    }
-    // The identity key is a secret; tighten permissions inherited from older versions.
-    restrict_key_permissions(path);
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&bytes);
-    Some(SigningKey::from_bytes(&seed))
 }
 
 /// Resolves the server identity key by checking default locations or generating a new one.
-///
-/// While the heartbeat client is running, its live in-memory key is reused so one-off
-/// telemetry sends sign with the identity the backend registered.
 #[must_use]
 pub fn resolve_identity_key() -> SigningKey {
-    choose_signing_key(LIVE_SIGNING_KEY.get(), resolve_identity_key_from_disk)
-}
-
-fn resolve_identity_key_from_disk() -> SigningKey {
     let primary = Path::new(IDENTITY_KEY_PATH);
-    let data_dir = Path::new("data");
-    let existing_candidates = [
-        primary.to_path_buf(),
-        Path::new(FALLBACK_IDENTITY_KEY_PATH).to_path_buf(),
-        data_dir.join(IDENTITY_KEY_PATH),
-        data_dir.join(FALLBACK_IDENTITY_KEY_PATH),
-    ];
-    for candidate in &existing_candidates {
-        if let Some(key) = load_existing_identity_key(candidate) {
-            return key;
-        }
+    if primary.exists()
+        && let Ok(key) = TelemetryClient::load_or_generate_key(primary)
+    {
+        return key;
+    }
+
+    let fallback = Path::new(FALLBACK_IDENTITY_KEY_PATH);
+    if fallback.exists()
+        && let Ok(key) = TelemetryClient::load_or_generate_key(fallback)
+    {
+        return key;
+    }
+
+    let data_primary = Path::new("data").join(IDENTITY_KEY_PATH);
+    if data_primary.exists()
+        && let Ok(key) = TelemetryClient::load_or_generate_key(&data_primary)
+    {
+        return key;
+    }
+
+    let data_fallback = Path::new("data").join(FALLBACK_IDENTITY_KEY_PATH);
+    if data_fallback.exists()
+        && let Ok(key) = TelemetryClient::load_or_generate_key(&data_fallback)
+    {
+        return key;
     }
 
     let data_dir_key = Path::new("data").join(IDENTITY_KEY_PATH);
@@ -848,32 +661,13 @@ pub fn anonymize_player_uuid(player_salt: &[u8; 32], player_uuid: uuid::Uuid) ->
     hex::encode(&digest[..16])
 }
 
-/// Per-server player salt of the running heartbeat client, set once by `start_telemetry_with_config`.
-static LIVE_PLAYER_SALT: OnceLock<[u8; 32]> = OnceLock::new();
-
-/// Live signing key of the running heartbeat client, set once at startup.
-/// One-off sends reuse it so they sign with the identity the backend registered.
-static LIVE_SIGNING_KEY: OnceLock<SigningKey> = OnceLock::new();
-
-/// Prefers the live in-memory signing key over re-reading the identity key from disk.
-fn choose_signing_key(
-    live: Option<&SigningKey>,
-    from_disk: impl FnOnce() -> SigningKey,
-) -> SigningKey {
-    live.cloned().unwrap_or_else(from_disk)
-}
-
 /// Builds the telemetry heartbeat payload from current server and runtime state.
 #[must_use]
 pub fn build_heartbeat_payload(
     server: &Server,
     telemetry_config: &TelemetryConfig,
 ) -> HeartbeatPayload {
-    // Resolved once per process: this runs on the tick thread, so the key file is not re-read per call.
-    static FALLBACK_PLAYER_SALT: OnceLock<[u8; 32]> = OnceLock::new();
-    let salt = LIVE_PLAYER_SALT.get().copied().unwrap_or_else(|| {
-        *FALLBACK_PLAYER_SALT.get_or_init(|| derive_player_telemetry_salt(&resolve_identity_key()))
-    });
+    let salt = derive_player_telemetry_salt(&resolve_identity_key());
     build_heartbeat_payload_with_salt(server, telemetry_config, &salt)
 }
 
@@ -924,22 +718,10 @@ fn static_host_info() -> &'static StaticHostInfo {
     })
 }
 
-/// Resident memory of this server process in MiB (reported as `ram_allocated_mb`).
-fn read_process_ram_mb() -> u64 {
-    static PROCESS_SYSTEM: Mutex<Option<sysinfo::System>> = Mutex::new(None);
-    let Ok(mut guard) = PROCESS_SYSTEM.lock() else {
-        return 0;
-    };
-    if guard.is_none() {
-        *guard = sysinfo::System::new().ok();
-    }
-    let Some(sys) = guard.as_mut() else {
-        return 0;
-    };
-    let pid = sysinfo::Pid::from_u32(std::process::id());
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    sys.process(pid)
-        .map_or(0, |process| process.memory() / (1024 * 1024))
+fn read_used_ram_mb() -> u64 {
+    let kind = sysinfo::RefreshKind::nothing()
+        .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram());
+    sysinfo::System::new_with_specifics(kind).map_or(0, |sys| sys.used_memory() / (1024 * 1024))
 }
 
 fn extract_player_client_meta(
@@ -965,6 +747,7 @@ fn extract_player_client_meta(
             (PlayerEdition::Java, Some(raw_brand))
         }
         ClientPlatform::Bedrock(_) => (PlayerEdition::Bedrock, None),
+        ClientPlatform::SimulatedPlayer(_) => (PlayerEdition::Java, None),
     };
 
     let player_cfg = player.config.load();
@@ -987,15 +770,13 @@ fn collect_players_telemetry(
     server: &Server,
     player_salt: &[u8; 32],
     mut players: Vec<PlayerTelemetryInfo>,
-) -> (Vec<PlayerTelemetryInfo>, bool) {
+) -> Vec<PlayerTelemetryInfo> {
     let mut online_count = 0usize;
-    let mut truncated = false;
     server.for_each_player(|player| {
+        if matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
+            return;
+        }
         if online_count >= MAX_TELEMETRY_PLAYERS {
-            truncated = true;
-            tracing::debug!(
-                "Telemetry player list capped at {MAX_TELEMETRY_PLAYERS}, omitting the rest"
-            );
             return;
         }
         online_count += 1;
@@ -1013,7 +794,7 @@ fn collect_players_telemetry(
             left_at: None,
         });
     });
-    (players, truncated)
+    players
 }
 
 /// Builds the telemetry heartbeat payload using a precomputed per-server player salt.
@@ -1034,7 +815,7 @@ fn build_heartbeat_payload_inner(
     completed_sessions: Vec<PlayerTelemetryInfo>,
 ) -> HeartbeatPayload {
     let host = static_host_info();
-    let ram_allocated_mb = read_process_ram_mb();
+    let ram_allocated_mb = read_used_ram_mb();
     let plugins = server.plugin_manager.active_plugins_telemetry();
 
     let java_net = &server.advanced_config.networking.java;
@@ -1048,8 +829,7 @@ fn build_heartbeat_payload_inner(
         (false, true) => (bedrock_net.max_players, bedrock_net.online_mode),
     };
 
-    let (players, players_truncated) =
-        collect_players_telemetry(server, player_salt, completed_sessions);
+    let players = collect_players_telemetry(server, player_salt, completed_sessions);
 
     let is_public = telemetry_config.public;
     let public_name = if is_public {
@@ -1064,7 +844,6 @@ fn build_heartbeat_payload_inner(
         minecraft_version: pumpkin_data::packet::CURRENT_MC_VERSION.to_string(),
         protocol_version: pumpkin_data::packet::CURRENT_MC_VERSION.protocol_version(),
         online_players: server.get_player_count(),
-        players_truncated,
         max_players,
         online_mode,
         os: host.os.clone(),
@@ -1080,66 +859,17 @@ fn build_heartbeat_payload_inner(
     }
 }
 
-/// Returns true only when the backend accepted the heartbeat, so the drained sessions can be
-/// dropped and the recommended interval is authoritative.
-fn backend_accepted_heartbeat(status: &str) -> bool {
-    status == "ok"
-}
-
-/// Picks the heartbeat interval, honouring the delay recommended by the telemetry backend.
-///
-/// A zero recommendation means the backend did not ask for a change, and values below the
-/// 60 second floor are clamped like the configured interval.
-fn resolve_next_interval_secs(current_secs: u64, recommended_secs: u32) -> u64 {
-    if recommended_secs == 0 {
-        current_secs
-    } else {
-        u64::from(recommended_secs).max(MIN_HEARTBEAT_INTERVAL_SECS)
-    }
-}
-
-/// Returns true when the configured endpoint is an http(s) URL with a host.
-fn telemetry_endpoint_is_valid(endpoint: &str) -> bool {
-    reqwest::Url::parse(endpoint)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-}
-
 /// Starts the background telemetry reporting task using the server's telemetry configuration.
 pub fn start_telemetry(server: Arc<Server>) {
     let config = server.telemetry_config.clone();
     start_telemetry_with_config(server, &config);
 }
 
-/// Applies the backend's recommended heartbeat interval, resetting the timer when it changes.
-fn apply_heartbeat_interval(
-    current_interval_secs: &mut u64,
-    interval: &mut tokio::time::Interval,
-    recommended_secs: u32,
-) {
-    let next_interval_secs = resolve_next_interval_secs(*current_interval_secs, recommended_secs);
-    if next_interval_secs != *current_interval_secs {
-        *current_interval_secs = next_interval_secs;
-        interval.reset_after(Duration::from_secs(next_interval_secs));
-        tracing::debug!("Telemetry backend requested a {next_interval_secs}s heartbeat interval");
-    }
-}
-
 /// Starts the background telemetry reporting task with a specific configuration.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "public API takes the shared server handle by value"
-)]
+#[allow(clippy::needless_pass_by_value)]
 pub fn start_telemetry_with_config(server: Arc<Server>, config: &TelemetryConfig) {
     if !config.enabled {
         tracing::trace!("Telemetry is disabled in configuration.");
-        return;
-    }
-
-    if !telemetry_endpoint_is_valid(&config.endpoint) {
-        tracing::warn!(
-            "Telemetry disabled: configured endpoint is not a valid http(s) URL: {}",
-            config.endpoint
-        );
         return;
     }
 
@@ -1162,26 +892,19 @@ pub fn start_telemetry_with_config(server: Arc<Server>, config: &TelemetryConfig
     };
 
     let signing_key = resolve_identity_key();
-    let _ = LIVE_SIGNING_KEY.set(signing_key.clone());
     let player_salt = derive_player_telemetry_salt(&signing_key);
-    // Share the running client's salt so `/pumpkin` reports the same anonymous ids.
-    let _ = LIVE_PLAYER_SALT.set(player_salt);
     let telemetry_client = Arc::new(TelemetryClient::new(
         signing_key,
         http_client,
         config.endpoint.clone(),
     ));
 
-    let interval_secs = config.interval_secs.max(MIN_HEARTBEAT_INTERVAL_SECS);
+    let interval_secs = config.interval_secs.max(60);
     let config = config.clone();
     let server_task = server.clone();
 
     server.spawn_task(async move {
-        let mut current_interval_secs = interval_secs;
-        let mut interval = tokio::time::interval(Duration::from_secs(current_interval_secs));
-        // After a stall (suspend, GC pause) send one heartbeat, not a burst of
-        // back-to-back ones carrying the same drained sessions.
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
@@ -1197,28 +920,11 @@ pub fn start_telemetry_with_config(server: Arc<Server>, config: &TelemetryConfig
 
             match telemetry_client.send_heartbeat(&payload).await {
                 Ok(resp) => {
-                    if backend_accepted_heartbeat(&resp.status) {
-                        tracing::trace!(
-                            "Telemetry heartbeat successfully transmitted (status: {}, public_key: {})",
-                            resp.status,
-                            resp.server_public_key
-                        );
-                        apply_heartbeat_interval(
-                            &mut current_interval_secs,
-                            &mut interval,
-                            resp.next_ping_seconds,
-                        );
-                    } else {
-                        // The backend did not accept the sessions, so keep them for the next heartbeat.
-                        // A rejected heartbeat's suggested interval is not authoritative.
-                        server_task
-                            .telemetry_sessions
-                            .restore_completed(raw_completed);
-                        tracing::debug!(
-                            "Telemetry backend did not accept heartbeat (status: {}), keeping sessions for the next one",
-                            resp.status
-                        );
-                    }
+                    tracing::trace!(
+                        "Telemetry heartbeat successfully transmitted (status: {}, public_key: {})",
+                        resp.status,
+                        resp.server_public_key
+                    );
                 }
                 Err(err) => {
                     server_task
@@ -1251,17 +957,6 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::post;
 
-    #[cfg(unix)]
-    fn assert_loose_key_is_tightened(key_path: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let _ = TelemetryClient::load_or_generate_key(key_path).unwrap();
-        assert_eq!(
-            std::fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
     #[test]
     fn identity_key_generation_and_persistence() {
         let dir = tempfile::tempdir().unwrap();
@@ -1290,11 +985,6 @@ mod tests {
             key2.verifying_key().to_bytes()
         );
 
-        // A pre-existing world-readable key file is tightened when loaded.
-        std::fs::write(&key_path, key1.to_bytes()).unwrap();
-        #[cfg(unix)]
-        assert_loose_key_is_tightened(&key_path);
-
         // Corrupted file test (less than 32 bytes)
         std::fs::write(&key_path, b"corrupted-key-data").unwrap();
         let key3 = TelemetryClient::load_or_generate_key(&key_path).unwrap();
@@ -1307,23 +997,6 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_identity_key_is_treated_as_missing_without_overwrite() {
-        let dir = tempfile::tempdir().unwrap();
-        let corrupt = dir.path().join("identity.key");
-        let corrupt_bytes = b"not-a-32-byte-seed";
-        std::fs::write(&corrupt, corrupt_bytes).unwrap();
-
-        assert!(load_existing_identity_key(&corrupt).is_none());
-        assert_eq!(std::fs::read(&corrupt).unwrap(), corrupt_bytes.to_vec());
-
-        let valid = dir.path().join("valid.key");
-        let seed = [11u8; 32];
-        std::fs::write(&valid, seed).unwrap();
-        let loaded = load_existing_identity_key(&valid).unwrap();
-        assert_eq!(loaded.to_bytes(), seed);
-    }
-
-    #[test]
     fn heartbeat_payload_serialization() {
         let payload = HeartbeatPayload {
             server_type: "pumpkin".to_string(),
@@ -1331,7 +1004,6 @@ mod tests {
             minecraft_version: "1.21.4".to_string(),
             protocol_version: 769,
             online_players: 42,
-            players_truncated: false,
             max_players: 100,
             online_mode: true,
             os: "Ubuntu 24.04 LTS".to_string(),
@@ -1389,7 +1061,6 @@ mod tests {
         assert_eq!(parsed["minecraft_version"], "1.21.4");
         assert_eq!(parsed["protocol_version"], 769);
         assert_eq!(parsed["online_players"], 42);
-        assert_eq!(parsed["players_truncated"], false);
         assert_eq!(parsed["max_players"], 100);
         assert_eq!(parsed["online_mode"], true);
         assert_eq!(parsed["os"], "Ubuntu 24.04 LTS");
@@ -1414,29 +1085,6 @@ mod tests {
         assert!(parsed["players"][1].get("client_brand").is_none());
         assert_eq!(parsed["players"][1]["joined_at"], 1_763_149_500);
         assert_eq!(parsed["players"][1]["left_at"], 1_763_149_545);
-    }
-
-    #[tokio::test]
-    async fn shutdown_request_failures_are_reported() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let app = Router::new().route(
-            "/v1/shutdown",
-            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "nope").into_response() }),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let endpoint = format!("http://127.0.0.1:{port}/v1/heartbeat");
-        let http_client = pumpkin_auth::client_builder().build().unwrap();
-        let client =
-            TelemetryClient::new(SigningKey::from_bytes(&[3u8; 32]), http_client, endpoint);
-
-        assert!(client.send_shutdown(None, Vec::new()).await.is_err());
     }
 
     #[test]
@@ -1533,7 +1181,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn telemetry_client_send_heartbeat_and_shutdown() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let seed = [7u8; 32];
         let signing_key = SigningKey::from_bytes(&seed);
@@ -1627,7 +1275,6 @@ mod tests {
             minecraft_version: "1.21.4".to_string(),
             protocol_version: 769,
             online_players: 1,
-            players_truncated: false,
             max_players: 20,
             online_mode: false,
             os: "Linux".to_string(),
@@ -1665,22 +1312,6 @@ mod tests {
             )
             .await;
         assert!(shutdown_res.is_ok());
-
-        // Transport failures must surface as errors instead of a silent Ok.
-        let unreachable_client = TelemetryClient::new(
-            SigningKey::from_bytes(&seed),
-            pumpkin_auth::client_builder()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .unwrap(),
-            "http://127.0.0.1:1/v1/heartbeat".to_string(),
-        );
-        assert!(
-            unreachable_client
-                .send_shutdown(None, Vec::new())
-                .await
-                .is_err()
-        );
 
         // Test invalid signature / unauthorized
         let body_bytes = serde_json::to_vec(&payload).unwrap();
@@ -1722,85 +1353,6 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_client_resolves_short_form_shutdown_route() {
-        let (base, shutdown) = resolve_telemetry_urls("https://telemetry.example.org/heartbeat");
-        assert_eq!(base, "https://telemetry.example.org");
-        assert_eq!(shutdown, "https://telemetry.example.org/v1/shutdown");
-
-        let (base, shutdown) = resolve_telemetry_urls("https://telemetry.example.org");
-        assert_eq!(base, "https://telemetry.example.org");
-        assert_eq!(shutdown, "https://telemetry.example.org/v1/shutdown");
-    }
-
-    #[test]
-    fn backend_recommended_interval_is_honoured_and_clamped() {
-        assert_eq!(resolve_next_interval_secs(300, 0), 300);
-        assert_eq!(resolve_next_interval_secs(300, 120), 120);
-        assert_eq!(resolve_next_interval_secs(300, 10), 60);
-    }
-
-    #[test]
-    fn only_ok_heartbeat_status_accepts_drained_sessions() {
-        assert!(backend_accepted_heartbeat("ok"));
-        assert!(!backend_accepted_heartbeat("throttled"));
-        assert!(!backend_accepted_heartbeat("rejected"));
-        assert!(!backend_accepted_heartbeat(""));
-    }
-
-    #[test]
-    fn telemetry_endpoint_validation_requires_http_url_with_host() {
-        assert!(telemetry_endpoint_is_valid(
-            "https://telemetry.pumpkinmc.org/v1/heartbeat"
-        ));
-        assert!(telemetry_endpoint_is_valid(
-            "http://localhost:5000/v1/heartbeat"
-        ));
-        assert!(!telemetry_endpoint_is_valid(""));
-        assert!(!telemetry_endpoint_is_valid("not a url"));
-        assert!(!telemetry_endpoint_is_valid("ftp://example.com/heartbeat"));
-    }
-
-    fn raw_session(joined_at: u64) -> RawCompletedSession {
-        RawCompletedSession {
-            player_uuid: uuid::Uuid::nil(),
-            edition: PlayerEdition::Java,
-            client_brand: None,
-            locale: None,
-            view_distance: None,
-            joined_at,
-            left_at: joined_at + 1,
-        }
-    }
-
-    #[test]
-    fn restored_sessions_go_before_newer_ones_and_respect_the_cap() {
-        let tracker = TelemetrySessionTracker::default();
-        tracker.restore_completed(vec![raw_session(1), raw_session(2)]);
-        tracker.restore_completed(vec![raw_session(3)]);
-        let order: Vec<u64> = tracker
-            .completed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|s| s.joined_at)
-            .collect();
-        assert_eq!(order, vec![3, 1, 2]);
-
-        let full: Vec<RawCompletedSession> = (0..=MAX_COMPLETED_SESSIONS_PER_HEARTBEAT as u64)
-            .map(raw_session)
-            .collect();
-        let tracker = TelemetrySessionTracker::default();
-        tracker.restore_completed(full);
-        tracker.restore_completed(vec![raw_session(9_999)]);
-        let len = tracker
-            .completed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len();
-        assert_eq!(len, MAX_COMPLETED_SESSIONS_PER_HEARTBEAT);
-    }
-
-    #[test]
     fn player_uuid_anonymization_is_deterministic_per_server_and_isolated_across_servers() {
         let key_a = SigningKey::from_bytes(&[11u8; 32]);
         let key_b = SigningKey::from_bytes(&[22u8; 32]);
@@ -1820,94 +1372,5 @@ mod tests {
         );
         assert_eq!(anon_a1, anon_a2);
         assert_ne!(anon_a1, anon_b);
-    }
-
-    #[test]
-    fn live_signing_key_is_preferred_over_disk() {
-        let live = SigningKey::from_bytes(&[9u8; 32]);
-        let disk = SigningKey::from_bytes(&[8u8; 32]);
-        let resolved = choose_signing_key(Some(&live), || disk.clone());
-        assert_eq!(
-            resolved.verifying_key().to_bytes(),
-            live.verifying_key().to_bytes()
-        );
-        let from_disk = choose_signing_key(None, || disk.clone());
-        assert_eq!(
-            from_disk.verifying_key().to_bytes(),
-            disk.verifying_key().to_bytes()
-        );
-    }
-
-    #[test]
-    fn replay_nonce_guard_rejects_captured_request() {
-        let cache = NonceCache::new();
-        let signing_key = SigningKey::from_bytes(&[13u8; 32]);
-        let timestamp_str = "1757185000";
-        let now = 1_757_185_000u64;
-
-        let mut body = serde_json::json!({ "server_type": "pumpkin" });
-        body[NONCE_FIELD] = serde_json::Value::String(generate_nonce());
-        let body_bytes = serde_json::to_vec(&body).unwrap();
-        let (pubkey_hex, sig_hex) =
-            sign_telemetry_payload(&signing_key, timestamp_str, &body_bytes);
-
-        // First delivery of the signed request is accepted.
-        assert!(
-            verify_telemetry_request_with_replay_protection(
-                &cache,
-                &pubkey_hex,
-                &sig_hex,
-                timestamp_str,
-                &body_bytes,
-                now
-            )
-            .is_ok()
-        );
-
-        // Replaying the exact captured request is rejected by the nonce cache.
-        assert_eq!(
-            verify_telemetry_request_with_replay_protection(
-                &cache,
-                &pubkey_hex,
-                &sig_hex,
-                timestamp_str,
-                &body_bytes,
-                now
-            ),
-            Err(TelemetryVerificationError::ReplayDetected)
-        );
-
-        // A request carrying a fresh signed nonce is accepted.
-        body[NONCE_FIELD] = serde_json::Value::String(generate_nonce());
-        let fresh_body = serde_json::to_vec(&body).unwrap();
-        let (fresh_pubkey, fresh_sig) =
-            sign_telemetry_payload(&signing_key, timestamp_str, &fresh_body);
-        assert!(
-            verify_telemetry_request_with_replay_protection(
-                &cache,
-                &fresh_pubkey,
-                &fresh_sig,
-                timestamp_str,
-                &fresh_body,
-                now
-            )
-            .is_ok()
-        );
-
-        // A signed body without a nonce is rejected.
-        let no_nonce =
-            serde_json::to_vec(&serde_json::json!({ "server_type": "pumpkin" })).unwrap();
-        let (pk, sig) = sign_telemetry_payload(&signing_key, timestamp_str, &no_nonce);
-        assert_eq!(
-            verify_telemetry_request_with_replay_protection(
-                &cache,
-                &pk,
-                &sig,
-                timestamp_str,
-                &no_nonce,
-                now
-            ),
-            Err(TelemetryVerificationError::InvalidNonce)
-        );
     }
 }

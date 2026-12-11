@@ -1092,7 +1092,7 @@ impl TrialSpawner {
 
             if !crate::entity::r#type::check_spawn_rules(
                 entity_type,
-                world,
+                world.as_ref(),
                 &BlockPos::floored_v(spawn_pos),
                 world.is_thundering(),
                 crate::entity::mob::spawn::EntitySpawnReason::TrialSpawner,
@@ -1157,7 +1157,7 @@ impl TrialSpawner {
                 spawner_pos,
             );
         if let Some(server) = world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
         }
         if event.cancelled {
             return None;
@@ -1604,8 +1604,11 @@ impl BlockEntity for TrialSpawnerBlockEntity {
     fn tick(&self, world: &Arc<World>) {
         let block_id = world.get_block_state_id(&self.position);
         let block = world.get_block(&self.position);
-        let is_ominous = block.id == pumpkin_data::BlockId::TRIAL_SPAWNER
-            && TrialSpawnerLikeProperties::from_state_id(block_id).ominous;
+        let is_ominous = if block.id == pumpkin_data::BlockId::TRIAL_SPAWNER {
+            TrialSpawnerLikeProperties::from_state_id(block_id).ominous
+        } else {
+            false
+        };
 
         if let Ok(mut spawner) = self.trial_spawner.lock() {
             spawner.tick_server(world, self.position, is_ominous);
@@ -1730,31 +1733,5 @@ mod tests {
         assert_eq!(loaded.config.target_cooldown_length, 36000);
         assert_eq!(loaded.config.required_player_range, 14);
         assert!(loaded.data.registered_players.contains(&test_uuid));
-    }
-
-    #[test]
-    fn trial_spawner_override_entity_regenerates_potentials() {
-        // Vanilla FullConfig.overrideEntity -> TrialSpawnerConfig.withSpawning replaces
-        // spawn potentials with a single weighted entry for the new type, keeping the rest.
-        let config = TrialSpawnerFullConfig::default();
-        let overridden = config.override_entity(&EntityType::PIG);
-        assert_eq!(overridden.normal.spawn_potentials.len(), 1);
-        assert_eq!(
-            overridden.normal.spawn_potentials[0].data.entity_type,
-            Some(&EntityType::PIG)
-        );
-        assert_eq!(
-            overridden.ominous.spawn_potentials[0].data.entity_type,
-            Some(&EntityType::PIG)
-        );
-        assert_eq!(
-            overridden.target_cooldown_length,
-            config.target_cooldown_length
-        );
-        assert_eq!(
-            overridden.required_player_range,
-            config.required_player_range
-        );
-        assert_eq!(overridden.normal.total_mobs, config.normal.total_mobs);
     }
 }

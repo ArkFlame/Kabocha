@@ -33,60 +33,20 @@ impl JavaClient {
                     let world = entity.world.load_full();
                     let (block, state) = world.get_block_and_state(&position);
 
-                    // Vanilla `ServerPlayerGameMode.handleBlockBreakAction` rejects digs above the
-                    // build limit before any other check, resyncing the block without a message.
-                    if position.0.y > world.get_top_y() {
-                        player.try_send_client_packet(&CBlockUpdate::new(
-                            position,
-                            VarInt(i32::from(state.id.as_u16())),
-                        ));
-                        self.update_sequence(player_action.sequence.0);
-                        return;
-                    }
-
-                    // Vanilla `Level.mayInteract` rejects dig starts inside spawn protection
-                    // before any interaction handling, so no crack animation is started.
-                    if world.is_in_spawn_protection(player, &position) {
-                        player.send_system_message(&TextComponent::translate_cross(
-                            pumpkin_data::translation::java::BUILD_SPAWN_PROTECTION,
-                            pumpkin_data::translation::java::BUILD_SPAWN_PROTECTION,
-                            [TextComponent::text(player.gameprofile.name.clone())],
-                        ));
-                        player.try_send_client_packet(&CBlockUpdate::new(
-                            position,
-                            VarInt(i32::from(state.id.as_u16())),
-                        ));
-                        self.update_sequence(player_action.sequence.0);
-                        return;
-                    }
-
-                    // Vanilla `blockActionRestricted` (adventure mode, map restrictions) rejects the
-                    // dig before any damage event fires, so plugins never see a blocked dig.
-                    let gamemode = player.gamemode.load();
-                    if player.cannot_mine_block(Some(server), block, gamemode) {
-                        player.try_send_client_packet(&CBlockUpdate::new(
-                            position,
-                            VarInt(i32::from(state.id.as_u16())),
-                        ));
-                        self.update_sequence(player_action.sequence.0);
-                        return;
-                    }
-
                     if let Some(server_arc) = world.server.upgrade() {
                         let mut interact_event = PlayerInteractEvent::new(
                             player,
                             InteractAction::LeftClickBlock,
                             block,
                             Some(position),
+                            BlockDirection::try_from(i32::from(player_action.face)).ok(),
+                            Hand::Right,
                         );
-                        server_arc
+                        interact_event = server_arc
                             .plugin_manager
-                            .fire_blocking(&server_arc, &mut interact_event);
+                            .fire_blocking(&server_arc, interact_event);
                         if interact_event.cancelled {
-                            player.try_send_client_packet(&CBlockUpdate::new(
-                                position,
-                                VarInt(i32::from(state.id.as_u16())),
-                            ));
+                            self.sync_block_state_to_client(&world, position);
                             self.update_sequence(player_action.sequence.0);
                             return;
                         }
@@ -98,15 +58,23 @@ impl JavaClient {
                                 position,
                                 false,
                             );
-                        server_arc
-                            .plugin_manager
-                            .fire_blocking(&server_arc, &mut event);
+                        event = server_arc.plugin_manager.fire_blocking(&server_arc, event);
                         if event.cancelled {
                             self.update_sequence(player_action.sequence.0);
                             return;
                         }
                     }
 
+                    let gamemode = player.gamemode.load();
+                    let cannot_mine = player.cannot_mine_block(Some(server), block, gamemode);
+                    if cannot_mine {
+                        self.sync_block_state_to_client(&world, position);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
+
+                    // TODO: do validation
+                    // TODO: Config
                     if gamemode == GameMode::Creative {
                         // Block break & play sound
                         let new_state = world.break_block(
@@ -165,23 +133,10 @@ impl JavaClient {
                             }
                             self.sync_block_state_to_client(&world, position);
                         } else {
-                            // Vanilla handleBlockBreakAction resyncs the previous target when a
-                            // new dig starts while one is already in progress, clearing its crack.
-                            if player.mining.load(Ordering::Relaxed) {
-                                let old_pos = *player
-                                    .mining_pos
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if old_pos != position {
-                                    world.set_block_breaking(
-                                        entity,
-                                        old_pos,
-                                        BlockBreakingProgress::Stop,
-                                    );
-                                    self.sync_block_state_to_client(&world, old_pos);
-                                }
-                            }
                             player.mining.store(true, Ordering::Relaxed);
+                            player
+                                .mining_face
+                                .store(player_action.face, Ordering::Relaxed);
                             *player
                                 .mining_pos
                                 .lock()
@@ -217,7 +172,7 @@ impl JavaClient {
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
                     if let Some(server_arc) = world.server.upgrade() {
-                        let mut abort_event = crate::plugin::api::events::block::block_damage_abort::BlockDamageAbortEvent::new(
+                        let abort_event = crate::plugin::api::events::block::block_damage_abort::BlockDamageAbortEvent::new(
                             player.clone(),
                             player_action.position,
                             world.clone(),
@@ -225,30 +180,15 @@ impl JavaClient {
                         );
                         server_arc
                             .plugin_manager
-                            .fire_blocking(&server_arc, &mut abort_event);
+                            .fire_blocking(&server_arc, abort_event);
                     }
 
-                    // Vanilla abortDestroyBlock clears the destroy state, stops the crack on the
-                    // stored target when it differs, and stops it on the reported position.
-                    let mined_pos = *player
-                        .mining_pos
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    player.reset_mining();
-                    *player
-                        .mining_pos
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = BlockPos::ZERO;
-                    if mined_pos != BlockPos::ZERO && mined_pos != player_action.position {
-                        world.set_block_breaking(entity, mined_pos, BlockBreakingProgress::Stop);
-                    }
+                    player.mining.store(false, Ordering::Relaxed);
                     world.set_block_breaking(
                         entity,
                         player_action.position,
                         BlockBreakingProgress::Stop,
                     );
-                    // The miner is excluded from set_block_breaking, so resync its own view.
-                    self.sync_block_state_to_client(&world, player_action.position);
                     self.update_sequence(player_action.sequence.0);
                 }
                 Status::FinishedDigging => {
@@ -319,18 +259,10 @@ impl JavaClient {
                     self.update_sequence(player_action.sequence.0);
                 }
                 Status::DropItem => {
-                    // Vanilla `handleBlockBreakAction` ignores item drops and hand swaps in
-                    // spectator mode.
-                    if player.gamemode.load() != GameMode::Spectator {
-                        player.drop_held_item(false);
-                    }
-                    self.update_sequence(player_action.sequence.0);
+                    player.drop_held_item(false);
                 }
                 Status::DropItemStack => {
-                    if player.gamemode.load() != GameMode::Spectator {
-                        player.drop_held_item(true);
-                    }
-                    self.update_sequence(player_action.sequence.0);
+                    player.drop_held_item(true);
                 }
                 Status::ReleaseItemInUse => {
                     let item_in_use = player
@@ -344,16 +276,11 @@ impl JavaClient {
                     }
 
                     player.living_entity.clear_active_hand();
-                    self.update_sequence(player_action.sequence.0);
                 }
                 Status::SwapItem => {
-                    if player.gamemode.load() != GameMode::Spectator {
-                        player.swap_item();
-                    }
-                    self.update_sequence(player_action.sequence.0);
+                    player.swap_item();
                 }
                 Status::SpearJab => {
-                    self.update_sequence(player_action.sequence.0);
                     if player.gamemode.load() == GameMode::Spectator {
                         return;
                     }
@@ -361,9 +288,11 @@ impl JavaClient {
                     let stack = player.inventory().held_item();
                     server.item_registry.on_spear_jab(&stack, player);
                 }
-                // The block being mined does not change, so there is nothing to update
+                // Only the face changes; it is the data of the mining world events.
                 Status::ChangeDestroyDirection => {
-                    self.update_sequence(player_action.sequence.0);
+                    player
+                        .mining_face
+                        .store(player_action.face, Ordering::Relaxed);
                 }
             },
             Err(_) => self.try_kick(&TextComponent::text("Invalid status")),
@@ -386,5 +315,14 @@ impl JavaClient {
             position,
             VarInt(i32::from(synced_state_id.as_u16())),
         ));
+        // A predicted break removed the client's block entity; the block update alone recreates
+        // it empty (sign text, banner patterns, skull profile... vanish). Re-send its data after
+        // the block-change ACK so the client applies it to the restored block.
+        if world.get_block_entity(&position).is_some() {
+            self.pending_block_entity_resync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(position);
+        }
     }
 }

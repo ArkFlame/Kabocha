@@ -21,7 +21,7 @@ impl SpiderAttackGoal {
 
 impl Goal for SpiderAttackGoal {
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
-        self.melee_attack_goal.can_start(mob) && !mob.is_vehicle()
+        self.melee_attack_goal.can_start(mob) && !mob.get_entity().has_passengers()
     }
 
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {

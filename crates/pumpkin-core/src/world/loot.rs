@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use crate::{block::entities::BlockEntity, entity::EntityBase, world::World};
+use crate::{entity::EntityBase, world::World};
 use pumpkin_data::BlockState;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::data_component_impl::EnchantmentsImpl;
@@ -19,15 +17,11 @@ use pumpkin_util::random::{RandomImpl, xoroshiro128::Xoroshiro};
 mod generation;
 mod predicates;
 
-pub(crate) use predicates::is_open_water_at;
-
 #[derive(Default, Clone)]
 pub struct LootContextParameters<'a> {
     pub world: Option<&'a World>,
     pub explosion_radius: Option<f32>,
     pub block_state: Option<&'static BlockState>,
-    /// Block entity owning the loot, kept until functions run even if the block is gone.
-    pub block_entity: Option<Arc<dyn BlockEntity>>,
     pub killed_by_player: Option<bool>,
     pub luck: f32,
     pub this_entity: Option<&'a dyn EntityBase>,
@@ -136,7 +130,7 @@ fn weather_matches(
     }) && thundering.is_none_or(|value| {
         params
             .is_thundering
-            .or_else(|| params.world.map(World::is_thundering))
+            .or_else(|| params.world.map(World::is_thunderstorm))
             .unwrap_or(false)
             == value
     })
@@ -175,7 +169,7 @@ fn check_dynamic_condition(
         DynamicLootCondition::KilledByPlayer => params.killed_by_player.unwrap_or(false),
         DynamicLootCondition::SurvivesExplosion => params
             .explosion_radius
-            .is_none_or(|radius| rng.next_f32() <= 1.0 / radius),
+            .is_none_or(|radius| radius <= 1.0 || rng.next_f32() <= 1.0 / radius),
         DynamicLootCondition::RandomChance { chance } => rng.next_f32() < *chance,
         DynamicLootCondition::RandomChanceWithEnchantmentLevel {
             base,
@@ -222,11 +216,9 @@ fn check_dynamic_condition(
         DynamicLootCondition::Inverted(cond) => {
             !check_dynamic_condition(cond, has_silk_touch, has_shears, params, rng)
         }
-        DynamicLootCondition::EntityOnFire => params.is_on_fire.unwrap_or_else(|| {
-            params
-                .this_entity
-                .is_some_and(|entity| entity.get_entity().is_on_fire())
-        }),
+        DynamicLootCondition::EntityOnFire => params
+            .is_on_fire
+            .unwrap_or_else(|| params.this_entity.is_some_and(EntityBase::is_on_fire)),
         DynamicLootCondition::DirectAttackerWeaponEnchantment(tag) => {
             direct_attacker_weapon_has_enchantment(params, tag)
         }
@@ -279,7 +271,7 @@ fn check_condition(
         LootCondition::KilledByPlayer => params.killed_by_player.unwrap_or(false),
         LootCondition::SurvivesExplosion => params
             .explosion_radius
-            .is_none_or(|radius| rng.next_f32() <= 1.0 / radius),
+            .is_none_or(|radius| radius <= 1.0 || rng.next_f32() <= 1.0 / radius),
         LootCondition::RandomChance { chance } => rng.next_f32() < chance,
         LootCondition::RandomChanceWithEnchantmentLevel {
             base,
@@ -323,11 +315,9 @@ fn check_condition(
         LootCondition::AnyOf(conditions) => conditions
             .iter()
             .any(|c| check_condition(*c, has_silk_touch, has_shears, params, rng)),
-        LootCondition::EntityOnFire => params.is_on_fire.unwrap_or_else(|| {
-            params
-                .this_entity
-                .is_some_and(|entity| entity.get_entity().is_on_fire())
-        }),
+        LootCondition::EntityOnFire => params
+            .is_on_fire
+            .unwrap_or_else(|| params.this_entity.is_some_and(EntityBase::is_on_fire)),
         LootCondition::DirectAttackerWeaponEnchantment(tag) => {
             direct_attacker_weapon_has_enchantment(params, tag)
         }
@@ -379,7 +369,6 @@ fn apply_bonus_formula(
             let bound = fortune_level
                 .saturating_mul(bonus_multiplier)
                 .saturating_add(1);
-            // Vanilla UniformBonusCount has no level guard: it always draws nextInt(bound), even at level 0.
             if bound > 0 {
                 base_count.saturating_add(rng.next_bounded_i32(bound))
             } else {
@@ -513,9 +502,11 @@ pub fn evaluate_predicate_value(
     })
     .map_or_else(
         || {
-            value.is_object()
-                && params.this_entity.is_some()
-                && predicates::matches_entity(LootEntityTarget::This, value, params)
+            if value.is_object() && params.this_entity.is_some() {
+                predicates::matches_entity(LootEntityTarget::This, value, params)
+            } else {
+                false
+            }
         },
         |cond| {
             let has_silk_touch = params.tool.as_ref().is_some_and(|tool| {

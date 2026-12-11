@@ -1,24 +1,22 @@
 use std::fs;
 
-use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::NamedColor;
-use pumpkin_util::version::LAST_PRE_MINOR_DATA_PACK_FORMAT;
 use tracing::error;
 
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::component::ComponentArgumentType;
 use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::context::command_context::CommandContext;
+use crate::command::errors::command_syntax_error::CommandSyntaxError;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
 use crate::command::suggestion::provider::{SuggestionProvider, SuggestionProviderResult};
 use crate::command::suggestion::suggestions::SuggestionsBuilder;
-use crate::data::datapack::{DatapackEnablePosition, DatapackError, DatapackManager};
 use crate::server::Server;
 
 const DESCRIPTION: &str = "Controls loaded data packs.";
@@ -34,9 +32,19 @@ static ERROR_ENABLE_FAILED: CommandErrorType<1> = CommandErrorType::new(
     translation::java::COMMANDS_DATAPACK_ENABLE_FAILED,
 );
 
+static ERROR_ENABLE_NO_FLAGS: CommandErrorType<2> = CommandErrorType::new(
+    translation::java::COMMANDS_DATAPACK_ENABLE_FAILED_NO_FLAGS,
+    translation::java::COMMANDS_DATAPACK_ENABLE_FAILED_NO_FLAGS,
+);
+
 static ERROR_DISABLE_FAILED: CommandErrorType<1> = CommandErrorType::new(
     translation::java::COMMANDS_DATAPACK_DISABLE_FAILED,
     translation::java::COMMANDS_DATAPACK_DISABLE_FAILED,
+);
+
+static ERROR_DISABLE_FEATURE: CommandErrorType<1> = CommandErrorType::new(
+    translation::java::COMMANDS_DATAPACK_DISABLE_FAILED_FEATURE,
+    translation::java::COMMANDS_DATAPACK_DISABLE_FAILED_FEATURE,
 );
 
 static ERROR_CREATE_ALREADY_EXISTS: CommandErrorType<1> = CommandErrorType::new(
@@ -54,28 +62,6 @@ static ERROR_CREATE_IO_FAILURE: CommandErrorType<1> = CommandErrorType::new(
     translation::java::COMMANDS_DATAPACK_CREATE_IO_FAILURE,
 );
 
-/// Maps a typed datapack error onto the vanilla command error type.
-const fn error_type_for(error: &DatapackError) -> &'static CommandErrorType<1> {
-    match error {
-        DatapackError::Unknown(_) | DatapackError::UnknownAnchor(_) => &ERROR_UNKNOWN_DATAPACK,
-        DatapackError::AlreadyEnabled(_) | DatapackError::Incompatible(_) => &ERROR_ENABLE_FAILED,
-        DatapackError::NotEnabled(_) | DatapackError::Embedded(_) => &ERROR_DISABLE_FAILED,
-    }
-}
-
-/// Vanilla `StringArgumentType.escapeIfRequired`: quote and escape only when the
-/// id has characters outside the unquoted-string set.
-fn escape_if_required(id: &str) -> String {
-    if id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.'))
-    {
-        return id.to_owned();
-    }
-    let escaped = id.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
-}
-
 fn get_enabled_packs(server: &Server) -> Vec<String> {
     crate::data::datapack::DatapackManager::get_enabled_packs(server)
 }
@@ -84,20 +70,40 @@ fn get_available_packs(server: &Server) -> Vec<String> {
     crate::data::datapack::DatapackManager::get_available_packs(server)
 }
 
-fn format_pack(name: &str) -> TextComponent {
-    TextComponent::text(format!("[{name}]")).color_named(NamedColor::Green)
+fn find_pack_name(server: &Server, input: &str) -> Option<String> {
+    crate::data::datapack::DatapackManager::find_pack_name(server, input)
 }
 
-/// Vanilla `ReloadCommand.reloadPacks` reports `commands.reload.failure` to the
-/// source when the reload fails after an enable or disable.
-fn send_reload_failure(context: &CommandContext<'_>, reload: &Result<(), String>) {
-    if reload.is_err() {
-        context.source.send_error(TextComponent::translate_cross(
-            translation::java::COMMANDS_RELOAD_FAILURE,
-            translation::java::COMMANDS_RELOAD_FAILURE,
-            [],
-        ));
+/// Vanilla `DataPackCommand.getPack` after the enabled check: a feature pack can't be disabled,
+/// and no pack whose flags this world doesn't have is accepted.
+fn check_flags(server: &Server, pack: &str, enabling: bool) -> Result<(), CommandSyntaxError> {
+    if !enabling && crate::data::datapack::DatapackManager::is_feature_pack(pack) {
+        return Err(
+            ERROR_DISABLE_FEATURE.create_without_context(TextComponent::text(pack.to_owned()))
+        );
     }
+    let missing = match crate::data::datapack::DatapackManager::missing_features(server, pack) {
+        Some(missing) => missing,
+        // An enabled pack that became unreadable requests nothing, so it stays removable.
+        None if !enabling => Vec::new(),
+        // Vanilla doesn't know a pack it can't read.
+        None => {
+            return Err(
+                ERROR_UNKNOWN_DATAPACK.create_without_context(TextComponent::text(pack.to_owned()))
+            );
+        }
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ERROR_ENABLE_NO_FLAGS.create_without_context_args_slice(&[
+        TextComponent::text(pack.to_owned()),
+        TextComponent::text(missing.join(", ")),
+    ]))
+}
+
+fn format_pack(name: &str) -> TextComponent {
+    TextComponent::text(format!("[{name}]")).color_named(NamedColor::Green)
 }
 
 struct AvailablePackSuggestionProvider;
@@ -109,10 +115,19 @@ impl SuggestionProvider for AvailablePackSuggestionProvider {
         mut builder: SuggestionsBuilder,
     ) -> SuggestionProviderResult {
         let server = context.server();
-        // Vanilla suggests each available pack id verbatim, unescaped
-        // (DataPackCommand.UNSELECTED_PACKS).
         for pack in get_available_packs(server) {
-            builder = builder.suggest(pack);
+            if pack.contains(' ') || pack.contains('/') {
+                builder = builder.suggest(format!("\"{pack}\""));
+            } else {
+                builder = builder.suggest(pack.clone());
+            }
+            if let Some(short) = pack.strip_prefix("file/") {
+                if short.contains(' ') {
+                    builder = builder.suggest(format!("\"{short}\""));
+                } else {
+                    builder = builder.suggest(short.to_string());
+                }
+            }
         }
         builder.build()
     }
@@ -127,9 +142,19 @@ impl SuggestionProvider for EnabledPackSuggestionProvider {
         mut builder: SuggestionsBuilder,
     ) -> SuggestionProviderResult {
         let server = context.server();
-        // Vanilla suggests each selected pack id once, escaped (DataPackCommand.SELECTED_PACKS).
         for pack in get_enabled_packs(server) {
-            builder = builder.suggest(escape_if_required(&pack));
+            if pack.contains(' ') || pack.contains('/') {
+                builder = builder.suggest(format!("\"{pack}\""));
+            } else {
+                builder = builder.suggest(pack.clone());
+            }
+            if let Some(short) = pack.strip_prefix("file/") {
+                if short.contains(' ') {
+                    builder = builder.suggest(format!("\"{short}\""));
+                } else {
+                    builder = builder.suggest(short.to_string());
+                }
+            }
         }
         builder.build()
     }
@@ -154,7 +179,7 @@ impl CommandExecutor for DatapackListExecutor {
             ListFilter::All => {
                 send_enabled_list(context, &enabled);
                 send_available_list(context, &available);
-                Ok((enabled.len() + available.len()) as i32)
+                Ok(enabled.len() as i32)
             }
             ListFilter::Enabled => {
                 send_enabled_list(context, &enabled);
@@ -235,32 +260,52 @@ impl CommandExecutor for DatapackEnableExecutor {
         let name_str = StringArgumentType::get(context, "name")?;
         let server = context.server();
 
-        let position = match self.0 {
-            EnablePosition::First => DatapackEnablePosition::First,
-            EnablePosition::Last => DatapackEnablePosition::Last,
+        let Some(resolved_name) = find_pack_name(server, name_str) else {
+            return Err(ERROR_UNKNOWN_DATAPACK
+                .create_without_context(TextComponent::text(name_str.to_string())));
         };
-        let (resolved, reload) =
-            match DatapackManager::enable_pack_checked(server, name_str, position) {
-                Ok(result) => result,
-                Err(err) => {
-                    let error_type = error_type_for(&err);
-                    return Err(
-                        error_type.create_without_context(TextComponent::text(err.into_message()))
-                    );
+
+        let enabled = get_enabled_packs(server);
+        if enabled.contains(&resolved_name) {
+            return Err(
+                ERROR_ENABLE_FAILED.create_without_context(TextComponent::text(resolved_name))
+            );
+        }
+        check_flags(server, &resolved_name, true)?;
+
+        let target = resolved_name.clone();
+        let pos = self.0;
+        server.level_info.rcu(|level_info| {
+            let mut new_info = (**level_info).clone();
+            new_info.data_packs.disabled.retain(|p| p != &target);
+            new_info.data_packs.enabled.retain(|p| p != &target);
+            match pos {
+                EnablePosition::First => {
+                    new_info.data_packs.enabled.insert(0, target.clone());
                 }
-            };
+                EnablePosition::Last => {
+                    new_info.data_packs.enabled.push(target.clone());
+                }
+            }
+            new_info
+        });
+
+        if let Err(err) = server.save_world_info() {
+            error!("Failed to save world info: {err}");
+        }
+
+        server.reload_datapacks(server);
 
         context.source.send_feedback(
             TextComponent::translate_cross(
                 translation::java::COMMANDS_DATAPACK_MODIFY_ENABLE,
                 translation::java::COMMANDS_DATAPACK_MODIFY_ENABLE,
-                [format_pack(&resolved)],
+                [format_pack(&resolved_name)],
             ),
             true,
         );
 
-        send_reload_failure(context, &reload);
-        Ok(get_enabled_packs(server).len() as i32)
+        Ok(server.level_info.load().data_packs.enabled.len() as i32)
     }
 }
 
@@ -278,32 +323,75 @@ impl CommandExecutor for DatapackEnableExistingExecutor {
         let existing_str = StringArgumentType::get(context, "existing")?;
         let server = context.server();
 
-        let position = match self.0 {
-            BeforeOrAfter::Before => DatapackEnablePosition::Before(existing_str.to_string()),
-            BeforeOrAfter::After => DatapackEnablePosition::After(existing_str.to_string()),
+        let Some(target_pack) = find_pack_name(server, name_str) else {
+            return Err(ERROR_UNKNOWN_DATAPACK
+                .create_without_context(TextComponent::text(name_str.to_string())));
         };
-        let (resolved, reload) =
-            match DatapackManager::enable_pack_checked(server, name_str, position) {
-                Ok(result) => result,
-                Err(err) => {
-                    let error_type = error_type_for(&err);
-                    return Err(
-                        error_type.create_without_context(TextComponent::text(err.into_message()))
-                    );
-                }
-            };
+
+        let enabled = get_enabled_packs(server);
+        if enabled.contains(&target_pack) {
+            return Err(
+                ERROR_ENABLE_FAILED.create_without_context(TextComponent::text(target_pack))
+            );
+        }
+        check_flags(server, &target_pack, true)?;
+
+        // Vanilla resolves `existing` like a pack to disable, feature check included.
+        let Some(existing_pack) = find_pack_name(server, existing_str) else {
+            return Err(ERROR_UNKNOWN_DATAPACK
+                .create_without_context(TextComponent::text(existing_str.to_string())));
+        };
+        if !enabled.contains(&existing_pack) {
+            return Err(
+                ERROR_DISABLE_FAILED.create_without_context(TextComponent::text(existing_pack))
+            );
+        }
+        check_flags(server, &existing_pack, false)?;
+
+        let target = target_pack.clone();
+        let existing = existing_pack;
+        let before_or_after = self.0;
+        server.level_info.rcu(|level_info| {
+            let mut new_info = (**level_info).clone();
+            new_info.data_packs.disabled.retain(|p| p != &target);
+            new_info.data_packs.enabled.retain(|p| p != &target);
+
+            if let Some(idx) = new_info
+                .data_packs
+                .enabled
+                .iter()
+                .position(|p| p == &existing)
+            {
+                let insert_pos = match before_or_after {
+                    BeforeOrAfter::Before => idx,
+                    BeforeOrAfter::After => idx + 1,
+                };
+                new_info
+                    .data_packs
+                    .enabled
+                    .insert(insert_pos, target.clone());
+            } else {
+                new_info.data_packs.enabled.push(target.clone());
+            }
+            new_info
+        });
+
+        if let Err(err) = server.save_world_info() {
+            error!("Failed to save world info: {err}");
+        }
+
+        server.reload_datapacks(server);
 
         context.source.send_feedback(
             TextComponent::translate_cross(
                 translation::java::COMMANDS_DATAPACK_MODIFY_ENABLE,
                 translation::java::COMMANDS_DATAPACK_MODIFY_ENABLE,
-                [format_pack(&resolved)],
+                [format_pack(&target_pack)],
             ),
             true,
         );
 
-        send_reload_failure(context, &reload);
-        Ok(get_enabled_packs(server).len() as i32)
+        Ok(server.level_info.load().data_packs.enabled.len() as i32)
     }
 }
 
@@ -314,82 +402,64 @@ impl CommandExecutor for DatapackDisableExecutor {
         let name_str = StringArgumentType::get(context, "name")?;
         let server = context.server();
 
-        let (resolved, reload) = match DatapackManager::disable_pack_checked(server, name_str) {
-            Ok(result) => result,
-            Err(err) => {
-                let error_type = error_type_for(&err);
-                return Err(
-                    error_type.create_without_context(TextComponent::text(err.into_message()))
-                );
-            }
+        let Some(target_pack) =
+            crate::data::datapack::DatapackManager::find_pack_to_disable(server, name_str)
+        else {
+            return Err(ERROR_DISABLE_FAILED
+                .create_without_context(TextComponent::text(name_str.to_string())));
         };
+
+        let enabled = get_enabled_packs(server);
+        if !enabled.contains(&target_pack) {
+            return Err(ERROR_DISABLE_FAILED
+                .create_without_context(TextComponent::text(name_str.to_string())));
+        }
+
+        // TODO vanilla lets `vanilla` be disabled; Pumpkin always loads its embedded packs.
+        if crate::data::datapack::DatapackManager::is_embedded_pack(&target_pack) {
+            return Err(
+                ERROR_DISABLE_FAILED.create_without_context(TextComponent::text(target_pack))
+            );
+        }
+        check_flags(server, &target_pack, false)?;
+
+        let target = target_pack.clone();
+        server.level_info.rcu(|level_info| {
+            let mut new_info = (**level_info).clone();
+            new_info.data_packs.enabled.retain(|p| p != &target);
+            if !new_info.data_packs.disabled.contains(&target) {
+                new_info.data_packs.disabled.push(target.clone());
+            }
+            new_info
+        });
+
+        if let Err(err) = server.save_world_info() {
+            error!("Failed to save world info: {err}");
+        }
+
+        server.reload_datapacks(server);
 
         context.source.send_feedback(
             TextComponent::translate_cross(
                 translation::java::COMMANDS_DATAPACK_MODIFY_DISABLE,
                 translation::java::COMMANDS_DATAPACK_MODIFY_DISABLE,
-                [format_pack(&resolved)],
+                [format_pack(&target_pack)],
             ),
             true,
         );
 
-        send_reload_failure(context, &reload);
-        Ok(get_enabled_packs(server).len() as i32)
+        Ok(server.level_info.load().data_packs.enabled.len() as i32)
     }
 }
 
-/// Matches vanilla `FileUtil.isValidPathSegment` and `isPathPartPortable` for
-/// the folder name written by `datapack create`.
 fn is_valid_pack_name(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
-        return false;
-    }
-    if name
-        .chars()
-        .any(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit() && !matches!(c, '-' | '_' | '.'))
-    {
-        return false;
-    }
-    !is_reserved_windows_name(name)
-}
-
-/// Vanilla `FileUtil.RESERVED_WINDOWS_FILENAMES`: a trailing dot or a device
-/// name, with an optional extension, is not portable.
-fn is_reserved_windows_name(name: &str) -> bool {
-    if name.ends_with('.') {
-        return true;
-    }
-    let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
-    let stem = stem.to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$") {
-        return true;
-    }
-    let bytes = stem.as_bytes();
-    (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && bytes.len() == 4
-        && bytes[3].is_ascii_digit()
-        && bytes[3] != b'0'
-}
-
-/// Builds the `pack.mcmeta` content for a newly created data pack.
-///
-/// Vanilla switches from the legacy `pack_format` field to `min_format`/`max_format`
-/// once the format passes `LAST_PRE_MINOR_DATA_PACK_FORMAT`.
-fn pack_mcmeta_content(description: &serde_json::Value) -> serde_json::Value {
-    let format = CURRENT_MC_VERSION.data_pack_format();
-    let pack = if format > LAST_PRE_MINOR_DATA_PACK_FORMAT {
-        serde_json::json!({
-            "min_format": format,
-            "max_format": format,
-            "description": description
-        })
-    } else {
-        serde_json::json!({
-            "pack_format": format,
-            "description": description
-        })
-    };
-    serde_json::json!({ "pack": pack })
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
 struct DatapackCreateExecutor;
@@ -421,7 +491,12 @@ impl CommandExecutor for DatapackCreateExecutor {
                 .create_without_context(TextComponent::text(name_str.to_string())));
         }
 
-        let mcmeta_content = pack_mcmeta_content(&description);
+        let mcmeta_content = serde_json::json!({
+            "pack": {
+                "pack_format": 61,
+                "description": description
+            }
+        });
 
         let mcmeta_path = pack_dir.join("pack.mcmeta");
         let mcmeta_str = match serde_json::to_string_pretty(&mcmeta_content) {
@@ -492,6 +567,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             .executes(DatapackDisableExecutor),
     );
 
+    // TODO vanilla requires `LEVEL_OWNERS` for `create`, the rest only `LEVEL_GAMEMASTERS`.
     let create_builder = literal("create").then(
         // `datapack create <id> <description>`: both required, as vanilla.
         argument("id", StringArgumentType::SingleWord)
@@ -513,31 +589,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escape_if_required_quotes_only_non_bare_ids() {
-        assert_eq!(escape_if_required("file-pack_1.0+x"), "file-pack_1.0+x");
-        assert_eq!(escape_if_required("file/my pack"), "\"file/my pack\"");
-        assert_eq!(escape_if_required("a\"b\\c"), "\"a\\\"b\\\\c\"");
-    }
-
-    #[test]
     fn valid_pack_name_check() {
         assert!(is_valid_pack_name("my_pack"));
         assert!(is_valid_pack_name("test-1.0"));
         assert!(is_valid_pack_name("pack123"));
-        assert!(is_valid_pack_name(".hidden"));
 
         assert!(!is_valid_pack_name(""));
-        assert!(!is_valid_pack_name("."));
-        assert!(!is_valid_pack_name(".."));
         assert!(!is_valid_pack_name("../hack"));
         assert!(!is_valid_pack_name("folder/pack"));
         assert!(!is_valid_pack_name("pack\\test"));
         assert!(!is_valid_pack_name("invalid char"));
-        assert!(!is_valid_pack_name("MyPack"));
-        assert!(!is_valid_pack_name("pack."));
-        assert!(!is_valid_pack_name("CON"));
-        assert!(!is_valid_pack_name("com1.txt"));
-        assert!(!is_valid_pack_name("lpt9"));
     }
 
     #[test]
@@ -548,12 +609,14 @@ mod tests {
 
     #[test]
     fn pack_mcmeta_json_structure() {
-        let description = serde_json::Value::String("Test description".to_string());
-        let mcmeta_str = serde_json::to_string(&pack_mcmeta_content(&description)).unwrap();
-        let format = CURRENT_MC_VERSION.data_pack_format();
-        assert!(mcmeta_str.contains(&format!("\"min_format\":{format}")));
-        assert!(mcmeta_str.contains(&format!("\"max_format\":{format}")));
-        assert!(!mcmeta_str.contains("\"pack_format\""));
+        let mcmeta_content = serde_json::json!({
+            "pack": {
+                "pack_format": 61,
+                "description": "Test description"
+            }
+        });
+        let mcmeta_str = serde_json::to_string(&mcmeta_content).unwrap();
+        assert!(mcmeta_str.contains("\"pack_format\":61"));
         assert!(mcmeta_str.contains("\"description\":\"Test description\""));
     }
 }

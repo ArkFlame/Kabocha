@@ -44,41 +44,22 @@ pub struct ParsingResult<'a, S: CommandSource = DummySource> {
 
 /// Structs implementing this trait are able to execute upon command completion.
 pub trait ResultConsumer<S: CommandSource = DummySource>: Sync + Send {
-    /// Reports a finished command.
-    ///
-    /// # Errors
-    ///
-    /// A callback can fail the command after it has already run.
-    fn on_command_completion(
-        &self,
-        context: &CommandContext<S>,
-        result: ReturnValue,
-    ) -> Result<(), CommandSyntaxError>;
+    fn on_command_completion(&self, context: &CommandContext<S>, result: ReturnValue);
 }
 
 /// A [`ResultConsumer`] which does nothing.
 pub struct EmptyResultConsumer;
 
 impl<S: CommandSource> ResultConsumer<S> for EmptyResultConsumer {
-    fn on_command_completion(
-        &self,
-        _context: &CommandContext<S>,
-        _result: ReturnValue,
-    ) -> Result<(), CommandSyntaxError> {
-        Ok(())
-    }
+    fn on_command_completion(&self, _context: &CommandContext<S>, _result: ReturnValue) {}
 }
 
 /// A [`ResultConsumer`] which defers the given result to the source provided.
 pub struct ResultDeferrer;
 
 impl<S: CommandSource> ResultConsumer<S> for ResultDeferrer {
-    fn on_command_completion(
-        &self,
-        context: &CommandContext<S>,
-        result: ReturnValue,
-    ) -> Result<(), CommandSyntaxError> {
-        context.source.call_result(result)
+    fn on_command_completion(&self, context: &CommandContext<S>, result: ReturnValue) {
+        context.source.call_result(result);
     }
 }
 
@@ -153,50 +134,20 @@ impl<S: CommandSource> CommandDispatcher<S> {
         self.deactivate_plugin_command(primary_name);
     }
 
-    /// Names of the root commands `source` registered.
-    fn command_names_from_source(&self, source: &str) -> Vec<String> {
-        self.tree
+    /// Makes every root command registered by a plugin source unavailable.
+    pub fn deactivate_commands_from_source(&mut self, source: &str) {
+        let primary_names = self
+            .tree
             .get_root_children()
             .into_iter()
             .filter_map(|node_id| {
                 let metadata = &self.tree[node_id].meta;
                 (metadata.source.as_deref() == Some(source)).then(|| metadata.literal.to_string())
             })
-            .collect()
-    }
+            .collect::<Vec<_>>();
 
-    /// Returns `true` while the tree still holds a command registered by `source`.
-    #[must_use]
-    pub fn has_commands_from_source(&self, source: &str) -> bool {
-        self.tree
-            .get_root_children()
-            .into_iter()
-            .any(|node_id| self.tree[node_id].meta.source.as_deref() == Some(source))
-    }
-
-    /// Makes every root command registered by a plugin source unavailable.
-    pub fn deactivate_commands_from_source(&mut self, source: &str) {
-        for primary_name in self.command_names_from_source(source) {
+        for primary_name in primary_names {
             self.deactivate_plugin_command_and_aliases(&primary_name);
-        }
-    }
-
-    /// Removes the command `name` (or one of its aliases) and its descendants from
-    /// the tree, dropping the executor and predicates it held.
-    ///
-    /// Paper's `CommandMap.unregister` does the same, so a plugin that unregisters a
-    /// command itself no longer keeps its library resident.
-    pub fn remove_command(&mut self, name: &str) -> bool {
-        let primary = self.primary_command_name(name);
-        self.tree.remove_root_command(&primary)
-    }
-
-    /// Removes every root command registered by `source`, including its aliases and
-    /// descendants, dropping the plugin code they hold. Called on unload so the
-    /// plugin's library can be released instead of staying resident forever.
-    pub fn remove_commands_from_source(&mut self, source: &str) {
-        for name in self.command_names_from_source(source) {
-            self.tree.remove_root_command(&name);
         }
     }
 
@@ -299,9 +250,9 @@ impl<S: CommandSource> CommandDispatcher<S> {
     /// Registers a command which can then be dispatched.
     /// Returns the local ID of the node attached to the tree.
     ///
-    /// A registered command can later be detached from the tree with
-    /// `remove_commands_from_source`, which releases any executors and predicates
-    /// the node held so a plugin's library can be unloaded.
+    /// Note that, at least for now with this system, there is no way to
+    /// unregister a command. This is due to redirection to
+    /// potentially unregistered (freed) nodes.
     pub fn register(&mut self, command_node: impl Into<CommandDetachedNode<S>>) -> CommandNodeId {
         let mut node = command_node.into();
         let name = Self::normalize_command_name(&node.meta.literal);
@@ -351,9 +302,9 @@ impl<S: CommandSource> CommandDispatcher<S> {
     /// Behind the scenes, `redirect` and `executes_arc` calls are made
     /// for each provided alias. This method is for convenience.
     ///
-    /// A registered command can later be detached from the tree with
-    /// `remove_commands_from_source`, which releases any executors and predicates
-    /// the node held so a plugin's library can be unloaded.
+    /// Note that, at least for now with this system, there is no way to
+    /// unregister a command. This is due to redirection to
+    /// potentially unregistered (freed) nodes.
     pub fn register_with_aliases<Str: AsRef<str>>(
         &mut self,
         command_node: impl Into<CommandDetachedNode<S>>,
@@ -440,7 +391,7 @@ impl<S: CommandSource> CommandDispatcher<S> {
         match ContextChain::try_flatten(&original_context) {
             None => {
                 self.consumer
-                    .on_command_completion(&original_context, ReturnValue::Failure)?;
+                    .on_command_completion(&original_context, ReturnValue::Failure);
                 Err(Self::unknown_command_error(&parsed.reader))
             }
             Some(flat_context) => {
@@ -613,16 +564,11 @@ impl<S: CommandSource> CommandDispatcher<S> {
                     command: format!("/{command}").into(),
                 });
 
-            // The cursor is a byte offset, so take the last 10 characters rather than bytes.
-            let start = context.input[..i]
-                .char_indices()
-                .rev()
-                .nth(9)
-                .map_or(0, |(index, _)| index);
-
-            if start > 0 {
+            if i > 10 {
                 error_text = error_text.add_text("...");
             }
+
+            let start = i.saturating_sub(10);
 
             let command_snippet = &context.input[start..i];
             error_text = error_text.add_text(command_snippet.to_owned());
@@ -1156,163 +1102,6 @@ mod test {
                 .execute_input("plugin-command", &source)
                 .is_err_and(|error| error.error_type == &DISPATCHER_UNKNOWN_COMMAND)
         );
-    }
-
-    #[test]
-    fn deactivating_one_plugin_leaves_other_plugin_commands_alone() {
-        let mut dispatcher = CommandDispatcher::new();
-        let executor: fn(&CommandContext) -> CommandExecutorResult = |_| Ok(1);
-        dispatcher.register(
-            CommandArgumentBuilder::new("//set", "WorldEdit set command")
-                .with_source("worldedit")
-                .executes(executor),
-        );
-        dispatcher.register(
-            CommandArgumentBuilder::new("other", "Another plugin command")
-                .with_source("other-plugin")
-                .executes(executor),
-        );
-
-        dispatcher.deactivate_commands_from_source("worldedit");
-        let source = DummySource::dummy();
-        for hidden in ["//set", "/set"] {
-            assert!(
-                dispatcher
-                    .execute_input(hidden, &source)
-                    .is_err_and(|error| error.error_type == &DISPATCHER_UNKNOWN_COMMAND)
-            );
-        }
-        assert_eq!(dispatcher.execute_input("other", &source), Ok(1));
-    }
-
-    #[test]
-    fn has_commands_from_source_follows_removal() {
-        let mut dispatcher = CommandDispatcher::new();
-        let executor: fn(&CommandContext) -> CommandExecutorResult = |_| Ok(1);
-        dispatcher.register(
-            CommandArgumentBuilder::new("plugin-command", "A plugin command")
-                .with_source("test-plugin")
-                .executes(executor),
-        );
-        dispatcher.register(
-            CommandArgumentBuilder::new("other", "Another plugin command")
-                .with_source("other-plugin")
-                .executes(executor),
-        );
-        assert!(dispatcher.has_commands_from_source("test-plugin"));
-        assert!(dispatcher.has_commands_from_source("other-plugin"));
-        assert!(!dispatcher.has_commands_from_source("unknown-plugin"));
-
-        dispatcher.remove_commands_from_source("test-plugin");
-        assert!(!dispatcher.has_commands_from_source("test-plugin"));
-        assert!(dispatcher.has_commands_from_source("other-plugin"));
-    }
-
-    #[test]
-    fn removing_plugin_commands_drops_their_executors() {
-        use std::sync::Arc;
-
-        struct Droppable(
-            #[expect(dead_code, reason = "held only so its drop is observable")] Arc<()>,
-        );
-        impl CommandExecutor for Droppable {
-            fn execute(&self, _context: &CommandContext) -> CommandExecutorResult {
-                Ok(1)
-            }
-        }
-
-        let token = Arc::new(());
-        let weak = Arc::downgrade(&token);
-        let mut dispatcher = CommandDispatcher::new();
-        dispatcher.register(
-            CommandArgumentBuilder::new("plugin-command", "A plugin command")
-                .with_source("test-plugin")
-                .executes_arc(Arc::new(Droppable(Arc::clone(&token)))),
-        );
-        assert!(weak.upgrade().is_some());
-
-        dispatcher.remove_commands_from_source("test-plugin");
-        drop(token);
-        assert!(weak.upgrade().is_none());
-        assert!(!dispatcher.has_command("plugin-command"));
-
-        let source = DummySource::dummy();
-        assert!(
-            dispatcher
-                .execute_input("plugin-command", &source)
-                .is_err_and(|error| error.error_type == &DISPATCHER_UNKNOWN_COMMAND)
-        );
-    }
-
-    #[test]
-    fn removing_plugin_command_keeps_other_command_sharing_a_descendant_name() {
-        let mut dispatcher = CommandDispatcher::new();
-        let executor: fn(&CommandContext) -> CommandExecutorResult = |_| Ok(1);
-        // Plugin A owns a command with a descendant literal named "keep".
-        dispatcher.register(
-            CommandArgumentBuilder::new("remove-me", "A plugin command")
-                .with_source("plugin-a")
-                .then(LiteralArgumentBuilder::new("keep"))
-                .executes(executor),
-        );
-        // Plugin B owns an unrelated root command that happens to be named "keep".
-        dispatcher.register(
-            CommandArgumentBuilder::new("keep", "Another plugin command")
-                .with_source("plugin-b")
-                .executes(executor),
-        );
-        assert!(dispatcher.has_command("keep"));
-
-        dispatcher.remove_commands_from_source("plugin-a");
-
-        assert!(!dispatcher.has_command("remove-me"));
-        // Removing plugin A must not drop plugin B's unrelated "keep" mapping.
-        assert!(dispatcher.has_command("keep"));
-    }
-
-    #[test]
-    fn remove_command_by_alias_removes_the_primary_command() {
-        let mut dispatcher = CommandDispatcher::new();
-        let executor: fn(&CommandContext) -> CommandExecutorResult = |_| Ok(1);
-        dispatcher.register_with_aliases(
-            CommandArgumentBuilder::new("plugin-command", "A plugin command")
-                .with_source("test-plugin")
-                .executes(executor),
-            &["plugin-alias"],
-        );
-
-        assert!(dispatcher.remove_command("plugin-alias"));
-        for name in ["plugin-command", "plugin-alias"] {
-            assert!(!dispatcher.has_command(name));
-        }
-        assert!(!dispatcher.remove_command("plugin-command"));
-    }
-
-    #[test]
-    fn removing_plugin_command_also_removes_aliases() {
-        let mut dispatcher = CommandDispatcher::new();
-        let executor: fn(&CommandContext) -> CommandExecutorResult = |_| Ok(1);
-        dispatcher.register_with_aliases(
-            CommandArgumentBuilder::new("plugin-command", "A plugin command")
-                .with_source("test-plugin")
-                .executes(executor),
-            &["plugin-alias"],
-        );
-        let source = DummySource::dummy();
-        for name in ["plugin-command", "plugin-alias"] {
-            assert!(dispatcher.has_command(name));
-            assert_eq!(dispatcher.execute_input(name, &source), Ok(1));
-        }
-
-        dispatcher.remove_commands_from_source("test-plugin");
-        for name in ["plugin-command", "plugin-alias"] {
-            assert!(!dispatcher.has_command(name));
-            assert!(
-                dispatcher
-                    .execute_input(name, &source)
-                    .is_err_and(|error| error.error_type == &DISPATCHER_UNKNOWN_COMMAND)
-            );
-        }
     }
 
     #[test]

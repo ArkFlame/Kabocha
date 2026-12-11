@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::block::registry::BlockActionResult;
 use crate::entity::decoration::leash_knot::LeashKnotEntity;
 use crate::entity::player::Player;
-use crate::entity::{EntityBase, can_have_a_leash_attached_to, leashable_in_area};
+use crate::entity::{can_have_a_leash_attached_to, leashable_in_area};
 use crate::item::{ItemBehaviour, ItemMetadata};
 use crate::server::Server;
 use crate::world::World;
@@ -12,7 +12,6 @@ use pumpkin_data::BlockDirection;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::Taggable;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -20,7 +19,6 @@ use pumpkin_util::math::vector3::Vector3;
 pub struct LeadItem;
 
 impl LeadItem {
-    /// Vanilla fence interaction: bind mobs leashed to the player onto a knot at `pos`.
     pub fn bind_player_mobs(
         player: &Player,
         world: &Arc<World>,
@@ -48,14 +46,8 @@ impl LeadItem {
         }
 
         if any_leashed {
-            world.play_sound(Sound::ItemLeadTied, SoundCategory::Neutral, &center);
-            world.emit_game_event_with_context(
-                GameEvent::BlockAttach.name(),
-                center,
-                &crate::world::game_event::GameEventContext {
-                    source_entity: Some(player as &dyn EntityBase),
-                },
-            );
+            LeashKnotEntity::play_placement_sound(active_knot.get_entity());
+            world.emit_game_event(GameEvent::BlockAttach.name(), center);
             return BlockActionResult::SuccessServer;
         }
 

@@ -1,15 +1,14 @@
 use crate::block::registry::BlockActionResult;
-use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::item::ItemBehaviour;
 use crate::item::ItemMetadata;
 use crate::server::Server;
 use crate::world::World;
+use pumpkin_data::BlockDirection;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{Block, BlockStateId};
-use pumpkin_data::{BlockDirection, HorizontalFacingExt};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::world::BlockFlags;
@@ -17,7 +16,6 @@ use std::sync::Arc;
 
 use crate::item::items::ignite::ignition::Ignition;
 
-use crate::plugin::api::events::block::block_ignite::BlockIgniteEvent;
 use crate::plugin::api::events::world::portal_create::{PortalCreateEvent, PortalType};
 
 pub struct FlintAndSteelItem;
@@ -41,24 +39,18 @@ impl ItemBehaviour for FlintAndSteelItem {
     ) -> BlockActionResult {
         let world = player.world();
         let server_ref = world.server.upgrade();
-        let fire_pos = location.offset(face.to_offset());
         if let Some(server_ref) = server_ref {
             let player_arc = world.get_player_by_uuid(player.gameprofile.id);
-            let block_pos = Ignition::ignite_position(&world, location, fire_pos, block);
-            let mut event = BlockIgniteEvent::new(
-                block_pos,
+            let mut event = crate::plugin::api::events::block::block_ignite::BlockIgniteEvent::new(
+                location,
                 &pumpkin_data::Block::FIRE,
                 player_arc,
-                BlockIgniteEvent::CAUSE_FLINT_AND_STEEL.to_string(),
-                world.clone(),
             );
-            server_ref
-                .plugin_manager
-                .fire_blocking(&server_ref, &mut event);
+            event = server_ref.plugin_manager.fire_blocking(&server_ref, event);
             let mut portal_event = PortalCreateEvent::new(location, PortalType::Nether);
-            server_ref
+            portal_event = server_ref
                 .plugin_manager
-                .fire_blocking(&server_ref, &mut portal_event);
+                .fire_blocking(&server_ref, portal_event);
             if event.cancelled || portal_event.cancelled {
                 return BlockActionResult::Fail;
             }
@@ -85,12 +77,8 @@ impl ItemBehaviour for FlintAndSteelItem {
             },
             &world,
             location,
-            fire_pos,
+            location.offset(face.to_offset()),
             block,
-            player
-                .get_entity()
-                .get_horizontal_facing()
-                .to_block_direction(),
         );
 
         if ignited && player.gamemode.load() != pumpkin_util::GameMode::Creative {

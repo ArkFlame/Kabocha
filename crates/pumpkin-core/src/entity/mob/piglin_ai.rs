@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::data_component_impl::EquipmentSlot;
@@ -18,7 +17,6 @@ use crate::entity::item::ItemEntity;
 use crate::entity::living::LivingEntity;
 use crate::entity::mob::piglin::{PiglinActivity, PiglinEntity};
 use crate::entity::player::Player;
-use crate::world::World;
 
 pub struct PiglinAi;
 
@@ -68,39 +66,12 @@ impl PiglinAi {
         entity_type.id == EntityType::ZOMBIFIED_PIGLIN.id || entity_type.id == EntityType::ZOGLIN.id
     }
 
-    /// Vanilla `PiglinAi.hoglinsOutnumberPiglins`: both visible-adult counts come from
-    /// `PiglinSpecificSensor` (stored as entity fields because piglins use goal AI, not brains).
-    #[must_use]
-    pub fn hoglins_outnumber_piglins(piglin: &PiglinEntity) -> bool {
-        let piglin_count = piglin.visible_adult_piglin_count.load(Ordering::Relaxed) + 1;
-        let hoglin_count = piglin.visible_adult_hoglin_count.load(Ordering::Relaxed);
-        hoglin_count > piglin_count
-    }
-
-    /// Only an adult hurt by a hoglin while hoglins outnumber the piglin does vanilla
-    /// stop hunting hoglins: `PiglinAi.wasHurtBy` sets `AVOID_TARGET` and `HUNTED_RECENTLY`.
-    #[must_use]
-    pub const fn should_retreat_from_hoglin(
-        is_baby: bool,
-        attacker_type: &EntityType,
-        hoglins_outnumber: bool,
-    ) -> bool {
-        !is_baby && attacker_type.id == EntityType::HOGLIN.id && hoglins_outnumber
-    }
-
     #[must_use]
     pub fn wants_to_dance(killed_target_type: &EntityType) -> bool {
         if killed_target_type.id != EntityType::HOGLIN.id {
             return false;
         }
         rand::random::<f32>() < Self::PROBABILITY_OF_CELEBRATION_DANCE
-    }
-
-    /// Vanilla `PiglinAi.isWearingSafeArmor` checks only the `piglin_safe_armor` tag;
-    /// `piglin_loved` items (e.g. golden horse armor) do not count.
-    #[must_use]
-    pub fn is_safe_armor_stack(stack: &ItemStack) -> bool {
-        !stack.is_empty() && stack.item.has_tag(&tag::Item::MINECRAFT_PIGLIN_SAFE_ARMOR)
     }
 
     #[must_use]
@@ -115,10 +86,10 @@ impl PiglinAi {
             EquipmentSlot::LEGS,
             EquipmentSlot::FEET,
         ] {
-            if guard
-                .equipment
-                .get(&slot)
-                .is_some_and(Self::is_safe_armor_stack)
+            if let Some(stack) = guard.equipment.get(&slot)
+                && !stack.is_empty()
+                && (stack.item.has_tag(&tag::Item::MINECRAFT_PIGLIN_SAFE_ARMOR)
+                    || stack.item.has_tag(&tag::Item::MINECRAFT_PIGLIN_LOVED))
             {
                 return true;
             }
@@ -241,20 +212,6 @@ impl PiglinAi {
             .is_some_and(|player| Self::is_player_holding_loved_item(&player))
     }
 
-    /// Vanilla `PiglinAi.onGuardedBlockInteracted`: opening a guarded container
-    /// angers every piglin within the player anger range that can still hunt.
-    pub fn on_guarded_block_interacted(world: &World, player: &Arc<Player>) {
-        let pos = player.get_entity().pos.load();
-        for entity in world
-            .get_nearby_entities(pos, Self::PLAYER_ANGER_RANGE)
-            .into_values()
-        {
-            if let Some(mob) = entity.get_mob() {
-                mob.on_guarded_block_interacted(player.clone());
-            }
-        }
-    }
-
     /// Vanilla `Sensor.isEntityTargetable`: non-combat test within the follow range,
     /// unscaled by sneaking and invisibility for the current attack target.
     #[must_use]
@@ -333,81 +290,5 @@ impl PiglinAi {
             Self::RANDOM_THROW_POS_RANGE_VERTICAL,
         )
         .unwrap_or_else(|| piglin.mob_entity.living_entity.entity.pos.load())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::entity::ai::test_support::world;
-    use pumpkin_util::math::vector3::Vector3;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    #[test]
-    fn safe_armor_excludes_loved_non_armor_items() {
-        assert!(PiglinAi::is_safe_armor_stack(&ItemStack::new(
-            1,
-            &Item::GOLDEN_HELMET
-        )));
-        assert!(!PiglinAi::is_safe_armor_stack(&ItemStack::new(
-            1,
-            &Item::GOLDEN_HORSE_ARMOR
-        )));
-        assert!(!PiglinAi::is_safe_armor_stack(ItemStack::EMPTY));
-    }
-
-    #[test]
-    fn retreat_from_hoglin_needs_adult_hoglin_attacker_and_outnumbering_hoglins() {
-        assert!(PiglinAi::should_retreat_from_hoglin(
-            false,
-            &EntityType::HOGLIN,
-            true
-        ));
-        assert!(!PiglinAi::should_retreat_from_hoglin(
-            false,
-            &EntityType::HOGLIN,
-            false
-        ));
-        assert!(!PiglinAi::should_retreat_from_hoglin(
-            false,
-            &EntityType::PLAYER,
-            true
-        ));
-        assert!(!PiglinAi::should_retreat_from_hoglin(
-            true,
-            &EntityType::HOGLIN,
-            true
-        ));
-    }
-
-    #[tokio::test]
-    async fn hoglins_outnumber_piglins_uses_both_visible_counts() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let piglin = PiglinEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(0.0, 64.0, 0.0),
-            &EntityType::PIGLIN,
-        ));
-
-        piglin
-            .visible_adult_piglin_count
-            .store(0, Ordering::Relaxed);
-        piglin
-            .visible_adult_hoglin_count
-            .store(1, Ordering::Relaxed);
-        assert!(!PiglinAi::hoglins_outnumber_piglins(&piglin));
-        piglin
-            .visible_adult_hoglin_count
-            .store(2, Ordering::Relaxed);
-        assert!(PiglinAi::hoglins_outnumber_piglins(&piglin));
-        piglin
-            .visible_adult_piglin_count
-            .store(2, Ordering::Relaxed);
-        assert!(!PiglinAi::hoglins_outnumber_piglins(&piglin));
-
-        world.level.shutdown().await;
-        Ok(())
     }
 }

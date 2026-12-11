@@ -25,13 +25,6 @@ use crate::generation::proto_chunk::ProtoChunk;
 
 pub mod flat;
 
-/// The `features` and `lakes` switches of flat world settings.
-#[derive(Clone, Copy, Default)]
-pub struct FlatDecoration {
-    pub features: bool,
-    pub lakes: bool,
-}
-
 #[derive(Clone, Debug)]
 pub struct FlatLayer {
     pub block: String,
@@ -131,32 +124,6 @@ impl WorldGenerator {
         }
     }
 
-    /// The structure piece covering `pos`, if any. Only noise worlds generate structures.
-    #[must_use]
-    pub fn structure_piece_at(
-        &self,
-        pos: pumpkin_util::math::position::BlockPos,
-    ) -> Option<StructureKeys> {
-        match self {
-            Self::Noise(noise_gen) => noise_gen.structure_piece_at(pos),
-            Self::Flat(_) | Self::Custom(_) => None,
-        }
-    }
-
-    /// The structure whose spawn override covers `pos` and passes `wanted`, if any.
-    /// See [`VanillaGenerator::structure_spawn_override_at`].
-    #[must_use]
-    pub fn structure_spawn_override_at(
-        &self,
-        pos: pumpkin_util::math::position::BlockPos,
-        wanted: impl Fn(StructureKeys) -> bool,
-    ) -> Option<StructureKeys> {
-        match self {
-            Self::Noise(noise_gen) => noise_gen.structure_spawn_override_at(pos, wanted),
-            Self::Flat(_) | Self::Custom(_) => None,
-        }
-    }
-
     #[must_use]
     pub fn global_structure_cache(
         &self,
@@ -173,15 +140,6 @@ impl WorldGenerator {
         match self {
             Self::Noise(noise_gen) => noise_gen.find_spawn_position(),
             _ => pumpkin_util::math::position::BlockPos::ZERO,
-        }
-    }
-
-    /// Estimated terrain surface for the initial spawn; only noise worlds have one.
-    #[must_use]
-    pub fn get_base_height(&self, x: i32, z: i32) -> Option<i32> {
-        match self {
-            Self::Noise(noise_gen) => Some(noise_gen.get_base_height(x, z)),
-            _ => None,
         }
     }
 }
@@ -253,75 +211,6 @@ impl VanillaGenerator {
         })
     }
 
-    /// The structure piece covering `pos`, if any.
-    #[must_use]
-    pub fn structure_piece_at(
-        &self,
-        pos: pumpkin_util::math::position::BlockPos,
-    ) -> Option<StructureKeys> {
-        let dimension = &self.dimension;
-        let bottom_y = dimension.min_y as i8;
-        let shape = self
-            .settings
-            .shape
-            .trim_height(bottom_y, (dimension.min_y + dimension.height) as u16);
-        let min_y = i32::from(shape.min_y.max(bottom_y));
-        let height = shape.height.min(dimension.height as u16);
-        ProtoChunk::structure_references_in_chunk(
-            self,
-            pos.0.x >> 4,
-            pos.0.z >> 4,
-            min_y,
-            height,
-            |_| true,
-        )
-        .into_iter()
-        .find_map(|(key, collector)| {
-            let covers = collector
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pieces
-                .iter()
-                .any(|piece| piece.bounding_box().contains_pos(&pos.0));
-            covers.then_some(key)
-        })
-    }
-
-    /// The structure whose full start bounding box covers `pos` and passes `wanted`, if any.
-    /// Vanilla `ChunkGenerator.getMobsAt` uses `StructureStart.getBoundingBox().isInside(pos)`
-    /// for structures whose spawn override has a full bounding box (monument, outpost, hut).
-    #[must_use]
-    pub fn structure_spawn_override_at(
-        &self,
-        pos: pumpkin_util::math::position::BlockPos,
-        wanted: impl Fn(StructureKeys) -> bool,
-    ) -> Option<StructureKeys> {
-        let dimension = &self.dimension;
-        let bottom_y = dimension.min_y as i8;
-        let shape = self
-            .settings
-            .shape
-            .trim_height(bottom_y, (dimension.min_y + dimension.height) as u16);
-        let min_y = i32::from(shape.min_y.max(bottom_y));
-        let height = shape.height.min(dimension.height as u16);
-        ProtoChunk::structure_references_in_chunk(
-            self,
-            pos.0.x >> 4,
-            pos.0.z >> 4,
-            min_y,
-            height,
-            wanted,
-        )
-        .into_iter()
-        .find_map(|(key, collector)| {
-            let mut guard = collector
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let covers = guard.get_bounding_box().contains_pos(&pos.0);
-            covers.then_some(key)
-        })
-    }
-
     #[must_use]
     pub fn find_spawn_position(&self) -> pumpkin_util::math::position::BlockPos {
         if self.settings.spawn_target.is_empty() {
@@ -335,25 +224,6 @@ impl VanillaGenerator {
             self.settings.spawn_target,
             &mut sampler,
         )
-    }
-
-    /// Vanilla `ChunkGenerator.getBaseHeight(x, z, Heightmap.Types.WORLD_SURFACE_WG, ...)`: the
-    /// estimated terrain surface used for the initial world spawn position.
-    #[must_use]
-    pub fn get_base_height(&self, x: i32, z: i32) -> i32 {
-        use crate::generation::noise::router::surface_height_sampler::{
-            SurfaceHeightEstimateSampler, SurfaceHeightSamplerBuilderOptions,
-        };
-
-        let shape = &self.settings.shape;
-        let options = SurfaceHeightSamplerBuilderOptions::new(
-            i32::from(shape.min_y),
-            i32::from(shape.max_y()),
-            shape.vertical_cell_block_count() as usize,
-        );
-        let mut sampler =
-            SurfaceHeightEstimateSampler::generate(&self.base_router.surface_estimator, &options);
-        sampler.estimate_height(x, z)
     }
 
     #[must_use]

@@ -47,7 +47,6 @@ use crate::entity::mob::cube_mob::{
 };
 use crate::entity::mob::spawn::{EntitySpawnReason, SpawnGroupData};
 use crate::entity::mob::{Mob, MobEntity, conversion};
-use crate::entity::player::advancement::predicate::EntityDistance;
 use crate::entity::player::advancement::trigger::AdvancementTrigger;
 use crate::entity::projectile::arrow::ArrowEntity;
 use crate::entity::shearable::Shearable;
@@ -220,7 +219,6 @@ pub struct SulfurCubeEntity {
     fuse: AtomicI32,
     archetype: Mutex<ArchetypeState>,
     last_body_item: Mutex<ItemStack>,
-    contact_random: Mutex<RandomGenerator>,
     this: Weak<Self>,
 }
 
@@ -237,9 +235,6 @@ impl SulfurCubeEntity {
             fuse: AtomicI32::new(-1),
             archetype: Mutex::new(ArchetypeState::default()),
             last_body_item: Mutex::new(ItemStack::EMPTY.clone()),
-            contact_random: Mutex::new(RandomGenerator::Xoroshiro(
-                Xoroshiro::from_seed(get_seed()),
-            )),
             this: this.clone(),
         });
 
@@ -495,13 +490,6 @@ impl SulfurCubeEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .explosion;
         let Some(explosion) = explosion else {
-            // Paper clears a stale fuse when the archetype loses its explosion data.
-            let entity = self.get_entity();
-            if entity.tick_count.load(Ordering::Relaxed) > 1 && self.is_primed() {
-                self.fuse.store(-1, Ordering::Relaxed);
-                entity.set_synced_data(tracked_data::sulfur_cube::MAX_FUSE, -1);
-                entity.set_invulnerable(false);
-            }
             return;
         };
         if self.fuse.load(Ordering::Relaxed) != 0 {
@@ -509,7 +497,7 @@ impl SulfurCubeEntity {
         }
 
         let entity = self.get_entity();
-        entity.remove_leash();
+        entity.drop_leash();
         self.mob_entity
             .living_entity
             .dead
@@ -623,23 +611,13 @@ impl SulfurCubeEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contact_damages
             .clone();
-        // Roll with the entity-owned generator; the lock is released before damaging the target.
-        let amounts: Vec<_> = {
-            let mut random = self
-                .contact_random
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            contact_damages
-                .iter()
-                .map(|damage| damage.amount.get(&mut *random))
-                .collect()
-        };
-        for (damage, amount) in contact_damages.into_iter().zip(amounts) {
+        let mut random = RandomGenerator::Xoroshiro(Xoroshiro::from_seed(get_seed()));
+        for damage in contact_damages {
             let attacker: Option<&dyn EntityBase> =
                 (damage.attribute_to_source || target.get_player().is_some()).then_some(self);
             target.damage_with_context(
                 target,
-                amount,
+                damage.amount.get(&mut random),
                 *damage.damage_type,
                 None,
                 attacker,
@@ -767,7 +745,6 @@ impl AgeableMob for SulfurCubeEntity {
     }
 
     fn age_boundary_reached(&self) {
-        self.age_boundary_reached_super();
         if !AgeableMob::is_baby(self) {
             self.set_size(MAX_SIZE, true);
         }
@@ -795,10 +772,6 @@ impl Bucketable for SulfurCubeEntity {
 
     fn save_to_bucket_tag(&self, bucket: &mut ItemStack) {
         self.save_default_data_to_bucket_tag(bucket);
-        let body_item = self.body_item();
-        if !body_item.is_empty() {
-            bucket.set_data_component(SulfurCubeContentImpl { item: body_item });
-        }
         let mut nbt = bucket
             .get_data_component::<BucketEntityDataImpl>()
             .and_then(|data| data.nbt.clone())
@@ -827,6 +800,10 @@ impl Shearable for SulfurCubeEntity {
 }
 
 impl Mob for SulfurCubeEntity {
+    fn get_light_level_dependent_magic_value(&self) -> f32 {
+        1.0
+    }
+
     fn as_shearable(&self) -> Option<&dyn Shearable> {
         Some(self)
     }
@@ -935,7 +912,6 @@ impl Mob for SulfurCubeEntity {
         // setGuaranteedDrop, take. Pickup animation is after the body item is set.
         self.mob_entity
             .set_item_slot_and_drop_when_killed(&EquipmentSlot::BODY, taken);
-        self.detect_body_item_change();
         self.play_sound(Sound::EntitySulfurCubeAbsorb);
     }
 
@@ -1006,8 +982,6 @@ impl Mob for SulfurCubeEntity {
                 .living_entity
                 .deal_default_knockback(self, position, source, cause, amount);
         }
-        // Vanilla returns true even though no health is lost: the knockback lands and the
-        // hit still counts as damage for hurt effects and attacker feedback.
         Some(true)
     }
 
@@ -1133,9 +1107,7 @@ impl Mob for SulfurCubeEntity {
                 self.play_eating_sound();
                 return true;
             }
-            return self
-                .mob_entity
-                .mob_interact(player, item_stack, self.can_be_leashed());
+            return false;
         }
 
         if self.is_primed() {
@@ -1155,7 +1127,7 @@ impl Mob for SulfurCubeEntity {
                         hand: 0,
                         cancelled: false,
                     };
-                    server.plugin_manager.fire_blocking(&server, &mut event);
+                    event = server.plugin_manager.fire_blocking(&server, event);
                     if event.cancelled {
                         return false;
                     }
@@ -1169,10 +1141,6 @@ impl Mob for SulfurCubeEntity {
                 player.trigger_advancement(AdvancementTrigger::PlayerShearedEquipment {
                     entity_type: "minecraft:sulfur_cube".to_string(),
                     item_id: format!("minecraft:{}", sheared_item.item.registry_key),
-                    distance: EntityDistance::between(
-                        player.get_entity().pos.load(),
-                        entity.pos.load(),
-                    ),
                 });
                 return true;
             }
@@ -1189,9 +1157,7 @@ impl Mob for SulfurCubeEntity {
                 return equipped;
             }
 
-            return self
-                .mob_entity
-                .mob_interact(player, item_stack, self.can_be_leashed());
+            return false;
         }
 
         let world = self.get_entity().world.load();
@@ -1323,6 +1289,13 @@ impl Mob for SulfurCubeEntity {
     fn on_removed(&self) {
         let living = &self.mob_entity.living_entity;
         let entity = &living.entity;
+        if entity
+            .removal_reason
+            .load()
+            .is_some_and(|reason| !reason.should_destroy())
+        {
+            return;
+        }
         let size = CubeMob::get_size(self);
         if size <= 1 || living.health.load() > 0.0 {
             return;

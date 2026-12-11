@@ -95,10 +95,8 @@ impl ScreenProperty {
     /// - `value` - The property delegate that holds the actual value
     /// - `index` - The property index for multi-value delegates
     pub fn new(value: Arc<dyn PropertyDelegate>, index: u8) -> Self {
-        // Start at 0 like vanilla DataSlot.lastValue, so a freshly opened screen
-        // sends non-zero properties (e.g. crafter disabled slots) to the client.
         Self {
-            old_value: 0,
+            old_value: value.get_property(i32::from(index)),
             index,
             value,
         }
@@ -144,14 +142,6 @@ pub trait InventoryPlayer: Send + Sync {
     /// - `retain_ownership` - If true, the player keeps ownership (for pickup delay)
     fn drop_item(&self, item: ItemStack, retain_ownership: bool);
 
-    /// Returns whether `item` is allowed to be dropped from an open screen.
-    ///
-    /// Defaults to `true`, but the player implementation fires `PlayerDropItemEvent`
-    /// so plugins can cancel the drop.
-    fn can_drop_item(&self, _item: &ItemStack) -> bool {
-        true
-    }
-
     /// Gets the player's inventory.
     fn get_inventory(&self) -> Arc<PlayerInventory>;
 
@@ -164,11 +154,6 @@ pub trait InventoryPlayer: Send + Sync {
     /// Checks if the player is in spectator mode.
     fn is_spectator(&self) -> bool {
         false
-    }
-
-    /// Vanilla `PlayerEntity.canModifyBlocks`: `false` in adventure mode.
-    fn may_build(&self) -> bool {
-        true
     }
 
     /// Gets the player's experience level.
@@ -220,10 +205,6 @@ pub trait InventoryPlayer: Send + Sync {
     /// Awards experience points to the player (used for furnace smelting, etc.)
     fn award_experience(&self, amount: i32);
 
-    /// Spawns one experience orb per amount, matching vanilla `ExperienceOrb.awardWithDirection`
-    /// calls from `AbstractFurnaceBlockEntity.getRecipesToAwardAndPopExperience`.
-    fn award_experience_orbs(&self, _amounts: &[i32]) {}
-
     /// Increments a statistic for the player.
     fn increment_stat(&self, category: StatisticCategory, stat_id: i32, amount: i32);
 
@@ -243,13 +224,11 @@ pub trait InventoryPlayer: Send + Sync {
     }
 
     /// Fires an enchant item event. Returns true if cancelled.
-    ///
-    /// `exp_level_cost` may be changed by plugins and is what gets charged.
     fn fire_enchant_item_event(
         &self,
         _item: &ItemStack,
         _option: i32,
-        _exp_level_cost: &mut i32,
+        _exp_level_cost: i32,
         _enchantments_to_add: &mut Vec<(&'static Enchantment, i32)>,
     ) -> bool {
         false
@@ -269,10 +248,6 @@ pub trait InventoryPlayer: Send + Sync {
 
     /// Called when the player takes a crafted item from a crafting result slot.
     fn on_recipe_crafted(&self, _item: &ItemStack) {}
-
-    /// Unlocks the given recipe ids in the player's recipe book and fires the matching
-    /// `recipe_unlocked` / `recipe_crafted` advancement criteria (vanilla `awardRecipes`).
-    fn award_recipes(&self, _recipe_ids: &[String]) {}
 
     /// Called when the player takes a brewed potion from a brewing stand potion slot.
     fn on_brewed_potion(&self) {}
@@ -431,46 +406,19 @@ pub trait ScreenHandler: Send + Sync {
         self.default_on_closed(player);
     }
 
-    /// Default close behavior - returns the cursor item to the inventory,
-    /// dropping any remainder that doesn't fit.
+    /// Default close behavior - drops the cursor item.
     fn default_on_closed(&mut self, player: &dyn InventoryPlayer) {
         let behaviour = self.get_behaviour_mut();
-
-        let mut remainder = {
-            let cursor_stack_lock = behaviour
-                .cursor_stack
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-            if cursor_stack_lock.is_empty() {
-                return;
-            }
-            cursor_stack_lock.clone()
-        };
-
-        // Try to give the item back to the player's own inventory first; this
-        // isn't a "drop" and doesn't need `can_drop_item`/`PlayerDropItemEvent`.
-        player.get_inventory().insert_stack_anywhere(&mut remainder);
-
-        if !remainder.is_empty() && !player.can_drop_item(&remainder) {
-            // Drop was cancelled by a plugin - keep whatever didn't fit in the cursor.
-            let mut cursor_stack_lock = behaviour
-                .cursor_stack
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *cursor_stack_lock = remainder;
-            return;
-        }
-
-        if !remainder.is_empty() {
-            player.drop_item(remainder, false);
-        }
 
         let mut cursor_stack_lock = behaviour
             .cursor_stack
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *cursor_stack_lock = ItemStack::EMPTY.clone();
+
+        if !cursor_stack_lock.is_empty() {
+            offer_or_drop_stack(player, cursor_stack_lock.clone());
+            *cursor_stack_lock = ItemStack::EMPTY.clone();
+        }
     }
 
     /// Drops all items from an inventory into the world.
@@ -1034,12 +982,7 @@ pub trait ScreenHandler: Send + Sync {
             {
                 let slot = self.get_behaviour().slots[slot_index as usize].clone();
                 let prev_stack = slot.get_cloned_stack();
-                let intended_drop = if button == 1 {
-                    prev_stack.clone()
-                } else {
-                    prev_stack.copy_with_count(1)
-                };
-                if !prev_stack.is_empty() && player.can_drop_item(&intended_drop) {
+                if !prev_stack.is_empty() {
                     if button == 1 {
                         // Throw all
                         while slot
@@ -1050,13 +993,13 @@ pub trait ScreenHandler: Send + Sync {
                             if drop_stack.is_empty() {
                                 break;
                             }
-                            // `safe_take` already calls `on_take_item`; a second call would consume inputs twice.
+                            slot.on_take_item(player, &drop_stack);
                             player.drop_item(drop_stack, true);
                         }
                     } else {
-                        // `safe_take` already calls `on_take_item`, as vanilla `Slot.safeTake` does.
                         let drop_stack = slot.safe_take(1, u8::MAX, player);
                         if !drop_stack.is_empty() {
+                            slot.on_take_item(player, &drop_stack);
                             player.drop_item(drop_stack, true);
                         }
                     }
@@ -1106,39 +1049,17 @@ pub trait ScreenHandler: Send + Sync {
 
             // Drop item if outside inventory
             if slot_index == SLOT_INDEX_OUTSIDE {
-                let (is_empty, intended_drop) = {
-                    let cursor_stack = self
-                        .get_behaviour()
-                        .cursor_stack
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let intended_drop = if click_type == MouseClick::Left {
-                        cursor_stack.clone()
+                let mut cursor_stack = self
+                    .get_behaviour()
+                    .cursor_stack
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !cursor_stack.is_empty() {
+                    if click_type == MouseClick::Left {
+                        player.drop_item(cursor_stack.clone(), true);
+                        *cursor_stack = ItemStack::EMPTY.clone();
                     } else {
-                        cursor_stack.copy_with_count(1)
-                    };
-                    (cursor_stack.is_empty(), intended_drop)
-                };
-
-                // `can_drop_item` may fire `PlayerDropItemEvent`, which plugins can
-                // block on; the cursor mutex must not be held while it runs.
-                if !is_empty && player.can_drop_item(&intended_drop) {
-                    let mut cursor_stack = self
-                        .get_behaviour()
-                        .cursor_stack
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-                    // Revalidate: the cursor may have changed while the mutex was released.
-                    if cursor_stack.are_items_and_components_equal(&intended_drop)
-                        && cursor_stack.item_count >= intended_drop.item_count
-                    {
-                        if click_type == MouseClick::Left {
-                            player.drop_item(cursor_stack.clone(), true);
-                            *cursor_stack = ItemStack::EMPTY.clone();
-                        } else {
-                            player.drop_item(cursor_stack.split(1), true);
-                        }
+                        player.drop_item(cursor_stack.split(1), true);
                     }
                 }
             } else if action_type == SlotActionType::QuickMove {

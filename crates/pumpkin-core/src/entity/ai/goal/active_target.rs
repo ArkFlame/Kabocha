@@ -1,5 +1,6 @@
 use super::{Controls, Goal, to_goal_ticks};
 
+use crate::entity::ageable::AgeableMob;
 use crate::entity::ai::behavior::hunting::TargetPredicateFn;
 use crate::entity::ai::goal::revenge::MobFilter;
 use crate::entity::ai::goal::track_target::TrackTargetGoal;
@@ -34,16 +35,24 @@ pub enum TargetCondition {
 }
 
 impl TargetCondition {
+    /// Daylight and taming stop the goal before its random roll. Anger and age are part of
+    /// the target test, so the roll still happens while they fail.
+    const fn gates_roll(self) -> bool {
+        matches!(self, Self::NoDaylight | Self::Untamed)
+    }
+
     /// Checked once per search attempt.
     fn allows_search(self, mob: &dyn Mob) -> bool {
         match self {
+            Self::NoDaylight => !mob.get_mob_entity().is_in_daylight(),
             // A calm mob matches nobody: skip the search. Grudge check first, it is lock-free.
             Self::AngryAt => mob.as_neutral().is_some_and(|neutral| {
                 neutral.get_persistent_anger_target().is_some() || neutral.is_angry()
             }),
-            Self::Adult => !mob.mob_is_baby(),
+            // TODO: `Mob::is_baby()` once baby state is unified.
+            Self::Adult => !mob.as_ageable().is_some_and(AgeableMob::is_baby),
             Self::Untamed => !mob.is_tamed(),
-            Self::Always | Self::NoDaylight => true,
+            Self::Always => true,
         }
     }
 
@@ -251,7 +260,8 @@ impl Goal for ActiveTargetGoal {
         if self.gate.is_some_and(|gate| !gate(mob)) {
             return false;
         }
-        if self.condition == TargetCondition::NoDaylight && mob.get_mob_entity().is_in_daylight() {
+        let gates_roll = self.condition.gates_roll();
+        if gates_roll && !self.condition.allows_search(mob) {
             return false;
         }
         if self.reciprocal_chance > 0
@@ -259,7 +269,7 @@ impl Goal for ActiveTargetGoal {
         {
             return false;
         }
-        if !self.condition.allows_search(mob) {
+        if !gates_roll && !self.condition.allows_search(mob) {
             return false;
         }
         self.find_closest_target(mob);
@@ -274,12 +284,8 @@ impl Goal for ActiveTargetGoal {
             self.target = None;
             return false;
         }
-        // Vanilla `NonTameRandomTargetGoal`: taming ends the hunt, then the search test
-        // again, so no unseen memory.
+        // Vanilla `NonTameRandomTargetGoal`: the search test again, so no unseen memory.
         if self.condition == TargetCondition::Untamed {
-            if mob.is_tamed() {
-                return false;
-            }
             let world = mob.get_mob_entity().living_entity.entity.world.load();
             return self
                 .target
@@ -293,9 +299,9 @@ impl Goal for ActiveTargetGoal {
 
     fn start(&mut self, mob: &dyn Mob) {
         let target = self.target.as_ref().and_then(Weak::upgrade);
-        // Vanilla `NonTameRandomTargetGoal` does not override `start`: untamed wolves
-        // still fire CLOSEST_PLAYER / CLOSEST_ENTITY from `NearestAttackableTargetGoal`.
-        let reason = if target.as_ref().is_some_and(|t| t.get_player().is_some()) {
+        let reason = if self.condition == TargetCondition::Untamed {
+            TargetReason::RandomTarget
+        } else if target.as_ref().is_some_and(|t| t.get_player().is_some()) {
             TargetReason::ClosestPlayer
         } else {
             TargetReason::ClosestEntity

@@ -19,6 +19,7 @@ use rand::RngExt;
 use super::ageable_water_creature::AgeableWaterCreature;
 use crate::entity::ageable::{AgeableData, AgeableMob};
 use crate::entity::custom_sound::CustomSound;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::world::World;
 
 use crate::entity::ai::behavior::fleeing::{self, Flee};
@@ -266,8 +267,8 @@ impl Mob for DolphinEntity {
         Some(self)
     }
 
-    fn check_spawn_obstruction(&self, world: &World) -> bool {
-        self.water_creature_spawn_obstruction(world)
+    fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
+        self.water_creature_spawn_obstruction(level)
     }
 
     fn get_base_experience_reward(&self) -> u32 {
@@ -339,8 +340,8 @@ impl Mob for DolphinEntity {
         TOTAL_AIR_SUPPLY
     }
 
-    fn base_tick(&self, caller: &dyn EntityBase) {
-        self.mob_entity.living_entity.tick_air_supply(caller);
+    fn base_tick(&self) {
+        self.mob_entity.living_entity.tick_air_supply(self);
     }
 
     fn post_tick(&self) {
@@ -419,8 +420,7 @@ impl Mob for DolphinEntity {
             return true;
         }
 
-        self.mob_entity
-            .mob_interact(player, item_stack, self.can_be_leashed())
+        false
     }
 }
 
@@ -589,7 +589,7 @@ mod tests {
             &EntityType::DOLPHIN,
         ));
         let living = &dolphin.mob_entity.living_entity;
-        dolphin.base_tick(dolphin.as_ref());
+        dolphin.base_tick();
         assert_eq!(
             dolphin.get_entity().air_supply.load(Ordering::Relaxed),
             4799
@@ -603,7 +603,7 @@ mod tests {
             show_icon: true,
             blend: false,
         });
-        dolphin.base_tick(dolphin.as_ref());
+        dolphin.base_tick();
         assert_eq!(
             dolphin.get_entity().air_supply.load(Ordering::Relaxed),
             4799
@@ -617,7 +617,7 @@ mod tests {
             show_icon: true,
             blend: false,
         });
-        dolphin.base_tick(dolphin.as_ref());
+        dolphin.base_tick();
         assert_eq!(
             dolphin.get_entity().air_supply.load(Ordering::Relaxed),
             4800

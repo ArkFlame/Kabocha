@@ -11,58 +11,6 @@ use crate::placed_feature::{
     value_to_block_state_codec, value_to_height_provider, value_to_int_provider,
 };
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_tree_soil_provider_references() {
-        for name in ["soil_beneath_tree", "podzol_beneath_tree"] {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../assets/datapack/data/minecraft/worldgen/block_state_provider")
-                .join(format!("{name}.json"));
-            // `assets/datapack` is gitignored (filled by the extractor), so CI checkouts lack it.
-            if !path.exists() {
-                return;
-            }
-            let inline: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-            let expected = value_to_block_state_provider(&inline).to_string();
-            assert!(expected.contains("BlockStateProvider :: Rule"));
-            for reference in [format!("minecraft:{name}"), name.to_string()] {
-                assert_eq!(
-                    value_to_block_state_provider(&Value::String(reference)).to_string(),
-                    expected,
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn sculk_patch_sequence_emits_sculk_patch() {
-        let sequence: Value = serde_json::from_str(
-            r#"{
-                "type": "minecraft:sequence",
-                "features": [
-                    {"feature": {"type": "minecraft:sculk_patch", "charge_count": 10,
-                     "amount_per_charge": 32, "spread_attempts": 64, "growth_rounds": 0,
-                     "spread_rounds": 1}, "placement": []},
-                    {"feature": {"type": "minecraft:simple_block",
-                     "to_place": {"id": "minecraft:sculk_catalyst"}}, "placement": []}
-                ]
-            }"#,
-        )
-        .unwrap();
-        let tokens = value_to_configured_feature(&sequence)
-            .to_string()
-            .replace(' ', "");
-        assert!(
-            tokens.contains("ConfiguredFeature::SculkPatch"),
-            "sculk patch sequence must not become a no-op: {tokens}"
-        );
-        assert!(!tokens.contains("ConfiguredFeature::NoOp"), "{tokens}");
-    }
-}
-
 fn load_configured_features() -> BTreeMap<String, Value> {
     let dir = Path::new("../../assets/datapack/data/minecraft/worldgen/feature");
     let mut map = BTreeMap::new();
@@ -92,20 +40,6 @@ fn collect_configured_features(dir: &Path, prefix: &str, map: &mut BTreeMap<Stri
                 serde_json::from_str(&content).expect("Failed to parse configured_feature JSON");
             map.insert(key, val);
         }
-    }
-}
-
-/// Emits a geode IntProvider, falling back to the vanilla codec default when the key is omitted.
-fn geode_int_provider(
-    config: &Value,
-    key: &str,
-    default_min: i32,
-    default_max: i32,
-) -> TokenStream {
-    if config[key].is_null() {
-        quote! { IntProvider::Object(NormalIntProvider::Uniform(UniformIntProvider { min_inclusive: #default_min, max_inclusive: #default_max })) }
-    } else {
-        value_to_int_provider(&config[key])
     }
 }
 
@@ -172,7 +106,7 @@ pub fn build() -> TokenStream {
         .collect();
 
     quote! {
-        #[allow(clippy::all, unused_imports, dead_code, unknown_lints, renamed_and_removed_lints, clippy::large_stack_frames, clippy::large_unopt_stack_frames, clippy::too_many_lines)]
+        #[allow(clippy::all, unused_imports, dead_code, clippy::large_stack_frames, clippy::too_many_lines)]
         fn build_configured_features() -> std::collections::HashMap<pumpkin_data::configured_feature::ConfiguredFeature, ConfiguredFeature> {
             use crate::generation::block_predicate::{
                 AllOfBlockPredicate, AnyOfBlockPredicate, BlockPredicate,
@@ -652,10 +586,8 @@ pub fn value_to_configured_feature(v: &Value) -> TokenStream {
                 .as_bool()
                 .unwrap_or(true);
             let outer_wall_distance = value_to_int_provider(&config["outer_wall_distance"]);
-            // Vanilla's geode codec supplies these two IntProviders when the datapack omits
-            // them (the dumped amethyst_geode.json only lists non-default fields).
-            let distribution_points = geode_int_provider(&config, "distribution_points", 3, 4);
-            let point_offset = geode_int_provider(&config, "point_offset", 1, 2);
+            let distribution_points = value_to_int_provider(&config["distribution_points"]);
+            let point_offset = value_to_int_provider(&config["point_offset"]);
             let min_gen_offset = config["min_gen_offset"].as_i64().unwrap_or(-16) as i32;
             let max_gen_offset = config["max_gen_offset"].as_i64().unwrap_or(16) as i32;
             let noise_multiplier = config["noise_multiplier"].as_f64().unwrap_or(0.05);
@@ -1071,20 +1003,9 @@ pub fn value_to_configured_feature(v: &Value) -> TokenStream {
         "minecraft:dripstone_cluster" | "minecraft:speleothem_cluster" => {
             quote! { ConfiguredFeature::DripstoneCluster(crate::generation::feature::features::drip_stone::cluster::DripstoneClusterFeature {}) }
         }
-        "minecraft:sequence" => config["features"]
-            .as_array()
-            .and_then(|features| {
-                features.iter().find_map(|entry| {
-                    let feature = if entry.get("feature").is_some() {
-                        &entry["feature"]
-                    } else {
-                        entry
-                    };
-                    (feature["type"].as_str() == Some("minecraft:sculk_patch"))
-                        .then(|| value_to_configured_feature(feature))
-                })
-            })
-            .unwrap_or_else(|| quote! { ConfiguredFeature::NoOp }),
+        "minecraft:sequence" => {
+            quote! { ConfiguredFeature::NoOp }
+        }
         "minecraft:stepped_column_cluster" => {
             let block = value_to_block_state_provider(&config["block"]);
             let can_replace = value_to_block_predicate(&config["can_replace"]);
@@ -1120,17 +1041,13 @@ pub fn value_to_configured_feature(v: &Value) -> TokenStream {
             quote! { ConfiguredFeature::LargeDripstone(crate::generation::feature::features::drip_stone::large::LargeDripstoneFeature {}) }
         }
         "minecraft:sculk_patch" => {
-            let charge_count = config["charge_count"].as_u64().unwrap_or(10) as i32;
-            let amount_per_charge = config["amount_per_charge"].as_u64().unwrap_or(32) as i32;
-            let spread_attempts = config["spread_attempts"].as_u64().unwrap_or(64) as i32;
-            let growth_rounds = config["growth_rounds"].as_u64().unwrap_or(0) as i32;
-            let spread_rounds = config["spread_rounds"].as_u64().unwrap_or(1) as i32;
-            let extra_rare_growths = if config.get("extra_rare_growths").is_some() {
-                value_to_int_provider(&config["extra_rare_growths"])
-            } else {
-                quote! { IntProvider::Constant(1) }
-            };
-            let catalyst_chance = config["catalyst_chance"].as_f64().unwrap_or(0.5) as f32;
+            let charge_count = config["charge_count"].as_u64().unwrap() as i32;
+            let amount_per_charge = config["amount_per_charge"].as_u64().unwrap() as i32;
+            let spread_attempts = config["spread_attempts"].as_u64().unwrap() as i32;
+            let growth_rounds = config["growth_rounds"].as_u64().unwrap() as i32;
+            let spread_rounds = config["spread_rounds"].as_u64().unwrap() as i32;
+            let extra_rare_growths = value_to_int_provider(&config["extra_rare_growths"]);
+            let catalyst_chance = config["catalyst_chance"].as_f64().unwrap() as f32;
             quote! {
                 ConfiguredFeature::SculkPatch(crate::generation::feature::features::sculk_patch::SculkPatchFeature {
                     charge_count: #charge_count,
@@ -1290,18 +1207,16 @@ fn value_to_accepted_neighbors(v: &Value) -> TokenStream {
 /// # Returns
 /// A `TokenStream` for the appropriate `BlockStateProvider` variant; defaults to `BlockStateProvider::Simple` with air if the type is unrecognised.
 fn value_to_block_state_provider(v: &Value) -> TokenStream {
-    if let Some(id) = v.as_str() {
-        let (namespace, name) = id.split_once(':').unwrap_or(("minecraft", id));
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/datapack/data")
-            .join(namespace)
-            .join("worldgen/block_state_provider")
-            .join(format!("{name}.json"));
-        let content = fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("Failed to read block state provider {id}: {err}"));
-        let provider: Value = serde_json::from_str(&content)
-            .unwrap_or_else(|err| panic!("Failed to parse block state provider {id}: {err}"));
-        return value_to_block_state_provider(&provider);
+    if let Some(s) = v.as_str() {
+        let name = s.strip_prefix("minecraft:").unwrap_or(s);
+        let path = format!(
+            "../../assets/datapack/data/minecraft/worldgen/block_state_provider/{name}.json"
+        );
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&content) {
+                return value_to_block_state_provider(&parsed);
+            }
+        }
     }
     if v.get("type").is_none() && (v.get("id").is_some() || v.get("Name").is_some()) {
         let state = value_to_block_state(v);

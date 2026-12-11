@@ -163,6 +163,5 @@ world_nether/
 world_the_end/
 patchbukkit/
 minecraft-sources*/
-
-# External reference clones (read-only, never a dependency)
-/.vendor/
+gametestserver/
+report.xml

@@ -1,15 +1,16 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::translation;
-use pumpkin_protocol::java::client::play::{CPlayerPosition, CSetCamera};
+use pumpkin_protocol::bedrock::client::CMovePlayer;
+use pumpkin_protocol::java::client::play::{
+    CEntityPositionSync, CHeadRot, CPlayerPosition, CSetCamera, CUpdateEntityPos,
+    CUpdateEntityPosRot, CUpdateEntityRot,
+};
 use pumpkin_protocol::java::server::play::SPlayerInput;
 use pumpkin_util::GameMode;
-use pumpkin_util::math::{position::BlockPos, vector3::Vector3, wrap_degrees};
+use pumpkin_util::math::{vector3::Vector3, wrap_degrees};
 use pumpkin_util::text::TextComponent;
-
-use tracing::warn;
 
 use crate::entity::EntityBase;
 use crate::net::{ClientPlatform, DisconnectReason};
@@ -51,15 +52,17 @@ impl Player {
         pos.clamp(-2.0E7, 2.0E7)
     }
 
+    fn packed_rot(degrees: f32) -> u8 {
+        (degrees * 256.0 / 360.0).rem_euclid(256.0) as u8
+    }
+
     /// Vanilla `ServerGamePacketListenerImpl.handlePlayerInput`
     pub fn apply_client_input(&self, server: &Arc<Server>, input: i8) {
         let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) else {
             return;
         };
         let mut input_event = PlayerInputEvent::new(player.clone(), format!("{input:b}"));
-        server
-            .plugin_manager
-            .fire_blocking(server, &mut input_event);
+        input_event = server.plugin_manager.fire_blocking(server, input_event);
         if input_event.cancelled {
             return;
         }
@@ -131,8 +134,7 @@ impl Player {
             PlayerToggleFlightEvent::new(player, new_flying);
             'after: {
                 if event.is_flying {
-                    self.living_entity.fall_distance.store(0.0);
-                    self.stop_glide_for_flight();
+                    self.living_entity.entity.fall_distance.store(0.0);
                 }
                 self.abilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).flying = event.is_flying;
                 self.send_abilities_update();
@@ -147,8 +149,18 @@ impl Player {
     pub fn reject_client_move(&self) {
         let entity = self.get_entity();
         let position = entity.pos.load();
-        let teleport_id = self.next_teleport_id();
-        self.expect_teleport_confirm(teleport_id, position);
+        let teleport_id = self.teleport_id_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if !matches!(
+            self.client.as_ref(),
+            ClientPlatform::Java(c)
+                if c.version.load() < pumpkin_util::version::JavaMinecraftVersion::V_1_9
+        ) {
+            *self
+                .awaiting_teleport
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((teleport_id.into(), position));
+        }
         match self.client.as_ref() {
             ClientPlatform::Java(_) => {
                 self.try_send_client_packet(&CPlayerPosition::new(
@@ -162,6 +174,12 @@ impl Player {
             }
             ClientPlatform::Bedrock(client) => {
                 self.send_bedrock_teleport(client);
+            }
+            ClientPlatform::SimulatedPlayer(_) => {
+                *self
+                    .awaiting_teleport
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
         }
     }
@@ -190,8 +208,13 @@ impl Player {
         }
 
         // Vanilla `absSnapRotationTo` while awaiting a teleport: look only.
-        if self.is_awaiting_teleport() {
-            self.apply_look(requested);
+        if self
+            .awaiting_teleport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            self.apply_and_broadcast_look(requested);
             return ClientMoveOutcome::Ignored;
         }
 
@@ -206,7 +229,7 @@ impl Player {
         });
 
         if self.is_movement_locked.load(Ordering::Relaxed) {
-            self.apply_look(requested);
+            self.apply_and_broadcast_look(requested);
             self.reject_client_move();
             return ClientMoveOutcome::Rejected;
         }
@@ -215,7 +238,7 @@ impl Player {
             // Vanilla passenger: rotation only, keep the vehicle's position.
             entity.on_ground.store(false, Ordering::Relaxed);
             entity.horizontal_collision.store(false, Ordering::Relaxed);
-            self.apply_look(requested);
+            self.apply_and_broadcast_look(requested);
             entity.movement.store(Vector3::default());
             return ClientMoveOutcome::Applied;
         }
@@ -226,41 +249,6 @@ impl Player {
         {
             self.reject_client_move();
             return ClientMoveOutcome::Rejected;
-        }
-
-        // Vanilla `ServerGamePacketListenerImpl` "moved too quickly" check. Bedrock input arrives
-        // through its own path and is not covered by this Java threshold.
-        if matches!(self.client.as_ref(), ClientPlatform::Java(_))
-            && let Some(pos) = target
-        {
-            let received = self
-                .received_move_packet_count
-                .fetch_add(1, Ordering::Relaxed)
-                + 1;
-            let mut packets =
-                received.saturating_sub(self.known_move_packet_count.load(Ordering::Relaxed));
-            if packets > 5 {
-                // Vanilla resets the sample when a client floods move packets.
-                packets = 1;
-            }
-            let moved = pos.squared_distance_to_vec(&last_pos);
-            let known_movement = entity.velocity.load().length_squared();
-            let allowance = if entity.is_fall_flying() {
-                300.0
-            } else {
-                100.0
-            } * f64::from(packets);
-            if moved - known_movement > allowance {
-                warn!(
-                    "{} moved too quickly! {},{},{}",
-                    self.gameprofile.name,
-                    pos.x - last_pos.x,
-                    pos.y - last_pos.y,
-                    pos.z - last_pos.z
-                );
-                self.reject_client_move();
-                return ClientMoveOutcome::Rejected;
-            }
         }
 
         if let Some(pos) = target
@@ -288,33 +276,10 @@ impl Player {
         }
 
         let pos = target.unwrap_or(last_pos);
-        // Vanilla `ServerGamePacketListenerImpl`: a client cannot step into a boat it did not
-        // predict, so the move is rejected and the known position is re-sent.
-        if entity.has_new_boat_collision(self, pos - last_pos) {
-            self.reject_client_move();
-            return ClientMoveOutcome::Rejected;
-        }
         let was_on_ground = entity.on_ground.load(Ordering::Relaxed);
         entity.set_pos(pos);
 
         let delta = Vector3::new(pos.x - last_pos.x, pos.y - last_pos.y, pos.z - last_pos.z);
-        // Vanilla `clientIsFloating`: an accepted move that does not descend and has no block
-        // below the player looks like survival flight. `Player::tick` kicks after the grace budget.
-        if matches!(self.client.as_ref(), ClientPlatform::Java(_)) {
-            let allow_flying = self
-                .abilities
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .allow_flying;
-            let floating = delta.y >= -0.03125
-                && !allow_flying
-                && !self.is_spectator()
-                && !self.living_entity.has_effect(&StatusEffect::LEVITATION)
-                && !entity.is_fall_flying()
-                && !self.living_entity.is_auto_spin_attack()
-                && self.no_blocks_around();
-            self.client_is_floating.store(floating, Ordering::Relaxed);
-        }
         let distance = last_pos.squared_distance_to_vec(&pos).sqrt();
         let cm = (distance * 100.0) as i32;
         if cm > 0 {
@@ -337,11 +302,48 @@ impl Player {
             entity.set_fall_flying(false);
         }
 
+        if let ClientPlatform::Java(client) = self.client.as_ref() {
+            let allow_flight = server
+                .management_hub
+                .settings
+                .allow_flight
+                .load(Ordering::Relaxed);
+            let may_fly = self
+                .abilities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .allow_flying;
+            let floating = !self.is_spectator()
+                && !allow_flight
+                && !may_fly
+                && !self
+                    .living_entity
+                    .has_effect(&pumpkin_data::effect::StatusEffect::LEVITATION)
+                && !entity.is_fall_flying()
+                && !self.living_entity.is_auto_spin_attack()
+                && self
+                    .world()
+                    .no_blocks_around(self, entity.bounding_box.load());
+            client.client_is_floating.store(floating, Ordering::Relaxed);
+        }
+
+        let pos_changed = delta.length_squared() > 0.0;
+        let rot_changed = self.look_changed(requested);
         self.apply_look(requested);
+
+        if pos_changed || rot_changed {
+            self.broadcast_client_move(
+                last_pos,
+                pos,
+                requested.on_ground,
+                pos_changed,
+                rot_changed,
+            );
+        }
 
         self.do_check_fall_damage(delta, requested.on_ground, requested.horizontal_collision);
         if delta.y > 0.0 {
-            self.living_entity.fall_distance.store(0.0);
+            self.living_entity.entity.fall_distance.store(0.0);
         }
         if requested.on_ground
             || self.living_entity.has_landed_in_liquid()
@@ -353,13 +355,12 @@ impl Player {
             self.living_entity.try_reset_current_impulse_context();
         }
 
-        if delta.length_squared() > 0.0
-            && let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id)
-        {
+        if pos_changed && let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
             chunker::update_position(&player);
         }
         if delta.length_squared() > 1.0E-5 {
             self.update_last_action_time();
+            self.check_location_enchantments(pos, requested.on_ground);
         }
         entity.emit_client_movement(self, delta);
         self.progress_motion(delta);
@@ -367,7 +368,31 @@ impl Player {
         ClientMoveOutcome::Applied
     }
 
-    /// Watchers get the player's movement from the entity tracker.
+    fn look_changed(&self, requested: ClientMove) -> bool {
+        let entity = self.get_entity();
+        requested
+            .yaw
+            .is_some_and(|yaw| (wrap_degrees(yaw) % 360.0 - entity.yaw.load()).abs() > f32::EPSILON)
+            || requested.pitch.is_some_and(|pitch| {
+                (wrap_degrees(pitch).clamp(-90.0, 90.0) - entity.pitch.load()).abs() > f32::EPSILON
+            })
+            || requested.head_yaw.is_some_and(|head_yaw| {
+                (wrap_degrees(head_yaw) % 360.0 - entity.head_yaw.load()).abs() > f32::EPSILON
+            })
+    }
+
+    /// Look without position: teleport pending, movement locked or riding.
+    pub(super) fn apply_and_broadcast_look(&self, requested: ClientMove) {
+        let rot_changed = self.look_changed(requested);
+        self.apply_look(requested);
+        if rot_changed {
+            let entity = self.get_entity();
+            let pos = entity.pos.load();
+            let on_ground = entity.on_ground.load(Ordering::Relaxed);
+            self.broadcast_client_move(pos, pos, on_ground, false, true);
+        }
+    }
+
     fn apply_look(&self, requested: ClientMove) {
         let entity = self.get_entity();
         match (requested.yaw, requested.pitch) {
@@ -398,27 +423,78 @@ impl Player {
         );
     }
 
-    /// Vanilla `multiplayer.disconnect.flying`, sent when a client floats past the gravity budget.
-    pub(crate) fn kick_flying(&self) {
-        self.client.try_kick(
-            DisconnectReason::Kicked,
-            &TextComponent::translate(translation::java::MULTIPLAYER_DISCONNECT_FLYING, &[]),
-        );
-    }
-
-    /// Vanilla `noBlocksAround`: no block inside the hitbox inflated by `0.0625` and extended
-    /// `0.55` downwards.
-    fn no_blocks_around(&self) -> bool {
+    fn broadcast_client_move(
+        &self,
+        last_pos: Vector3<f64>,
+        pos: Vector3<f64>,
+        on_ground: bool,
+        pos_changed: bool,
+        rot_changed: bool,
+    ) {
         let entity = self.get_entity();
-        let bounds = entity
-            .bounding_box
-            .load()
-            .expand_all(0.0625)
-            .expand_towards(0.0, -0.55, 0.0);
         let world = entity.world.load_full();
-        BlockPos::iterate(bounds.min_block_pos(), bounds.max_block_pos())
-            .all(|pos| world.get_block_state(&pos).is_air())
+        let entity_id = entity.entity_id;
+        let yaw = Self::packed_rot(entity.yaw.load());
+        let pitch = Self::packed_rot(entity.pitch.load());
+        let head = Self::packed_rot(entity.head_yaw.load());
+        let delta = pos - last_pos;
+
+        if pos_changed && delta.length_squared() >= 64.0 {
+            world.send_to_tracking_players_editioned(
+                entity,
+                &CEntityPositionSync::new(
+                    entity_id.into(),
+                    pos,
+                    Vector3::new(0.0, 0.0, 0.0),
+                    entity.yaw.load(),
+                    entity.pitch.load(),
+                    on_ground,
+                ),
+                &self.bedrock_move_packet(CMovePlayer::MODE_TELEPORT, on_ground, 0),
+            );
+            // Bedrock ignores head yaw on teleport -> a normal move re-asserts it
+            world.send_to_tracking_players_bedrock(
+                entity,
+                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
+            );
+        } else if pos_changed && rot_changed {
+            world.send_to_tracking_players_editioned(
+                entity,
+                &CUpdateEntityPosRot::new(
+                    entity_id.into(),
+                    packed_delta(last_pos, pos),
+                    yaw,
+                    pitch,
+                    on_ground,
+                ),
+                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
+            );
+        } else if pos_changed {
+            world.send_to_tracking_players_editioned(
+                entity,
+                &CUpdateEntityPos::new(entity_id.into(), packed_delta(last_pos, pos), on_ground),
+                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
+            );
+        } else if rot_changed {
+            world.send_to_tracking_players_editioned(
+                entity,
+                &CUpdateEntityRot::new(entity_id.into(), yaw, pitch, on_ground),
+                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
+            );
+        }
+
+        if rot_changed {
+            world.send_to_tracking_players(entity, &CHeadRot::new(entity_id.into(), head));
+        }
     }
+}
+
+fn packed_delta(last_pos: Vector3<f64>, pos: Vector3<f64>) -> Vector3<i16> {
+    Vector3::new(
+        pos.x.mul_add(4096.0, -(last_pos.x * 4096.0)) as i16,
+        pos.y.mul_add(4096.0, -(last_pos.y * 4096.0)) as i16,
+        pos.z.mul_add(4096.0, -(last_pos.z * 4096.0)) as i16,
+    )
 }
 
 fn dismount_if_riding(entity: &crate::entity::Entity) {

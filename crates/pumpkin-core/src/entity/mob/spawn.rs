@@ -4,28 +4,124 @@ use std::sync::Arc;
 
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::effect::StatusEffect;
-use pumpkin_data::entity_variant::{AxolotlVariant, HorseVariant, RabbitVariant};
+use pumpkin_data::entity_variant::{AxolotlVariant, FoxVariant, HorseVariant, RabbitVariant};
 use rand::RngExt;
 
 use crate::entity::EntityBase;
 use crate::entity::attributes::{Modifier, ModifierOperation};
 use crate::entity::mob::MobEntity;
-use crate::entity::mob::equipment::{EQUIPMENT_REGISTRY, RegionalDifficulty, equip_mob_on_spawn};
-use crate::entity::passive::fox::FoxVariant;
 use crate::world::World;
+use crate::world::brightness::light_level_curve;
+use pumpkin_data::chunk::Biome;
+use pumpkin_data::fluid::Fluid;
+use pumpkin_util::math::boundingbox::BoundingBox;
+use pumpkin_util::math::position::BlockPos;
+use pumpkin_world::world::BlockAccessor;
 
 pub(crate) const RANDOM_SPAWN_BONUS_ID: &str = "minecraft:random_spawn_bonus";
 
-/// Vanilla `SpecialDates.isHalloween` head roll chance (skeletons, zombies).
-pub const HALLOWEEN_HEAD_CHANCE: f32 = 0.25;
-/// Of the halloween rolls, the share that wears a jack o'lantern.
-pub const JACK_O_LANTERN_CHANCE: f32 = 0.1;
+pub trait SpawnRuleLevel: BlockAccessor {
+    fn world(&self) -> &World;
 
-/// The server's local date is October 31st (`SpecialDates.isHalloween`).
-#[must_use]
-pub fn is_halloween() -> bool {
-    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-    now.month() == time::Month::October && now.day() == 31
+    fn get_sky_light_level(&self, pos: &BlockPos) -> u8;
+
+    fn get_block_light_level(&self, pos: &BlockPos) -> u8;
+
+    fn get_sky_darken(&self) -> u8;
+
+    fn get_biome(&self, pos: &BlockPos) -> &'static Biome;
+
+    fn get_fluid(&self, pos: &BlockPos) -> &'static Fluid {
+        Fluid::of_block_state(self.get_block_state_id(pos))
+    }
+
+    fn get_raw_brightness(&self, pos: &BlockPos, sky_darken: u8) -> u8 {
+        self.get_sky_light_level(pos)
+            .saturating_sub(sky_darken)
+            .max(self.get_block_light_level(pos))
+    }
+
+    fn get_max_local_raw_brightness(&self, pos: &BlockPos) -> u8 {
+        self.get_raw_brightness(pos, self.get_sky_darken())
+    }
+
+    fn get_pathfinding_cost_from_light_levels(&self, pos: &BlockPos) -> f32 {
+        light_level_curve(
+            self.get_max_local_raw_brightness(pos),
+            self.world().dimension.ambient_light,
+        ) - 0.5
+    }
+
+    fn contains_any_liquid(&self, bounding_box: BoundingBox) -> bool {
+        let min = BlockPos::new(
+            bounding_box.min.x.floor() as i32,
+            bounding_box.min.y.floor() as i32,
+            bounding_box.min.z.floor() as i32,
+        );
+        let max = BlockPos::new(
+            bounding_box.max.x.ceil() as i32 - 1,
+            bounding_box.max.y.ceil() as i32 - 1,
+            bounding_box.max.z.ceil() as i32 - 1,
+        );
+        BlockPos::iterate(min, max).any(|pos| self.get_fluid(&pos).id != Fluid::EMPTY.id)
+    }
+
+    fn is_space_empty(&self, bounding_box: BoundingBox) -> bool {
+        BlockPos::iterate(bounding_box.min_block_pos(), bounding_box.max_block_pos()).all(|pos| {
+            !World::check_collision(
+                &bounding_box,
+                pos,
+                self.get_block_state(&pos),
+                false,
+                |_| (),
+            )
+        })
+    }
+
+    fn can_see_sky(&self, pos: &BlockPos) -> bool {
+        let dimension = &self.world().dimension;
+        pos.0.y >= dimension.min_y
+            && pos.0.y < dimension.min_y + dimension.height
+            && self.get_sky_light_level(pos) >= crate::world::MAX_LIGHT_LEVEL
+    }
+}
+
+impl SpawnRuleLevel for World {
+    fn world(&self) -> &World {
+        self
+    }
+
+    fn get_sky_light_level(&self, pos: &BlockPos) -> u8 {
+        Self::get_sky_light_level(self, pos)
+    }
+
+    fn get_block_light_level(&self, pos: &BlockPos) -> u8 {
+        Self::get_block_light_level(self, pos).unwrap_or(0)
+    }
+
+    fn get_sky_darken(&self) -> u8 {
+        Self::get_sky_darken(self) as u8
+    }
+
+    fn get_biome(&self, pos: &BlockPos) -> &'static Biome {
+        Self::get_biome(self, pos)
+    }
+
+    fn get_pathfinding_cost_from_light_levels(&self, pos: &BlockPos) -> f32 {
+        Self::get_pathfinding_cost_from_light_levels(self, pos)
+    }
+
+    fn contains_any_liquid(&self, bounding_box: BoundingBox) -> bool {
+        Self::contains_any_liquid(self, bounding_box)
+    }
+
+    fn is_space_empty(&self, bounding_box: BoundingBox) -> bool {
+        Self::is_space_empty(self, bounding_box)
+    }
+
+    fn can_see_sky(&self, pos: &BlockPos) -> bool {
+        Self::can_see_sky(self, pos)
+    }
 }
 
 /// State shared by every mob of one spawn group (vanilla `SpawnGroupData`).
@@ -64,9 +160,6 @@ pub enum SpawnGroupData {
     Zombie {
         is_baby: bool,
         can_spawn_jockey: bool,
-        /// Vanilla `HuskGroupData.triedToSpawnCamelHusk`: guards so only one husk in a
-        /// natural spawn group attempts the camel-husk jockey.
-        tried_spawn_camel_husk: bool,
     },
     Axolotl {
         types: [AxolotlVariant; 2],
@@ -92,34 +185,13 @@ impl MobEntity {
             {
                 follow_range.add_or_replace_permanent_modifier(Modifier {
                     id: RANDOM_SPAWN_BONUS_ID.to_string(),
-                    // Vanilla `Mob.finalizeSpawn` uses the f64 `RandomSource.triangle(0.0,
-                    // 0.11485)`: `mean + spread * (nextDouble() - nextDouble())`.
-                    amount: 0.114_85 * (rng.random::<f64>() - rng.random::<f64>()),
+                    // Triangle distribution around 0.
+                    amount: 0.114_85 * f64::from(rng.random::<f32>() - rng.random::<f32>()),
                     operation: ModifierOperation::MultiplyBase,
                 });
             }
         }
         self.set_left_handed(rng.random::<f32>() < 0.05);
-        self.populate_spawn_equipment();
-    }
-
-    /// Loot pickup and spawn equipment of the mobs in `EQUIPMENT_REGISTRY`, rolled once in
-    /// `finalizeSpawn` like vanilla (`setCanPickUpLoot`, `populateDefaultEquipmentSlots`), never
-    /// when a saved mob is loaded.
-    fn populate_spawn_equipment(&self) {
-        let entity = &self.living_entity.entity;
-        let Some(def) = EQUIPMENT_REGISTRY.get(entity.entity_type.resource_name) else {
-            return;
-        };
-        let world = entity.world.load();
-        if def.can_pick_up_loot {
-            let difficulty = RegionalDifficulty::at(&world, entity.pos.load());
-            self.set_can_pick_up_loot(
-                rand::random::<f32>()
-                    < Self::MAX_PICKUP_LOOT_CHANCE * difficulty.special_multiplier,
-            );
-        }
-        equip_mob_on_spawn(self, &world);
     }
 
     /// Queues a mob to be added and mounted onto this one when it enters the world.
@@ -233,20 +305,5 @@ impl MobEntity {
             std::sync::atomic::Ordering::Relaxed,
         );
         entity.refresh_dimensions();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::EntitySpawnReason;
-
-    #[test]
-    fn entity_spawn_reason_spawner_and_light_gates() {
-        assert!(EntitySpawnReason::Spawner.is_spawner());
-        assert!(EntitySpawnReason::TrialSpawner.is_spawner());
-        assert!(!EntitySpawnReason::Natural.is_spawner());
-        assert!(EntitySpawnReason::TrialSpawner.ignores_light_requirements());
-        assert!(!EntitySpawnReason::Spawner.ignores_light_requirements());
-        assert!(!EntitySpawnReason::Natural.ignores_light_requirements());
     }
 }

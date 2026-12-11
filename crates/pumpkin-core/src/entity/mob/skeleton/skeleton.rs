@@ -1,38 +1,102 @@
 use pumpkin_data::BlockState;
-use pumpkin_data::data_component_impl::EquipmentSlot;
-use pumpkin_data::item::Item;
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
+use pumpkin_data::tracked_data;
+use pumpkin_data::world::WorldEvent;
+use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
-use rand::RngExt;
 use std::sync::Arc;
 
 use crate::entity::{
     Entity, EntityBase,
     mob::{
         Mob, MobEntity,
+        conversion::ConversionTracker,
+        equipment::RegionalDifficulty,
         skeleton::SkeletonEntityBase,
-        spawn::{
-            EntitySpawnReason, HALLOWEEN_HEAD_CHANCE, JACK_O_LANTERN_CHANCE, SpawnGroupData,
-            is_halloween,
-        },
+        spawn::{EntitySpawnReason, SpawnGroupData},
     },
 };
 use crate::world::World;
 
+/// Ticks in powder snow before the conversion starts.
+const FREEZE_AFFLICTION_TICKS: i32 = 140;
+/// Ticks of shaking before the skeleton becomes a stray.
+const STRAY_CONVERSION_TICKS: i32 = 300;
+
 pub struct SkeletonEntity {
     entity: Arc<SkeletonEntityBase>,
+    freezing: ConversionTracker,
 }
 
 impl SkeletonEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
         let entity = SkeletonEntityBase::new(entity);
-        let skeleton = Self { entity };
+        let skeleton = Self {
+            entity,
+            freezing: ConversionTracker::new(
+                tracked_data::skeleton::DATA_STRAY_CONVERSION_ID,
+                "FreezingTime",
+                FREEZE_AFFLICTION_TICKS,
+                "StrayConversionTime",
+                STRAY_CONVERSION_TICKS,
+            ),
+        };
         Arc::new(skeleton)
     }
 }
 
 impl Mob for SkeletonEntity {
+    /// Vanilla `Skeleton.tick` ticks the freezing tracker before the living entity tick.
+    fn mob_tick(&self, _caller: &dyn EntityBase) {
+        self.freezing.tick_conversion(
+            self,
+            self.get_entity().is_in_powder_snow(),
+            &EntityType::STRAY,
+            WorldEvent::SoundSkeletonToStray,
+            |_| {},
+        );
+    }
+
+    fn mob_can_freeze(&self) -> bool {
+        false
+    }
+
+    fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
+        self.freezing
+            .write_nbt(nbt, self.get_entity().is_in_powder_snow());
+    }
+
+    fn mob_read_nbt(&self, nbt: &NbtCompound) {
+        self.freezing.read_nbt(self.get_entity(), nbt);
+    }
+
+    fn get_ambient_sound(&self) -> Option<Sound> {
+        self.get_entity().entity_type.ambient_sound
+    }
+
+    fn mob_ride_tick(&self) {
+        crate::entity::mob::copy_steered_vehicle_body_yaw(self);
+    }
+
+    fn finalize_spawn(
+        &self,
+        world: &Arc<World>,
+        _reason: EntitySpawnReason,
+        group_data: Option<SpawnGroupData>,
+    ) -> Option<SpawnGroupData> {
+        super::finalize_skeleton_spawn(self, world, group_data)
+    }
+
+    fn can_use_non_melee_weapon(&self, stack: &ItemStack) -> bool {
+        super::can_use_non_melee_weapon(stack)
+    }
+
+    fn get_preferred_weapon_type(&self) -> Option<&'static pumpkin_data::tag::Tag> {
+        Some(&pumpkin_data::tag::Item::MINECRAFT_SKELETON_PREFERRED_WEAPONS)
+    }
+
     fn wants_to_pick_up(&self, stack: &ItemStack) -> bool {
         super::wants_to_pick_up(self, stack)
     }
@@ -45,47 +109,17 @@ impl Mob for SkeletonEntity {
         &self.entity.mob_entity
     }
 
-    fn get_min_attack_interval(&self) -> Option<i32> {
-        Mob::get_min_attack_interval(self.entity.as_ref())
-    }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(Sound::EntitySkeletonAmbient)
-    }
-
-    fn finalize_spawn(
+    fn populate_default_equipment_slots(
         &self,
         world: &Arc<World>,
-        _reason: EntitySpawnReason,
-        group_data: Option<SpawnGroupData>,
-    ) -> Option<SpawnGroupData> {
-        let group_data = self.default_finalize_spawn(world, group_data);
-        // Vanilla `AbstractSkeleton#finalizeSpawn` runs `populateDefaultEquipmentSlots`, which
-        // always puts the bow in the main hand.
-        self.entity.equip_default_bow();
-        let mut rng = self.get_random();
-        let mob = &self.entity.mob_entity;
-        let has_head = !mob
-            .living_entity
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&EquipmentSlot::HEAD)
-            .is_empty();
-        // Vanilla Skeleton.finalizeSpawn: halloween pumpkin head with no drop chance.
-        if !has_head && is_halloween() && rng.random::<f32>() < HALLOWEEN_HEAD_CHANCE {
-            let head = if rng.random::<f32>() < JACK_O_LANTERN_CHANCE {
-                &Item::JACK_O_LANTERN
-            } else {
-                &Item::CARVED_PUMPKIN
-            };
-            mob.set_item_slot(&EquipmentSlot::HEAD, ItemStack::new(1, head));
-            mob.living_entity
-                .equipment_drop_chances
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(EquipmentSlot::HEAD, 0.0);
-        }
-        group_data
+        difficulty: &RegionalDifficulty,
+    ) {
+        self.entity
+            .populate_default_equipment_slots(world, difficulty);
+    }
+
+    fn populate_default_equipment_enchantments(&self, difficulty: &RegionalDifficulty) {
+        self.entity
+            .populate_default_equipment_enchantments(difficulty);
     }
 }

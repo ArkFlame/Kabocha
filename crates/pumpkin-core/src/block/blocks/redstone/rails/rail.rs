@@ -142,7 +142,7 @@ fn count_potential_connections(world: &World, pos: &BlockPos) -> usize {
 impl BlockBehaviour for RailBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut rail_props = RailProperties::default(args.block);
-        rail_props.set_waterlogged(args.replacing.is_water());
+        rail_props.set_waterlogged(args.replacing.water_source());
 
         let default_flat = args
             .player
@@ -170,7 +170,7 @@ impl BlockBehaviour for RailBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

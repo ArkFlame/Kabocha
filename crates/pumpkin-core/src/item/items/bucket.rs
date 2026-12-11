@@ -1,12 +1,9 @@
-use pumpkin_inventory::screen_handler::InventoryPlayer;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::{
-    block::registry::BlockActionResult,
     entity::{EntityBase, player::Player, r#type::from_type},
-    item::{ItemBehaviour, ItemMetadata, hand_holding},
-    server::Server,
+    item::{ItemBehaviour, ItemMetadata},
 };
 use pumpkin_data::{
     Block, BlockDirection, BlockState,
@@ -30,7 +27,7 @@ use pumpkin_util::{
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use uuid::Uuid;
 
-use crate::{block::fluid::physics::is_liquid_block_container, world::World};
+use crate::world::World;
 
 pub struct EmptyBucketItem;
 pub struct FilledBucketItem;
@@ -117,7 +114,6 @@ fn give_filled_bucket_stack(
     player.trigger_advancement(
         crate::entity::player::advancement::trigger::AdvancementTrigger::FilledBucket {
             item_id: filled.item.registry_key.to_string(),
-            count: u32::from(filled.item_count),
         },
     );
     create_filled_result(stack, player, filled, limit_creative_stack_size);
@@ -161,7 +157,7 @@ pub(crate) fn create_filled_result(
 }
 
 pub(crate) fn give_filled_mob_bucket(stack: &mut ItemStack, player: &Player, bucket: ItemStack) {
-    give_filled_bucket_stack(stack, player, bucket, true);
+    give_filled_bucket_stack(stack, player, bucket, false);
 }
 
 pub(crate) fn fill_bucket_stack(stack: &mut ItemStack, player: &Player, item: &'static Item) {
@@ -272,34 +268,19 @@ fn apply_sulfur_cube_content(bucket_stack: &ItemStack, mob: &dyn EntityBase) {
     }
 }
 
-/// Mirrors vanilla's `BucketItem.getEmptySuccessItem`.
-pub(crate) fn get_empty_success_item(item: ItemStack, player: &Player) -> ItemStack {
-    if player.has_infinite_materials() {
-        item
-    } else {
-        ItemStack::new(1, &Item::BUCKET)
-    }
-}
-
 fn give_player_bucket_item(player: &Player, hand: Hand, item: &'static Item) {
     let mut held_stack = player.inventory.get_stack_in_hand(hand);
     fill_bucket_stack(&mut held_stack, player, item);
     player.inventory.set_stack_in_hand(hand, held_stack);
 }
 
-/// `can_pickup` is asked with the position and the filled bucket right before
-/// the world changes; returning false leaves the world as it is.
 pub(crate) fn try_pickup_fluid_at(
     world: &Arc<World>,
     block_pos: BlockPos,
-    can_pickup: impl FnOnce(BlockPos, &'static Item) -> bool,
 ) -> Option<&'static Item> {
     let (block, state) = world.get_block_and_state_id(&block_pos);
 
     if block == &Block::POWDER_SNOW {
-        if !can_pickup(block_pos, &Item::POWDER_SNOW_BUCKET) {
-            return None;
-        }
         world.break_block(
             &block_pos,
             None,
@@ -309,55 +290,42 @@ pub(crate) fn try_pickup_fluid_at(
     }
 
     if block.is_waterlogged(state) {
-        if !can_pickup(block_pos, &Item::WATER_BUCKET) {
-            return None;
-        }
         let state_id = block.set_waterlogged(state, false).unwrap_or(state);
         world.set_block_state(&block_pos, state_id, BlockFlags::NOTIFY_ALL);
-        // Vanilla SimpleWaterloggedBlock.pickupBlock calls destroyBlock(pos, true)
-        // when the dried block can no longer survive (e.g. waterlogged coral fans).
-        if !world.block_registry.can_place_at(
-            None,
-            Some(&**world),
-            &**world,
-            None,
-            block,
-            BlockState::from_id(state_id),
-            &block_pos,
-            None,
-            None,
-        ) {
-            world.break_block(&block_pos, None, BlockFlags::NOTIFY_ALL);
-        }
         world.schedule_fluid_tick(&Fluid::WATER, block_pos, 5, TickPriority::Normal);
         return Some(&Item::WATER_BUCKET);
     }
 
     if state == Block::LAVA.default_state.id || state == Block::WATER.default_state.id {
-        let item = if state == Block::LAVA.default_state.id {
-            &Item::LAVA_BUCKET
-        } else {
-            &Item::WATER_BUCKET
-        };
-        if !can_pickup(block_pos, item) {
-            return None;
-        }
         world.set_block_state(
             &block_pos,
             Block::AIR.default_state.id,
             BlockFlags::NOTIFY_ALL,
         );
-        return Some(item);
+        return Some(if state == Block::LAVA.default_state.id {
+            &Item::LAVA_BUCKET
+        } else {
+            &Item::WATER_BUCKET
+        });
     }
 
     None
 }
 
-pub(crate) const fn should_evaporate_in_nether(item: &Item, world: &World) -> bool {
-    item.id != Item::LAVA_BUCKET.id
-        && item.id != Item::POWDER_SNOW_BUCKET.id
-        && item.id != Item::SULFUR_CUBE_BUCKET.id
-        && world.dimension.water_evaporates
+/// `BucketItem.content`; mob buckets hold water except the sulfur cube.
+const fn bucket_content(item: &Item) -> &'static Fluid {
+    match item.id {
+        id if id == Item::LAVA_BUCKET.id => &Fluid::LAVA,
+        id if id == Item::SULFUR_CUBE_BUCKET.id => &Fluid::EMPTY,
+        id if id == Item::WATER_BUCKET.id => &Fluid::WATER,
+        _ if get_mob_for_bucket(item).is_some() => &Fluid::WATER,
+        _ => &Fluid::EMPTY,
+    }
+}
+
+/// `BucketItem.emptyContents`: water evaporates at `pos`.
+fn bucket_evaporates(item: &Item, world: &World, pos: &BlockPos) -> bool {
+    bucket_content(item).has_tag(&tag::Fluid::MINECRAFT_WATER) && world.water_evaporates(pos)
 }
 
 fn play_bucket_evaporation(world: &Arc<World>, position: &Vector3<f64>) {
@@ -376,11 +344,37 @@ fn can_be_replaced_by_fluid(block: &Block, state: &BlockState) -> bool {
         && (state.replaceable() || !state.is_solid())
 }
 
+fn allow_player_bucket_empty(
+    world: &Arc<World>,
+    player: Option<&Player>,
+    pos: BlockPos,
+    item: &Item,
+) -> bool {
+    let Some(player) = player else {
+        return true;
+    };
+    let Some(server) = world.server.upgrade() else {
+        return true;
+    };
+    let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id) else {
+        return true;
+    };
+    let mut event = crate::plugin::api::events::player::player_bucket::PlayerBucketEmptyEvent::new(
+        world.clone(),
+        player_arc,
+        pos,
+        item.registry_key.to_string(),
+    );
+    event = server.plugin_manager.fire_blocking(&server, event);
+    !event.cancelled
+}
+
 fn try_place_powder_snow(
     world: &Arc<World>,
+    item: &Item,
     pos: BlockPos,
     direction: BlockDirection,
-    can_place: &mut impl FnMut(BlockPos) -> bool,
+    player: Option<&Player>,
 ) -> Option<BlockPos> {
     let state = world.get_block_state(&pos);
     let target_pos = if state.replaceable() {
@@ -392,15 +386,15 @@ fn try_place_powder_snow(
     if !target_state.is_air() && !target_state.is_liquid() && !target_state.replaceable() {
         return None;
     }
-    if !can_place(target_pos) {
+    if !allow_player_bucket_empty(world, player, pos, item) {
+        return None;
+    }
+    let target_state = world.get_block_state(&target_pos);
+    if !target_state.is_air() && !target_state.is_liquid() && !target_state.replaceable() {
         return None;
     }
     if !target_state.is_air() && !target_state.is_liquid() {
-        world.break_block(
-            &target_pos,
-            None,
-            BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS,
-        );
+        world.break_block(&target_pos, None, BlockFlags::NOTIFY_ALL);
     }
     world.set_block_state(
         &target_pos,
@@ -416,33 +410,30 @@ fn try_place_powder_snow(
     Some(target_pos)
 }
 
-/// `can_place` is asked with the position that changes right before the world
-/// changes (or the evaporating position); returning false leaves the world as it is.
 fn try_place_liquid(
     world: &Arc<World>,
     item: &Item,
     pos: BlockPos,
     direction: BlockDirection,
     is_sneaking: bool,
-    mut can_place: impl FnMut(BlockPos) -> bool,
+    player: Option<&Player>,
 ) -> Option<BlockPos> {
     if item.id == Item::SULFUR_CUBE_BUCKET.id {
-        let target = pos.offset(direction.to_offset());
-        return can_place(target).then_some(target);
+        if !allow_player_bucket_empty(world, player, pos, item) {
+            return None;
+        }
+        return Some(pos.offset(direction.to_offset()));
     }
     if item.id == Item::POWDER_SNOW_BUCKET.id {
-        return try_place_powder_snow(world, pos, direction, &mut can_place);
+        return try_place_powder_snow(world, item, pos, direction, player);
     }
 
-    let (block, _) = world.get_block_and_state(&pos);
-    let is_water = item.id != Item::LAVA_BUCKET.id;
-    // Vanilla `BucketItem.use` targets the clicked block itself when it is a
-    // `LiquidBlockContainer` and the bucket holds water, even when it cannot take
-    // any more water (already waterlogged, or seagrass/kelp, whose `placeLiquid`
-    // returns false): the bucket is emptied without placing a block.
-    let clicked_is_liquid_container = is_water && !is_sneaking && is_liquid_block_container(block);
+    let (block, state) = world.get_block_and_state(&pos);
+    let is_water = *bucket_content(item) == Fluid::WATER;
+    let can_waterlog_clicked =
+        is_water && !is_sneaking && block.is_waterloggable() && !block.is_waterlogged(state.id);
 
-    let place_pos = if clicked_is_liquid_container {
+    let place_pos = if can_waterlog_clicked {
         pos
     } else {
         pos.offset(direction.to_offset())
@@ -452,31 +443,35 @@ fn try_place_liquid(
     let can_waterlog_target = is_water
         && target_block.is_waterloggable()
         && !target_block.is_waterlogged(target_state.id);
-    let liquid_container_rejects_water = clicked_is_liquid_container && !can_waterlog_target;
     let can_replace_target = target_state.is_air()
         || target_state.is_liquid()
         || can_be_replaced_by_fluid(target_block, target_state);
 
-    if !can_waterlog_target && !can_replace_target && !liquid_container_rejects_water {
+    if !can_waterlog_target && !can_replace_target {
         return None;
     }
 
-    if should_evaporate_in_nether(item, world) {
-        if !can_place(place_pos) {
-            return None;
-        }
+    if !allow_player_bucket_empty(world, player, pos, item) {
+        return None;
+    }
+
+    let (target_block, target_state) = world.get_block_and_state(&place_pos);
+    let can_waterlog_target = is_water
+        && target_block.is_waterloggable()
+        && !target_block.is_waterlogged(target_state.id);
+    let can_replace_target = target_state.is_air()
+        || target_state.is_liquid()
+        || can_be_replaced_by_fluid(target_block, target_state);
+    if !can_waterlog_target && !can_replace_target {
+        return None;
+    }
+
+    if bucket_evaporates(item, world, &place_pos) {
         play_bucket_evaporation(world, &place_pos.to_f64());
         return Some(place_pos);
     }
 
-    if liquid_container_rejects_water {
-        return can_place(place_pos).then_some(place_pos);
-    }
-
     if can_waterlog_target {
-        if !can_place(place_pos) {
-            return None;
-        }
         let state_id = if target_block.has_tag(&tag::Block::MINECRAFT_CAMPFIRES) {
             let mut props = pumpkin_data::block_properties::CampfireLikeProperties::from_state_id(
                 target_state.id,
@@ -517,15 +512,8 @@ fn try_place_liquid(
         return Some(place_pos);
     }
 
-    if !can_place(place_pos) {
-        return None;
-    }
     if !target_state.is_air() && !target_state.is_liquid() {
-        world.break_block(
-            &place_pos,
-            None,
-            BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS,
-        );
+        world.break_block(&place_pos, None, BlockFlags::NOTIFY_ALL);
     }
     world.set_block_state(
         &place_pos,
@@ -546,13 +534,14 @@ fn finish_empty_filled_bucket(
     player: Option<&Player>,
 ) {
     let item = bucket_stack.item;
+    let evaporated = bucket_evaporates(item, world, &place_pos);
     if item.id == Item::SULFUR_CUBE_BUCKET.id {
         world.play_sound(
             get_empty_sound(item),
             SoundCategory::Neutral,
             &place_pos.to_f64(),
         );
-    } else if item.id != Item::POWDER_SNOW_BUCKET.id && !should_evaporate_in_nether(item, world) {
+    } else if item.id != Item::POWDER_SNOW_BUCKET.id && !evaporated {
         let sound_category = if get_mob_for_bucket(item).is_some() {
             SoundCategory::Neutral
         } else {
@@ -561,11 +550,13 @@ fn finish_empty_filled_bucket(
 
         world.play_sound(get_empty_sound(item), sound_category, &place_pos.to_f64());
         world.emit_game_event(GameEvent::FluidPlace.name(), place_pos.to_f64());
+    } else if get_mob_for_bucket(item).is_some() && evaporated {
+        world.play_sound(
+            get_empty_sound(item),
+            SoundCategory::Neutral,
+            &place_pos.to_f64(),
+        );
     }
-    // Vanilla MobBucketItem skips playEmptySound when the water evaporates:
-    // BucketItem.emptyContents takes the fire-extinguish branch and returns before it,
-    // so try_place_liquid's evaporation sound is the only one. The mob still spawns
-    // via checkExtraContent, which vanilla runs whenever emptyContents returns true.
 
     if let Some((entity_type, _)) = get_mob_for_bucket(item) {
         let spawn_coord = Vector3::new(
@@ -599,15 +590,6 @@ fn finish_empty_filled_bucket(
     }
 }
 
-/// Re-sends the held bucket after a cancelled bucket event; the client already predicted the change.
-fn sync_cancelled_bucket_hand(player: &Player, hand: Hand) {
-    let slot = match hand {
-        Hand::Right => player.inventory.get_selected_slot() as usize,
-        Hand::Left => pumpkin_inventory::player::player_inventory::PlayerInventory::OFF_HAND_SLOT,
-    };
-    player.sync_hand_slot(slot, player.inventory.get_stack_in_hand(hand));
-}
-
 pub(crate) fn dispense_filled_bucket_at(
     world: &Arc<World>,
     dispenser_pos: BlockPos,
@@ -620,7 +602,7 @@ pub(crate) fn dispense_filled_bucket_at(
         dispenser_pos,
         direction,
         false,
-        |_| true,
+        None,
     ) else {
         return false;
     };
@@ -629,19 +611,16 @@ pub(crate) fn dispense_filled_bucket_at(
 }
 
 impl ItemBehaviour for EmptyBucketItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
     }
 
-    fn normal_use_with_rotation(
-        &self,
-        item: &Item,
-        player: &Player,
-        yaw: f32,
-        pitch: f32,
-        hand: Hand,
-    ) {
+    fn normal_use_with_rotation(&self, item: &Item, player: &Player, yaw: f32, pitch: f32) {
+        self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
+    }
+
+    fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
         let world = player.world();
         let (start_pos, end_pos) = self.get_start_and_end_pos_with_rotation(player, yaw, pitch);
 
@@ -656,34 +635,26 @@ impl ItemBehaviour for EmptyBucketItem {
         }
 
         let block_pos = hit.block_pos;
-        let block_face = block_face_name(hit.direction);
 
-        // Vanilla BucketItem.use gates the whole interaction on Level.mayInteract.
-        if world.is_in_spawn_protection(player, &block_pos) {
-            return;
-        }
-
-        let Some(filled_item) = try_pickup_fluid_at(&world, block_pos, |pos, filled| {
-            if let Some(server) = world.server.upgrade()
-                && let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id)
-            {
-                let mut event =
-                    crate::plugin::api::events::player::player_bucket::PlayerBucketFillEvent::new(
-                        player_arc,
-                        pos,
-                        format!("minecraft:{}", filled.registry_key),
-                        block_face.to_owned(),
-                    );
-                server.plugin_manager.fire_blocking(&server, &mut event);
-                if event.cancelled {
-                    sync_cancelled_bucket_hand(player, hand);
-                    return false;
-                }
-            }
-            true
-        }) else {
+        let Some(filled_item) = try_pickup_fluid_at(&world, block_pos) else {
             return;
         };
+
+        if let Some(server) = world.server.upgrade()
+            && let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id)
+        {
+            let mut event =
+                crate::plugin::api::events::player::player_bucket::PlayerBucketFillEvent::new(
+                    world.clone(),
+                    player_arc,
+                    block_pos,
+                    filled_item.registry_key.to_string(),
+                );
+            event = server.plugin_manager.fire_blocking(&server, event);
+            if event.cancelled {
+                return;
+            }
+        }
 
         world.play_sound(
             get_fill_sound(filled_item),
@@ -701,7 +672,7 @@ impl ItemBehaviour for EmptyBucketItem {
         item: &mut ItemStack,
         player: &Player,
         entity: Arc<dyn EntityBase>,
-    ) -> BlockActionResult {
+    ) -> bool {
         let ent = entity.get_entity();
         let entity_type = ent.entity_type;
         if entity_type == &EntityType::SULFUR_CUBE && ent.age.load(Ordering::Relaxed) >= 0 {
@@ -713,23 +684,10 @@ impl ItemBehaviour for EmptyBucketItem {
             );
             fill_mob_bucket_stack(item, player, &Item::SULFUR_CUBE_BUCKET, entity.as_ref());
             ent.remove();
-            return BlockActionResult::SuccessServer;
-        } else if entity_type == &EntityType::GOAT && ent.age.load(Ordering::Relaxed) >= 0 {
-            let world = ent.world.load();
-            let sound = if let Some(goat) = entity
-                .cast_any()
-                .downcast_ref::<crate::entity::passive::goat::GoatEntity>(
-            ) && goat.is_screaming()
-            {
-                Sound::EntityGoatScreamingMilk
-            } else {
-                Sound::EntityGoatMilk
-            };
-            world.play_sound(sound, SoundCategory::Neutral, &ent.pos.load());
-            fill_bucket_stack(item, player, &Item::MILK_BUCKET);
-            return BlockActionResult::SuccessServer;
+            true
+        } else {
+            false
         }
-        BlockActionResult::Pass
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -737,75 +695,17 @@ impl ItemBehaviour for EmptyBucketItem {
     }
 }
 
-impl FilledBucketItem {
-    /// Places the bucket contents against a clicked block face, returning whether the action was handled.
-    fn place_filled_bucket(
-        item: &Item,
-        player: &Player,
-        hand: Hand,
-        pos: BlockPos,
-        direction: BlockDirection,
-    ) -> bool {
-        let world = player.world();
-        // Vanilla BucketItem.use gates the whole interaction on Level.mayInteract.
-        if world.is_in_spawn_protection(player, &pos) {
-            return false;
-        }
-        let is_sneaking = player.get_entity().is_sneaking();
-
-        let Some(place_pos) = try_place_liquid(
-            &world,
-            item,
-            pos,
-            direction,
-            is_sneaking,
-            |target| {
-                if let Some(server) = world.server.upgrade()
-                    && let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id)
-                {
-                    let mut event = crate::plugin::api::events::player::player_bucket::PlayerBucketEmptyEvent::new(
-                        player_arc,
-                        target,
-                        format!("minecraft:{}", item.registry_key),
-                        block_face_name(direction).to_owned(),
-                    );
-                    server.plugin_manager.fire_blocking(&server, &mut event);
-                    if event.cancelled {
-                        sync_cancelled_bucket_hand(player, hand);
-                        return false;
-                    }
-                }
-                true
-            },
-        ) else {
-            return false;
-        };
-
-        let bucket_stack = player.inventory.get_stack_in_hand(hand);
-        finish_empty_filled_bucket(&world, &bucket_stack, place_pos, Some(player));
-
-        player.increment_stat(StatisticCategory::Used, i32::from(item.id), 1);
-
-        let stack = get_empty_success_item(player.inventory.get_stack_in_hand(hand), player);
-        player.inventory.set_stack_in_hand(hand, stack);
-        true
-    }
-}
-
 impl ItemBehaviour for FilledBucketItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
     }
 
-    fn normal_use_with_rotation(
-        &self,
-        item: &Item,
-        player: &Player,
-        yaw: f32,
-        pitch: f32,
-        hand: Hand,
-    ) {
+    fn normal_use_with_rotation(&self, item: &Item, player: &Player, yaw: f32, pitch: f32) {
+        self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
+    }
+
+    fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
         let world = player.world();
         let (start_pos, end_pos) = self.get_start_and_end_pos_with_rotation(player, yaw, pitch);
         let hit = world.clip(&pumpkin_world::clip::ClipContext::new(
@@ -818,27 +718,31 @@ impl ItemBehaviour for FilledBucketItem {
             return;
         }
 
-        Self::place_filled_bucket(item, player, hand, hit.block_pos, hit.direction);
-    }
+        let pos = hit.block_pos;
+        let direction = hit.direction;
+        let is_sneaking = player.get_entity().is_sneaking();
 
-    fn use_on_block(
-        &self,
-        stack: &mut ItemStack,
-        player: &Player,
-        location: BlockPos,
-        face: BlockDirection,
-        _cursor_pos: Vector3<f32>,
-        _block: &Block,
-        _server: &Server,
-    ) -> BlockActionResult {
-        // Vanilla UseOnContext.getHand(): empty the stack in the hand that was used, not always
-        // the main hand, so an off-hand bucket does not edit the main-hand slot.
-        let hand = hand_holding(player, stack.item);
-        if !Self::place_filled_bucket(stack.item, player, hand, location, face) {
-            return BlockActionResult::Pass;
+        let Some(place_pos) =
+            try_place_liquid(&world, item, pos, direction, is_sneaking, Some(player))
+        else {
+            return;
+        };
+
+        let bucket_stack = player.inventory.get_stack_in_hand(hand);
+        finish_empty_filled_bucket(&world, &bucket_stack, place_pos, Some(player));
+
+        player.increment_stat(StatisticCategory::Used, i32::from(item.id), 1);
+
+        if player.gamemode.load() != GameMode::Creative {
+            let mut updated_stack = bucket_stack;
+            give_filled_bucket_stack(
+                &mut updated_stack,
+                player,
+                ItemStack::new(1, &Item::BUCKET),
+                false,
+            );
+            player.inventory.set_stack_in_hand(hand, updated_stack);
         }
-        *stack = player.inventory.get_stack_in_hand(hand);
-        BlockActionResult::Success
     }
 
     fn use_on_entity(
@@ -846,13 +750,13 @@ impl ItemBehaviour for FilledBucketItem {
         item: &mut ItemStack,
         player: &Player,
         entity: Arc<dyn EntityBase>,
-    ) -> BlockActionResult {
+    ) -> bool {
         if entity
             .get_mob()
             .and_then(|mob| mob.as_bucketable())
             .is_some()
         {
-            return BlockActionResult::Pass;
+            return false;
         }
         if item.item.id == Item::WATER_BUCKET.id {
             let entity_type = entity.get_entity().entity_type;
@@ -865,19 +769,10 @@ impl ItemBehaviour for FilledBucketItem {
                 world.play_sound(sound, SoundCategory::Neutral, &ent.pos.load());
                 fill_mob_bucket_stack(item, player, mob_bucket, entity.as_ref());
                 ent.remove();
-                return BlockActionResult::SuccessServer;
+                return true;
             }
         }
-        BlockActionResult::Pass
-    }
-
-    // Powder snow is vanilla's only `SolidBucketItem`; mirrors its `useOn` override.
-    fn on_placed_as_block(&self, stack: &mut ItemStack, player: &Player) {
-        if stack.item.id == Item::POWDER_SNOW_BUCKET.id {
-            *stack = get_empty_success_item(stack.clone(), player);
-        } else {
-            stack.decrement_unless_creative(player.gamemode.load(), 1);
-        }
+        false
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -886,43 +781,15 @@ impl ItemBehaviour for FilledBucketItem {
 }
 
 impl ItemBehaviour for MilkBucketItem {
-    fn normal_use(&self, _item: &Item, _player: &Player, _hand: Hand) {
+    fn normal_use(&self, _item: &Item, _player: &Player) {
         // Drinking is handled by the consumable flow in the server (active hand + consumption tick).
     }
 
-    fn get_use_duration(&self, _stack: &ItemStack) -> i32 {
+    fn get_use_duration(&self) -> i32 {
         32
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
-    }
-}
-
-/// Maps a clicked face to the Bukkit-style name exposed to plugins.
-#[must_use]
-const fn block_face_name(direction: BlockDirection) -> &'static str {
-    match direction {
-        BlockDirection::Down => "DOWN",
-        BlockDirection::Up => "UP",
-        BlockDirection::North => "NORTH",
-        BlockDirection::South => "SOUTH",
-        BlockDirection::West => "WEST",
-        BlockDirection::East => "EAST",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn block_face_names_match_bukkit() {
-        assert_eq!(block_face_name(BlockDirection::Down), "DOWN");
-        assert_eq!(block_face_name(BlockDirection::Up), "UP");
-        assert_eq!(block_face_name(BlockDirection::North), "NORTH");
-        assert_eq!(block_face_name(BlockDirection::South), "SOUTH");
-        assert_eq!(block_face_name(BlockDirection::West), "WEST");
-        assert_eq!(block_face_name(BlockDirection::East), "EAST");
     }
 }

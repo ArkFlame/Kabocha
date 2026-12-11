@@ -270,7 +270,6 @@ impl TextComponent {
                 translate,
                 bedrock_translate: _,
                 with,
-                bedrock_with: _,
             } => {
                 text.push_str(&get_translation_text(
                     format!("minecraft:{translate}"),

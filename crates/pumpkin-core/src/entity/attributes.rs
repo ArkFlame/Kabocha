@@ -1,18 +1,8 @@
 use crate::entity::living::{LivingEntity, attributes_by_id};
-use crate::entity::player::Player;
-use crate::net::ClientPlatform;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::entity::EntityType;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
-use pumpkin_protocol::bedrock::client::update_attributes::{
-    AttributeData as BeAttribute, CUpdateAttributes as BePacket,
-};
-use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_protocol::codec::var_ulong::VarULong;
-use pumpkin_protocol::java::client::play::AttributeModifier as JeAttrMod;
-use pumpkin_protocol::java::client::play::CUpdateAttributes as JePacket;
-use pumpkin_protocol::java::client::play::Property as JeProperty;
 use rustc_hash::FxHashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -245,12 +235,20 @@ pub fn apply_attributes(living: &LivingEntity, packed: &[NbtTag]) {
     }
 }
 
-/// Builds the Java packet when any attribute is client-syncable and the Bedrock packet when
-/// any has a Bedrock name.
-fn build_attribute_packets(
-    living: &LivingEntity,
+/// Send updates for multiple attributes in a single packet for the given living entity.
+pub fn send_attribute_updates_for_living(
+    living: &crate::entity::living::LivingEntity,
     attributes: Vec<Attributes>,
-) -> (Option<JePacket>, Option<BePacket>) {
+) {
+    use pumpkin_protocol::bedrock::client::update_attributes::{
+        AttributeData as BeAttribute, CUpdateAttributes as BePacket,
+    };
+    use pumpkin_protocol::codec::var_int::VarInt;
+    use pumpkin_protocol::codec::var_ulong::VarULong;
+    use pumpkin_protocol::java::client::play::AttributeModifier as JeAttrMod;
+    use pumpkin_protocol::java::client::play::CUpdateAttributes as JePacket;
+    use pumpkin_protocol::java::client::play::Property as JeProperty;
+
     let mut je_properties: Vec<JeProperty> = Vec::with_capacity(attributes.len());
     let mut be_attributes: Vec<BeAttribute> = Vec::with_capacity(attributes.len());
 
@@ -315,56 +313,31 @@ fn build_attribute_packets(
         be_attributes.push(be_attribute);
     }
 
-    let je_packet = (!je_properties.is_empty())
-        .then(|| JePacket::new(living.entity.entity_id.into(), je_properties));
-    let be_packet = (!be_attributes.is_empty()).then_some(BePacket {
-        target_runtime_id: VarULong(living.entity.entity_id as u64),
-        attribute_list: be_attributes,
-        tick: VarULong(0),
-    });
-    (je_packet, be_packet)
-}
-
-/// Send updates for multiple attributes in a single packet for the given living entity.
-pub fn send_attribute_updates_for_living(living: &LivingEntity, attributes: Vec<Attributes>) {
     let world = living.entity.world.load();
-    match build_attribute_packets(living, attributes) {
-        (None, None) => {}
-        (Some(je_packet), None) => world.broadcast_packet_all(&je_packet),
-        (None, Some(be_packet)) => world.broadcast_bedrock_all(&be_packet),
-        (Some(je_packet), Some(be_packet)) => world.broadcast_editioned(&je_packet, &be_packet),
-    }
-}
-
-/// Vanilla `ServerEntity.sendPairingData`: a client that starts tracking a living entity
-/// learns its attributes, since earlier updates were broadcast before it saw the entity.
-pub fn send_attributes_to_pairing_player(living: &LivingEntity, player: &Player) {
-    let attributes: Vec<Attributes> = living
-        .attributes
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keys()
-        .filter_map(|id| attributes_by_id(*id).cloned())
-        .collect();
-    if attributes.is_empty() {
-        return;
-    }
-
-    let (je_packet, be_packet) = build_attribute_packets(living, attributes);
-    match player.client.as_ref() {
-        ClientPlatform::Java(client) => {
-            if let Some(je_packet) = je_packet
-                && let Ok(data) = client.serialize_packet(&je_packet)
-            {
-                client.try_enqueue_packet(data);
-            }
+    match (!je_properties.is_empty(), !be_attributes.is_empty()) {
+        (false, false) => {}
+        (true, false) => {
+            let je_packet = JePacket::new(living.entity.entity_id.into(), je_properties);
+            world.broadcast_packet_all(&je_packet);
         }
-        ClientPlatform::Bedrock(client) => {
-            if let Some(be_packet) = be_packet
-                && let Ok(data) = client.serialize_packet(&be_packet)
-            {
-                client.try_enqueue_packet(data);
-            }
+        (false, true) => {
+            let runtime_id = living.entity.entity_id as u64;
+            let be_packet = BePacket {
+                target_runtime_id: VarULong(runtime_id),
+                attribute_list: be_attributes,
+                tick: VarULong(0),
+            };
+            world.broadcast_bedrock_all(&be_packet);
+        }
+        (true, true) => {
+            let je_packet = JePacket::new(living.entity.entity_id.into(), je_properties);
+            let runtime_id = living.entity.entity_id as u64;
+            let be_packet = BePacket {
+                target_runtime_id: VarULong(runtime_id),
+                attribute_list: be_attributes,
+                tick: VarULong(0),
+            };
+            world.broadcast_editioned(&je_packet, &be_packet);
         }
     }
 }
@@ -533,36 +506,6 @@ mod tests {
             operation: ModifierOperation::MultiplyTotal,
         });
         assert!((instance.value() - 33.66).abs() < 1e-9);
-    }
-
-    #[test]
-    fn apply_sets_base_and_adds_modifiers_without_clearing() {
-        // Vanilla `AttributeInstance.apply` sets the base value and adds the packed modifiers,
-        // so a modifier missing from the tag stays on the live instance.
-        let mut instance = AttributeInstance::new(10.0);
-        instance.add_or_replace_permanent_modifier(Modifier {
-            id: "kept".to_string(),
-            amount: 1.0,
-            operation: ModifierOperation::Add,
-        });
-
-        let mut packed = NbtCompound::new();
-        packed.put_double("base", 5.0);
-        instance.apply(&packed);
-        assert!((instance.base_value - 5.0).abs() < f64::EPSILON);
-        assert_eq!(instance.modifiers.len(), 1);
-        assert_eq!(instance.modifiers[0].id, "kept");
-
-        // `base` is optional in the packed codec and defaults to 0.0.
-        let mut modifier = NbtCompound::new();
-        modifier.put_string("id", "added".to_string());
-        modifier.put_double("amount", 2.0);
-        modifier.put_string("operation", "add_value".to_string());
-        let mut without_base = NbtCompound::new();
-        without_base.put_list("modifiers", vec![NbtTag::Compound(modifier)]);
-        instance.apply(&without_base);
-        assert!(instance.base_value.abs() < f64::EPSILON);
-        assert_eq!(instance.modifiers.len(), 2);
     }
 
     #[test]

@@ -186,14 +186,13 @@ impl NBTStorageInit for HungerManager {}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HungerManager, MAX_FOOD};
 
     #[test]
-    fn add_hunger_saturates_instead_of_wrapping() {
-        let manager = HungerManager::default();
-        manager.set_level(16);
-        // Vanilla clamps `foodLevel + modifier` to 20 (Saturation amplifier 236+).
-        manager.add_hunger(255);
-        assert_eq!(manager.level.load(), MAX_FOOD);
+    fn saturation_amplifier_255_at_full_food_stays_at_max() {
+        // Vanilla `FoodData.add` clamps `food + foodLevel` in int, so it cannot wrap.
+        let hunger = HungerManager::default();
+        hunger.add_hunger(u8::MAX);
+        assert_eq!(hunger.level.load(), MAX_FOOD);
     }
 }

@@ -21,10 +21,6 @@ pub struct PathfindingContext {
     mob_position: Vector3<i32>,
     world: Arc<World>,
     collision_cache: FxHashMap<[u64; 6], bool>,
-    /// Per-search floor-height cache. A floor height at `pos` is computed from
-    /// the block state at `pos - 1` and stays valid for the whole search, so
-    /// repeats within one pathfinding run skip the block read entirely.
-    floor_cache: FxHashMap<BlockPos, f64>,
 }
 
 impl PathfindingContext {
@@ -35,7 +31,6 @@ impl PathfindingContext {
             mob_position,
             world,
             collision_cache: FxHashMap::default(),
-            floor_cache: FxHashMap::default(),
         }
     }
 
@@ -46,7 +41,6 @@ impl PathfindingContext {
             mob_position,
             world,
             collision_cache: FxHashMap::default(),
-            floor_cache: FxHashMap::default(),
         }
     }
 
@@ -77,12 +71,7 @@ impl PathfindingContext {
             return pt;
         }
 
-        let pt = self.world.path_type_get_or_compute(pos, || {
-            // Capture the state id the classification is based on so the
-            // world cache can validate entries against the live block.
-            let state_id = self.world.get_block_state_id(&pos.as_blockpos());
-            (self.compute_path_type_from_state(pos), state_id)
-        });
+        let pt = self.compute_path_type_from_state(pos);
 
         if let Some(ref mut cache) = self.path_type_cache {
             cache.insert(pos, pt);
@@ -252,22 +241,15 @@ impl PathfindingContext {
         fallback
     }
 
-    pub fn get_floor_level(&mut self, pos: &BlockPos) -> f64 {
-        if let Some(&level) = self.floor_cache.get(pos) {
-            return level;
-        }
-        let level = self.world.floor_level_get_or_compute(*pos, || {
-            let target = pos.down();
-            let state_id = self.world.get_block_state_id(&target);
-            let state = self.world.get_block_state(&target);
-            let max_y = state
-                .get_block_collision_shapes_at(&target)
-                .map(|s| s.max.y)
-                .fold(0.0f64, f64::max);
-            (f64::from(target.0.y) + max_y, state_id)
-        });
-        self.floor_cache.insert(*pos, level);
-        level
+    #[must_use]
+    pub fn get_floor_level(&self, pos: &BlockPos) -> f64 {
+        let target = pos.down();
+        let state = self.world.get_block_state(&target);
+        let max_y = state
+            .get_block_collision_shapes_at(&target)
+            .map(|s| s.max.y)
+            .fold(0.0f64, f64::max);
+        f64::from(target.0.y) + max_y
     }
 
     pub fn has_collision(&mut self, bb: &BoundingBox) -> bool {
@@ -284,13 +266,14 @@ impl PathfindingContext {
             return cached;
         }
 
-        let min = bb.min_block_pos();
+        // Expand min Y downward so 1.5-block colliders (fences, walls) below min.y are tested.
+        let min = BlockPos::floored_v(bb.min.add_raw(0.0, -0.50001, 0.0));
         let max = bb.max_block_pos();
         let mut collided = false;
 
         for pos in BlockPos::iterate(min, max) {
             let state = self.world.get_block_state(&pos);
-            if state.is_air() || !state.is_solid() {
+            if state.is_air() {
                 continue;
             }
             for shape in state.get_block_collision_shapes_at(&pos) {
@@ -339,6 +322,5 @@ impl PathfindingContext {
             cache.clear();
         }
         self.collision_cache.clear();
-        self.floor_cache.clear();
     }
 }

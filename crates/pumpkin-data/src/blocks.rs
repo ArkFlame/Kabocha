@@ -1,5 +1,7 @@
 use crate::{
     BlockState, BlockStateId, Property, PropertyKey,
+    block_properties::MAX_BLOCK_PROPERTIES,
+    block_rotation::{Mirror, Rotation, transform_block_properties},
     tag::{RegistryKey, Tag, Taggable},
 };
 use pumpkin_util::{
@@ -8,9 +10,7 @@ use pumpkin_util::{
     random::hash_block_pos,
     resource_location::{FromResourceLocation, ResourceLocation, ToResourceLocation},
 };
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{OnceLock, RwLock};
 
 /// Represents the static definition of a Minecraft block type.
 ///
@@ -50,10 +50,8 @@ pub struct Block {
     pub experience: Option<Experience>,
     /// Loot table identifier, `None` when the block has no loot table.
     pub loot_table: Option<&'static str>,
-    /// Vanilla block set type, for doors, trapdoors, buttons and pressure plates.
-    pub block_set_type: Option<&'static crate::block_set_type::BlockSetType>,
-    /// Vanilla wood type, for fence gates and signs.
-    pub wood_type: Option<&'static crate::wood_type::WoodType>,
+    /// State layout of each property, in vanilla order.
+    pub property_slots: &'static [PropertySlot],
 }
 
 /// One property of a block: `index = (state - first) / stride % values.len()`.
@@ -78,86 +76,6 @@ impl PropertySlot {
             .position(|slot_value| slot_value.matches_property(value))
             .map(|index| index as u16)
     }
-}
-
-struct SlotBuilder {
-    key: PropertyKey,
-    values: Vec<Property>,
-    stride: Option<u16>,
-}
-
-/// Lazily built property slots, keyed by block id. The generated tables only store
-/// the state order, so the mixed radix is derived from it on first use per block.
-static PROPERTY_SLOT_CACHE: OnceLock<RwLock<HashMap<u16, &'static [PropertySlot]>>> =
-    OnceLock::new();
-
-/// Derives the slots from the generated state order. Blocks whose states are not a full
-/// mixed radix of their properties (unlisted properties) get no slots.
-fn build_property_slots(block: &Block) -> &'static [PropertySlot] {
-    let state_count = block.states.len();
-    if state_count <= 1 {
-        return &[];
-    }
-    let Some(first) = block.properties(block.states[0].id) else {
-        return &[];
-    };
-    let first_props = first.to_props();
-    if first_props.is_empty() {
-        return &[];
-    }
-    let mut builders: Vec<SlotBuilder> = first_props
-        .iter()
-        .map(|prop| SlotBuilder {
-            key: prop.key(),
-            values: vec![*prop],
-            stride: None,
-        })
-        .collect();
-    for (offset, state) in block.states.iter().enumerate().skip(1) {
-        let Some(props) = block.properties(state.id) else {
-            return &[];
-        };
-        for prop in props.to_props() {
-            let Some(builder) = builders
-                .iter_mut()
-                .find(|builder| builder.key == prop.key())
-            else {
-                return &[];
-            };
-            if builder.stride.is_none() && !builder.values[0].matches_property(prop) {
-                builder.stride = Some(offset as u16);
-            }
-            if !builder
-                .values
-                .iter()
-                .any(|value| value.matches_property(prop))
-            {
-                builder.values.push(prop);
-            }
-        }
-    }
-    let mut product = 1usize;
-    for builder in &builders {
-        product *= builder.values.len();
-    }
-    if product != state_count {
-        return &[];
-    }
-    for builder in &mut builders {
-        if builder.stride.is_none() {
-            builder.stride = Some(state_count as u16);
-        }
-    }
-    builders.sort_by(|a, b| b.stride.cmp(&a.stride));
-    let slots: Vec<PropertySlot> = builders
-        .into_iter()
-        .map(|builder| PropertySlot {
-            key: builder.key,
-            stride: builder.stride.unwrap_or(1),
-            values: Box::leak(builder.values.into_boxed_slice()),
-        })
-        .collect();
-    Box::leak(slots.into_boxed_slice())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +157,7 @@ impl Taggable for Block {
 
 impl ToResourceLocation for &'static Block {
     fn to_resource_location(&self) -> ResourceLocation {
-        self.resource_location().into_owned()
+        format!("minecraft:{}", self.name)
     }
 }
 
@@ -294,7 +212,7 @@ impl Block {
     }
 
     #[must_use]
-    pub fn is_waterlogged(&self, id: BlockStateId) -> bool {
+    pub const fn is_waterlogged(&self, id: BlockStateId) -> bool {
         id.is_waterlogged()
     }
 
@@ -315,36 +233,14 @@ impl Block {
         self.with_property(id, Property::Waterlogged(value))
     }
 
-    /// Property layout of this block in state-index order, empty when the generated
-    /// states are not a full mixed radix of their properties.
-    #[must_use]
-    pub fn property_slots(&self) -> &'static [PropertySlot] {
-        let cache = PROPERTY_SLOT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-        {
-            let guard = cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(slots) = guard.get(&self.id.as_u16()) {
-                return slots;
-            }
-        }
-        let slots = build_property_slots(self);
-        let mut guard = cache
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard.entry(self.id.as_u16()).or_insert(slots)
-    }
-
     #[must_use]
     pub fn property_slot(&self, key: PropertyKey) -> Option<&'static PropertySlot> {
-        self.property_slots().iter().find(|slot| slot.key == key)
+        self.property_slots.iter().find(|slot| slot.key == key)
     }
 
-    /// Offset of `id` in this block's state list, `None` for another block's state.
-    fn state_offset(&self, id: BlockStateId) -> Option<u16> {
-        let Some(offset) = id.as_u16().checked_sub(self.states[0].id.as_u16()) else {
-            return None;
-        };
+    // state offset
+    const fn state_offset(&self, id: BlockStateId) -> Option<u16> {
+        let offset = id.as_u16().wrapping_sub(self.states[0].id.as_u16());
         if (offset as usize) < self.states.len() {
             Some(offset)
         } else {
@@ -375,17 +271,14 @@ impl Block {
         }
         let current = offset / slot.stride % slot.count();
         let offset = offset - current * slot.stride + index * slot.stride;
-        if (offset as usize) >= self.states.len() {
-            return None;
-        }
-        BlockStateId::new(self.states[0].id.as_u16() + offset)
+        // SAFETY: offset < states.len(), mixed radix of a valid state.
+        Some(unsafe { BlockStateId::new_unchecked(self.states[0].id.as_u16() + offset) })
     }
 
     #[must_use]
     pub fn get_property(&self, id: BlockStateId, key: PropertyKey) -> Option<Property> {
         let index = self.property_index(id, key)?;
-        self.property_slot(key)
-            .map(|slot| slot.values[index as usize])
+        Some(self.property_slot(key)?.values[index as usize])
     }
 
     /// `id` with `value` applied; `None` if the block has no such value.
@@ -395,34 +288,42 @@ impl Block {
         self.with_property_index(id, slot.key, slot.index_of(value)?)
     }
 
-    /// All property values of `id`, without allocating.
+    /// Copies matching block properties from `source_state_id` of `source_block` onto `self`.
+    #[must_use]
+    pub fn with_properties_of(
+        &self,
+        source_block: &Self,
+        source_state_id: BlockStateId,
+    ) -> BlockStateId {
+        source_block
+            .property_values(source_state_id)
+            .fold(self.default_state.id, |id, value| {
+                self.with_property(id, value).unwrap_or(id)
+            })
+    }
+
+    /// All property values of `id`, no allocation.
     pub fn property_values(&self, id: BlockStateId) -> impl Iterator<Item = Property> {
-        let slots = self.property_slots();
-        self.state_offset(id).into_iter().flat_map(move |offset| {
-            slots
-                .iter()
-                .map(move |slot| slot.values[(offset / slot.stride % slot.count()) as usize])
-        })
+        let offset = self.state_offset(id).unwrap_or(0);
+        self.property_slots
+            .iter()
+            .map(move |slot| slot.values[(offset / slot.stride % slot.count()) as usize])
     }
 
     #[must_use]
     pub fn state_from_properties(
         &'static self,
-        properties: &[crate::Property],
+        properties: &[Property],
     ) -> Option<&'static BlockState> {
-        self.states.iter().find(|state| {
-            let Some(state_properties) = self.properties(state.id) else {
-                return properties.is_empty();
-            };
-            let state_properties = state_properties.to_props();
-
-            state_properties.len() == properties.len()
-                && properties.iter().all(|prop| {
-                    state_properties
-                        .iter()
-                        .any(|state_prop| state_prop.matches_property(*prop))
-                })
-        })
+        if properties.len() != self.property_slots.len() {
+            return None;
+        }
+        let mut offset = 0;
+        for slot in self.property_slots {
+            let value = properties.iter().find_map(|value| slot.index_of(*value))?;
+            offset += value * slot.stride;
+        }
+        self.states.get(offset as usize)
     }
 
     /// Parses a single `(key, value)` state property pair against this block's valid states.
@@ -431,29 +332,24 @@ impl Block {
         key: &str,
         value: &str,
     ) -> Result<crate::Property, PropertyLookupError> {
-        let default_props = self
-            .properties(self.default_state.id)
-            .ok_or(PropertyLookupError::UnknownProperty)?
-            .to_props();
-        let idx = default_props
+        let slot = self
+            .property_slots
             .iter()
-            .position(|p| p.key().to_str() == key)
+            .find(|slot| slot.key.to_str() == key)
             .ok_or(PropertyLookupError::UnknownProperty)?;
-        self.states
+        slot.values
             .iter()
-            .find_map(|state| {
-                let props = self.properties(state.id)?.to_props();
-                let prop = *props.get(idx)?;
-                (prop.value_str() == value).then_some(prop)
-            })
+            .find(|property| property.value_str() == value)
+            .copied()
             .ok_or(PropertyLookupError::InvalidValue)
     }
 
     /// Returns whether this block defines a state property with `key`.
     #[must_use]
     pub fn has_property(&self, key: &str) -> bool {
-        self.properties(self.default_state.id)
-            .is_some_and(|props| props.to_props().iter().any(|p| p.key().to_str() == key))
+        self.property_slots
+            .iter()
+            .any(|slot| slot.key.to_str() == key)
     }
 
     /// Copies each property in `overrides` onto `base_state_id` when it belongs to this block.
@@ -463,19 +359,10 @@ impl Block {
         base_state_id: BlockStateId,
         overrides: &[crate::Property],
     ) -> BlockStateId {
-        if overrides.is_empty() || Self::from_state_id(base_state_id).id != self.id {
-            return base_state_id;
-        }
-        let Some(state_props) = self.properties(base_state_id) else {
-            return base_state_id;
-        };
-        let mut props = state_props.to_props();
-        for &defined in overrides {
-            if let Some(slot) = props.iter_mut().find(|p| p.key() == defined.key()) {
-                *slot = defined;
-            }
-        }
-        self.from_properties(&props).to_state_id(self)
+        // `with_property` returns `None` for a state of another block
+        overrides.iter().fold(base_state_id, |id, &value| {
+            self.with_property(id, value).unwrap_or(id)
+        })
     }
 
     /// Returns whether this block is solid (based on default state)
@@ -491,53 +378,38 @@ impl Block {
     }
 
     #[must_use]
-    pub fn mirror(
-        &self,
-        id: BlockStateId,
-        mirror: crate::block_rotation::Mirror,
-    ) -> &'static BlockState {
-        if mirror == crate::block_rotation::Mirror::None || self.states.len() <= 1 {
-            return BlockState::from_id(id);
-        }
-        if let Some(props) = self.properties(id) {
-            let props_vec = props.to_props();
-            let transformed = crate::block_rotation::transform_block_properties(
-                self.name,
-                &props_vec,
-                crate::block_rotation::Rotation::None,
-                mirror,
-            );
-            let new_props = self.from_properties(&transformed);
-            let new_state_id = new_props.to_state_id(self);
-            BlockState::from_id(new_state_id)
-        } else {
-            BlockState::from_id(id)
-        }
+    pub fn mirror(&self, id: BlockStateId, mirror: Mirror) -> &'static BlockState {
+        self.transform(id, Rotation::None, mirror)
     }
 
     #[must_use]
-    pub fn rotate(
+    pub fn rotate(&self, id: BlockStateId, rotation: Rotation) -> &'static BlockState {
+        self.transform(id, rotation, Mirror::None)
+    }
+
+    fn transform(
         &self,
         id: BlockStateId,
-        rotation: crate::block_rotation::Rotation,
+        rotation: Rotation,
+        mirror: Mirror,
     ) -> &'static BlockState {
-        if rotation == crate::block_rotation::Rotation::None || self.states.len() <= 1 {
+        if (rotation == Rotation::None && mirror == Mirror::None) || self.states.len() <= 1 {
             return BlockState::from_id(id);
         }
-        if let Some(props) = self.properties(id) {
-            let props_vec = props.to_props();
-            let transformed = crate::block_rotation::transform_block_properties(
-                self.name,
-                &props_vec,
-                rotation,
-                crate::block_rotation::Mirror::None,
-            );
-            let new_props = self.from_properties(&transformed);
-            let new_state_id = new_props.to_state_id(self);
-            BlockState::from_id(new_state_id)
-        } else {
-            BlockState::from_id(id)
+        let mut values = [Property::Waterlogged(false); MAX_BLOCK_PROPERTIES];
+        let count = self.property_slots.len();
+        for (slot, value) in values.iter_mut().zip(self.property_values(id)) {
+            *slot = value;
         }
+        let values = &values[..count];
+        let mut new_id = id;
+        for value in transform_block_properties(self.name, values, rotation, mirror) {
+            // changed only
+            if !values.contains(&value) {
+                new_id = self.with_property(new_id, value).unwrap_or(new_id);
+            }
+        }
+        BlockState::from_id(new_id)
     }
 }
 
@@ -573,13 +445,11 @@ impl BlockId {
     // depends on generated impl:
     // pub(crate) const BLOCK_COUNT: u16;
 
-    /// The count of the generated (vanilla) blocks. Plugin blocks' ids follow them.
+    /// The total count of all registered blocks.
     pub const COUNT: u16 = Self::BLOCK_COUNT;
 
-    // SAFETY: A BlockId must be a generated block (< BLOCK_COUNT) or a registered dynamic one
-    // (checked by `from_raw`); the generated lookups rely on it.
+    // SAFETY: There must never be a BlockId where self.0 >= BlockId::BLOCK_COUNT
 
-    /// A generated block id. Cannot see registered blocks, use [`Self::from_raw`] for external ids.
     #[inline]
     #[must_use]
     pub const fn new(inner: u16) -> Option<Self> {
@@ -589,7 +459,6 @@ impl BlockId {
         None
     }
 
-    /// A generated block id, air for anything else. See [`Self::new`].
     #[inline]
     #[must_use]
     pub const fn new_or_air(inner: u16) -> Self {
@@ -599,37 +468,9 @@ impl BlockId {
         Self::AIR
     }
 
-    /// The id of a registered dynamic block. Only for ids the dynamic registry handed out.
     #[inline]
     #[must_use]
-    pub(crate) const fn from_dynamic_raw(inner: u16) -> Self {
-        Self(inner)
-    }
-
-    /// Number of generated and registered blocks. Ids are `0..total_count()`.
-    #[inline]
-    #[must_use]
-    pub fn total_count() -> u32 {
-        crate::block_registry::total_block_count()
-    }
-
-    /// A block id of a generated or registered block.
-    #[inline]
-    #[must_use]
-    pub fn from_raw(inner: u16) -> Option<Self> {
-        (u32::from(inner) < Self::total_count()).then_some(Self(inner))
-    }
-
-    /// Like [`Self::from_raw`], air for an id that does not exist.
-    #[inline]
-    #[must_use]
-    pub fn from_raw_or_air(inner: u16) -> Self {
-        Self::from_raw(inner).unwrap_or(Self::AIR)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn to_block(self) -> &'static Block {
+    pub const fn to_block(self) -> &'static Block {
         Block::from_id(self)
     }
 
@@ -643,8 +484,6 @@ impl BlockId {
     #[must_use]
     pub fn has_tag(self, tag: Tag) -> bool {
         tag.1.contains(&self.0)
-            || crate::dynamic_tag::contains_id(crate::tag::RegistryKey::Block, tag.2, self.0)
-                .unwrap_or(false)
     }
 }
 
@@ -765,51 +604,5 @@ mod tests {
         assert_eq!(xyz_delta.z, 0.5);
 
         assert_eq!(Block::STONE.shape_offset_delta(&positive_extreme).x, 0.0);
-    }
-
-    #[test]
-    fn property_slots_match_generated_state_layout() {
-        for raw_id in 0..BlockId::COUNT {
-            let block = Block::from_id(BlockId::new(raw_id).unwrap());
-            let slots = block.property_slots();
-            if slots.is_empty() {
-                continue;
-            }
-            for state in block.states {
-                let props = block.properties(state.id).unwrap().to_props();
-                let values: Vec<_> = block.property_values(state.id).collect();
-                assert_eq!(props.len(), values.len(), "{}", block.name);
-                for prop in &props {
-                    assert!(
-                        values.iter().any(|value| value.matches_property(*prop)),
-                        "{} {prop:?}",
-                        block.name
-                    );
-                    assert_eq!(
-                        block.with_property(state.id, *prop),
-                        Some(state.id),
-                        "{} {prop:?}",
-                        block.name
-                    );
-                }
-                for slot in slots {
-                    let index = block.property_index(state.id, slot.key).unwrap();
-                    let expected = props.iter().find(|prop| prop.key() == slot.key).unwrap();
-                    assert!(
-                        slot.values[index as usize].matches_property(*expected),
-                        "{} {:?}",
-                        block.name,
-                        slot.key
-                    );
-                    assert_eq!(
-                        block.with_property_index(state.id, slot.key, index),
-                        Some(state.id),
-                        "{} {:?}",
-                        block.name,
-                        slot.key
-                    );
-                }
-            }
-        }
     }
 }

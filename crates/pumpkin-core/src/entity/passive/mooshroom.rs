@@ -20,13 +20,13 @@ use pumpkin_data::suspicious_effects::get_suspicious_effects;
 use pumpkin_data::tag::Taggable;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_protocol::java::client::play::ParticleOptions;
-use pumpkin_util::Hand;
+use pumpkin_protocol::java::client::play::CParticle;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 use uuid::Uuid;
 
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
     ageable::{AgeableData, AgeableMob},
@@ -42,7 +42,7 @@ use crate::entity::{
     mob::{Mob, MobEntity},
     passive::animal::Animal,
     player::Player,
-    shearable::{Shearable, shear_by_player, shear_by_player_in_hand},
+    shearable::{Shearable, shear_by_player},
 };
 use crate::item::items::bucket::{create_filled_result, fill_bucket_stack};
 use crate::world::loot::{LootContextParameters, generate_loot_from_handle};
@@ -50,6 +50,9 @@ use crate::world::loot::{LootContextParameters, generate_loot_from_handle};
 const MUTATE_CHANCE: i32 = 1024;
 const SOUND_VOLUME: f32 = 0.4;
 const SHEAR_MOOSHROOM_LOOT_TABLE: &str = "minecraft:shearing/mooshroom";
+/// Vanilla `SpellParticleOption.create(ParticleTypes.EFFECT, -1, 1.0F)`.
+const SPELL_PARTICLE_COLOR: i32 = -1;
+const SPELL_PARTICLE_POWER: f32 = 1.0;
 
 pub struct MooshroomEntity {
     pub mob_entity: MobEntity,
@@ -159,14 +162,16 @@ impl MooshroomEntity {
         }
     }
 
-    fn spawn_feeding_particles(&self, particle: Particle, count: usize) {
+    fn spawn_feeding_particles(&self, particle: Particle, data: &[u8], count: usize) {
         let entity = self.get_entity();
         let world = entity.world.load();
         let pos = entity.pos.load();
         let y = entity.get_y(0.5);
         let mut rng = self.get_random();
         for _ in 0..count {
-            world.spawn_particle(
+            let packet = CParticle::new(
+                false,
+                false,
                 Vector3::new(
                     pos.x + rng.random::<f64>() / 2.0,
                     y,
@@ -175,36 +180,10 @@ impl MooshroomEntity {
                 Vector3::new(0.0, (rng.random::<f64>() / 5.0) as f32, 0.0),
                 1.0,
                 0,
-                particle,
+                VarInt(i32::from(particle.to_id())),
+                data,
             );
-        }
-    }
-
-    /// Brown mooshrooms puff the accepted stew effect into the air: vanilla
-    /// `MushroomCow.spawnEffectParticle` sends four `EFFECT` particles carrying
-    /// `SpellParticleOption.create(EFFECT, -1, 1.0)`.
-    fn spawn_effect_particles(&self) {
-        let entity = self.get_entity();
-        let world = entity.world.load();
-        let pos = entity.pos.load();
-        let y = entity.get_y(0.5);
-        let options = ParticleOptions::Spell {
-            color: -1,
-            power: 1.0,
-        };
-        let mut rng = self.get_random();
-        for _ in 0..4 {
-            world.spawn_particle_with_options(
-                Vector3::new(
-                    pos.x + rng.random::<f64>() / 2.0,
-                    y,
-                    pos.z + rng.random::<f64>() / 2.0,
-                ),
-                Vector3::new(0.0, 0.0, 0.0),
-                0.0,
-                0,
-                &options,
-            );
+            world.broadcast_packet_all(&packet);
         }
     }
 
@@ -232,15 +211,18 @@ impl MooshroomEntity {
             return false;
         };
         if self.has_stew_effects() {
-            self.spawn_feeding_particles(Particle::Smoke, 2);
+            self.spawn_feeding_particles(Particle::Smoke, &[], 2);
         } else {
             item_stack.decrement_unless_creative(player.gamemode.load(), 1);
+            let mut effect_data = Vec::with_capacity(8);
+            effect_data.extend_from_slice(&SPELL_PARTICLE_COLOR.to_be_bytes());
+            effect_data.extend_from_slice(&SPELL_PARTICLE_POWER.to_be_bytes());
+            self.spawn_feeding_particles(Particle::Effect, &effect_data, 4);
             *self
                 .stew_effects
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effects);
             self.play_entity_sound(Sound::EntityMooshroomEat, 2.0, 1.0);
-            self.spawn_effect_particles();
         }
         true
     }
@@ -339,12 +321,11 @@ impl Animal for MooshroomEntity {
         baby
     }
 
-    fn animal_walk_target_value(&self, pos: &BlockPos) -> f32 {
-        let world = self.get_entity().world.load();
-        if world.get_block(&pos.down()) == &pumpkin_data::Block::MYCELIUM {
+    fn animal_walk_target_value(&self, pos: &BlockPos, level: &dyn SpawnRuleLevel) -> f32 {
+        if level.get_block(&pos.down()) == &pumpkin_data::Block::MYCELIUM {
             10.0
         } else {
-            world.get_pathfinding_cost_from_light_levels(pos)
+            level.get_pathfinding_cost_from_light_levels(pos)
         }
     }
 }
@@ -444,18 +425,6 @@ impl Mob for MooshroomEntity {
             pumpkin_data::tracked_data::mooshroom::DATA_TYPE,
             VarInt(self.get_variant().id()),
         );
-    }
-
-    fn mob_interact_with_hand(
-        &self,
-        player: &Arc<Player>,
-        item_stack: &mut ItemStack,
-        hand: Hand,
-    ) -> Option<bool> {
-        if item_stack.get_item() == &Item::SHEARS && self.ready_for_shearing() {
-            return Some(shear_by_player_in_hand(self, player, item_stack, hand));
-        }
-        None
     }
 
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {

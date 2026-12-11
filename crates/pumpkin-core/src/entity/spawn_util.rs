@@ -19,7 +19,6 @@ use crate::world::World;
 #[derive(Clone, Copy)]
 pub enum SpawnStrategy {
     OnTopOfCollider,
-    OnTopOfColliderNoLeaves,
     LegacyIronGolem,
 }
 
@@ -28,12 +27,6 @@ impl SpawnStrategy {
         match self {
             Self::OnTopOfCollider => {
                 above_state.get_block_collision_shapes().next().is_none() && is_face_full_up(state)
-            }
-            Self::OnTopOfColliderNoLeaves => {
-                // Vanilla ON_TOP_OF_COLLIDER_NO_LEAVES additionally rejects a leaves support.
-                !Block::from_state_id(state.id).has_tag(&BlockTag::MINECRAFT_LEAVES)
-                    && above_state.get_block_collision_shapes().next().is_none()
-                    && is_face_full_up(state)
             }
             Self::LegacyIronGolem => {
                 let block = Block::from_state_id(state.id);
@@ -60,46 +53,15 @@ impl SpawnStrategy {
     }
 }
 
-pub(crate) fn is_face_full_up(state: &BlockState) -> bool {
-    let top_faces = || {
-        state
-            .get_block_collision_shapes()
-            .filter(|shape| shape.min.y < 1.0 && shape.max.y >= 1.0)
-    };
-    // Block.isFaceFull requires equality with the unit face, not just coverage.
-    if top_faces().any(|shape| {
-        shape.min.x < 0.0 || shape.min.z < 0.0 || shape.max.x > 1.0 || shape.max.z > 1.0
-    }) {
-        return false;
-    }
-    if top_faces().any(|shape| {
-        shape.min.x <= 0.0 && shape.min.z <= 0.0 && shape.max.x >= 1.0 && shape.max.z >= 1.0
-    }) {
-        return true;
-    }
-
-    // Block.isFaceFull tests the union, not each AABB separately. Walk strips
-    // between shape edges so split stair/piston faces can cover the whole top.
-    let mut x = 0.0;
-    while x < 1.0 {
-        let next_x = top_faces()
-            .flat_map(|shape| [shape.min.x, shape.max.x])
-            .filter(|edge| *edge > x)
-            .fold(1.0, f64::min);
-        let mut z = 0.0;
-        while z < 1.0 {
-            let next_z = top_faces()
-                .filter(|shape| shape.min.x <= x && shape.max.x >= next_x && shape.min.z <= z)
-                .map(|shape| shape.max.z)
-                .fold(z, f64::max);
-            if next_z <= z {
-                return false;
-            }
-            z = next_z;
-        }
-        x = next_x;
-    }
-    true
+fn is_face_full_up(state: &BlockState) -> bool {
+    state.is_full_cube()
+        || state.get_block_collision_shapes().any(|shape| {
+            shape.max.y >= 1.0
+                && shape.min.x <= 0.0
+                && shape.min.z <= 0.0
+                && shape.max.x >= 1.0
+                && shape.max.z >= 1.0
+        })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -161,17 +123,10 @@ pub fn try_spawn_mob<T: Mob + 'static>(
             position,
             entity_type,
         ));
-        // Vanilla `SpawnUtil.trySpawnMob` calls `mob.checkSpawnRules(level, spawnReason)`.
-        // For a `PathfinderMob` (e.g. Iron Golem) that is `getWalkTargetValue(blockPos) >= 0.0`.
-        if mob.get_walk_target_value(&mob.get_entity().block_pos.load()) < 0.0 {
-            continue;
-        }
-        if !mob.check_spawn_obstruction(world) {
+        if !mob.check_spawn_obstruction(world.as_ref()) {
             continue;
         }
         world.spawn_entity(mob.clone() as Arc<dyn EntityBase>);
-        // Vanilla SpawnUtil.trySpawnMob plays the ambient sound after a successful spawn.
-        mob.play_ambient_sound();
         return Some(mob);
     }
 
@@ -196,20 +151,4 @@ fn move_to_possible_spawn_position(
     }
 
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use pumpkin_data::Block;
-
-    use super::SpawnStrategy;
-
-    #[test]
-    fn no_leaves_strategy_rejects_leaves_support() {
-        let air = Block::AIR.default_state;
-        let stone = Block::STONE.default_state;
-        let leaves = Block::OAK_LEAVES.default_state;
-        assert!(SpawnStrategy::OnTopOfColliderNoLeaves.can_spawn_on(stone, air));
-        assert!(!SpawnStrategy::OnTopOfColliderNoLeaves.can_spawn_on(leaves, air));
-    }
 }

@@ -1,9 +1,6 @@
 use super::conversion::{ConversionParams, ConversionTracker, convert_to};
 use super::equipment::RegionalDifficulty;
-use super::spawn::{
-    EntitySpawnReason, HALLOWEEN_HEAD_CHANCE, JACK_O_LANTERN_CHANCE, RANDOM_SPAWN_BONUS_ID,
-    SpawnGroupData, finalize_spawn, is_halloween,
-};
+use super::spawn::{EntitySpawnReason, RANDOM_SPAWN_BONUS_ID, SpawnGroupData, finalize_spawn};
 use super::{Mob, MobEntity, MobMetadata};
 use crate::entity::ai::goal::break_door::BreakDoorGoal;
 use crate::entity::ai::goal::destroy_egg::DestroyEggGoal;
@@ -69,7 +66,7 @@ const REINFORCEMENT_RANGE_MAX: i32 = 40;
 const REINFORCEMENT_RANGE_MIN: i32 = 7;
 const REINFORCEMENT_PLAYER_DISTANCE: f64 = 7.0;
 const BREAK_DOOR_CHANCE: f32 = 0.1;
-const BABY_CHANCE: f32 = 0.05;
+pub const BABY_CHANCE: f32 = 0.05;
 const CHICKEN_JOCKEY_CHANCE: f32 = 0.05;
 const DROWNING_AFFLICTION_TICKS: i32 = 600;
 const DROWNING_CONVERSION_TICKS: i32 = 300;
@@ -84,7 +81,7 @@ pub struct ZombieEntityBase {
 
 impl ZombieEntityBase {
     pub fn new(entity: Entity) -> Arc<Self> {
-        Self::with_behaviour_goals(entity, true, Self::add_behaviour_goals)
+        Self::with_behaviour_goals(entity, Self::add_behaviour_goals)
     }
 
     /// `HurtByTargetGoal` that alerts every nearby zombie but zombified piglins.
@@ -111,9 +108,10 @@ impl ZombieEntityBase {
         hunting::apply(target_selector, mob_entity, ZOMBIE_HUNTS);
     }
 
-    fn create(entity: Entity) -> Arc<Self> {
-        Arc::new(Self {
-            mob_entity: MobEntity::new(entity),
+    pub fn with_behaviour_goals(entity: Entity, add_behaviour_goals: fn(&MobEntity)) -> Arc<Self> {
+        let mob_entity = MobEntity::new(entity);
+        let zombie = Self {
+            mob_entity,
             can_break_doors: AtomicBool::new(false),
             is_baby: AtomicBool::new(false),
             drowning: ConversionTracker::new(
@@ -123,27 +121,15 @@ impl ZombieEntityBase {
                 "DrownedConversionTime",
                 DROWNING_CONVERSION_TICKS,
             ),
-        })
-    }
-
-    /// Constructs a zombie-family mob with the shared goals. `destroy_eggs` mirrors whether the vanilla
-    /// `registerGoals` extends `Zombie#registerGoals`, which is the only place `ZombieAttackTurtleEggGoal`
-    /// is added; vanilla `Drowned` overrides it without calling `super`.
-    pub fn with_behaviour_goals(
-        entity: Entity,
-        destroy_eggs: bool,
-        add_behaviour_goals: fn(&MobEntity),
-    ) -> Arc<Self> {
-        let mob_arc = Self::create(entity);
+        };
+        let mob_arc = Arc::new(zombie);
         let mob_weak: Weak<dyn Mob> = {
             let mob_arc: Arc<dyn Mob> = mob_arc.clone();
             Arc::downgrade(&mob_arc)
         };
 
         let goal_selector = &mob_arc.mob_entity.goals_selector;
-        if destroy_eggs {
-            goal_selector.add_goal(4, DestroyEggGoal::new(1.0, 3));
-        }
+        goal_selector.add_goal(4, DestroyEggGoal::new(1.0, 3));
         goal_selector.add_goal(
             8,
             LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 8.0),
@@ -151,18 +137,6 @@ impl ZombieEntityBase {
         goal_selector.add_goal(8, Box::new(RandomLookAroundGoal::default()));
         add_behaviour_goals(&mob_arc.mob_entity);
 
-        mob_arc
-    }
-
-    /// For a zombie-family member whose vanilla `registerGoals` replaces
-    /// `Zombie#registerGoals` without calling `super` (vanilla `Drowned`): only the
-    /// entity-specific goals, none of the inherited zombie or look goals.
-    pub fn with_custom_goals_only(
-        entity: Entity,
-        add_behaviour_goals: fn(&MobEntity),
-    ) -> Arc<Self> {
-        let mob_arc = Self::create(entity);
-        add_behaviour_goals(&mob_arc.mob_entity);
         mob_arc
     }
 
@@ -263,13 +237,11 @@ impl ZombieEntityBase {
             Some(SpawnGroupData::Zombie {
                 is_baby: rng.random::<f32>() < BABY_CHANCE,
                 can_spawn_jockey: true,
-                tried_spawn_camel_husk: false,
             })
         });
         if let Some(SpawnGroupData::Zombie {
             is_baby,
             can_spawn_jockey,
-            ..
         }) = group_data
         {
             if is_baby {
@@ -288,31 +260,7 @@ impl ZombieEntityBase {
             }
         }
 
-        if self
-            .mob_entity
-            .living_entity
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&EquipmentSlot::HEAD)
-            .is_empty()
-            && is_halloween()
-            && rng.random::<f32>() < HALLOWEEN_HEAD_CHANCE
-        {
-            let head = if rng.random::<f32>() < JACK_O_LANTERN_CHANCE {
-                &Item::JACK_O_LANTERN
-            } else {
-                &Item::CARVED_PUMPKIN
-            };
-            self.mob_entity
-                .set_item_slot(&EquipmentSlot::HEAD, ItemStack::new(1, head));
-            self.mob_entity
-                .living_entity
-                .equipment_drop_chances
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(EquipmentSlot::HEAD, 0.0);
-        }
+        super::equipment::roll_halloween_head(&self.mob_entity, &mut rng);
 
         self.handle_attributes(mob, difficulty_modifier, reason);
         group_data
@@ -324,19 +272,16 @@ impl ZombieEntityBase {
         let ride_nearby_chicken = rng.random::<f32>() < CHICKEN_JOCKEY_CHANCE;
         if ride_nearby_chicken {
             let area = entity.bounding_box.load().expand(5.0, 3.0, 5.0);
-            let chickens: Vec<_> = world
+            let chicken = world
                 .get_entities_of_type_at_box(&area, |entity_type| {
                     entity_type == &EntityType::CHICKEN
                 })
                 .into_iter()
-                .filter(|chicken| {
+                .find(|chicken| {
                     let chicken = chicken.get_entity();
                     chicken.is_alive() && !chicken.has_passengers() && !chicken.has_vehicle()
-                })
-                .collect();
-            // Vanilla takes the first candidate (`chickens.get(0)`), no extra roll.
-            if !chickens.is_empty() {
-                let chicken = chickens[0].clone();
+                });
+            if let Some(chicken) = chicken {
                 set_chicken_jockey(chicken.as_ref());
                 self.mob_entity.set_pending_vehicle(chicken);
             }
@@ -426,28 +371,18 @@ impl ZombieEntityBase {
         conversion_sound: WorldEvent,
     ) {
         let afflicted = self.mob_entity.living_entity.entity.is_submerged_in_water();
-        self.drowning.tick(mob, afflicted, || {
-            let world = mob.get_entity().world.load_full();
-            convert_to(
-                mob,
-                converts_to,
-                ConversionParams::single(true, true),
-                |converted| {
-                    if let Some(zombie) = converted.as_zombie() {
-                        let difficulty_modifier = zombie.difficulty_here(&world).special_multiplier;
-                        zombie.handle_attributes(
-                            converted,
-                            difficulty_modifier,
-                            EntitySpawnReason::Conversion,
-                        );
-                    }
-                    let converted = converted.get_entity();
-                    if !converted.is_silent() {
-                        world.sync_world_event(conversion_sound, converted.block_pos.load(), 0);
-                    }
-                },
-            );
-        });
+        self.drowning
+            .tick_conversion(mob, afflicted, converts_to, conversion_sound, |converted| {
+                if let Some(zombie) = converted.as_zombie() {
+                    let world = converted.get_entity().world.load_full();
+                    let difficulty_modifier = zombie.difficulty_here(&world).special_multiplier;
+                    zombie.handle_attributes(
+                        converted,
+                        difficulty_modifier,
+                        EntitySpawnReason::Conversion,
+                    );
+                }
+            });
     }
 
     /// Hard difficulty can call reinforcements from up to 40 blocks away when hurt.
@@ -465,7 +400,9 @@ impl ZombieEntityBase {
     pub fn summon_reinforcements(&self, mob: &dyn Mob, attacker: Option<&dyn EntityBase>) {
         let entity = &self.mob_entity.living_entity.entity;
         let world = entity.world.load_full();
-        // Vanilla resolves the target before checking difficulty (Zombie#hurtServer).
+        if world.level_info.load().difficulty != Difficulty::Hard {
+            return;
+        }
         let Some(target) = self.mob_entity.get_target().or_else(|| {
             let attacker = attacker?;
             attacker.get_living_entity()?;
@@ -474,9 +411,6 @@ impl ZombieEntityBase {
         }) else {
             return;
         };
-        if world.level_info.load().difficulty != Difficulty::Hard {
-            return;
-        }
         let mut rng = mob.get_random();
         if f64::from(rng.random::<f32>())
             >= self
@@ -508,7 +442,7 @@ impl ZombieEntityBase {
             if !is_spawn_position_ok(&world, &spawn_pos, entity_type)
                 || !check_spawn_rules(
                     entity_type,
-                    &world,
+                    world.as_ref(),
                     &spawn_pos,
                     world.is_thundering(),
                     EntitySpawnReason::Reinforcement,
@@ -538,10 +472,15 @@ impl ZombieEntityBase {
             self.mob_entity.living_entity.update_attribute(
                 &Attributes::SPAWN_REINFORCEMENTS,
                 |attribute| {
-                    // Vanilla uses a fixed modifier id, so the charge does not stack.
+                    let existing = attribute
+                        .modifiers
+                        .iter()
+                        .find(|modifier| modifier.id == REINFORCEMENT_CALLER_CHARGE_ID)
+                        .map_or(0.0, |modifier| modifier.amount);
+                    attribute.remove_modifier(REINFORCEMENT_CALLER_CHARGE_ID);
                     attribute.add_or_replace_permanent_modifier(Modifier {
                         id: REINFORCEMENT_CALLER_CHARGE_ID.to_string(),
-                        amount: -REINFORCEMENT_CHARGE,
+                        amount: existing - REINFORCEMENT_CHARGE,
                         operation: ModifierOperation::Add,
                     });
                 },
@@ -601,10 +540,7 @@ impl ZombieEntityBase {
         if difficulty != Difficulty::Hard && mob.get_random().random::<bool>() {
             return true;
         }
-        // Vanilla returns super.killedEntity, i.e. true, even when conversion is
-        // skipped or fails; a failed conversion must not suppress the victim loot.
-        let _ = convert_villager_to_zombie_villager(entity, &world, villager);
-        true
+        convert_villager_to_zombie_villager(entity, &world, villager).is_none()
     }
 
     pub fn on_offspring_spawned_from_egg(&self, offspring: &dyn Mob) {
@@ -659,7 +595,6 @@ fn convert_villager_to_zombie_villager(
                 Some(SpawnGroupData::Zombie {
                     is_baby: false,
                     can_spawn_jockey: true,
-                    tried_spawn_camel_husk: true,
                 }),
             );
             if let Some(zombie_villager) = zombie_villager {

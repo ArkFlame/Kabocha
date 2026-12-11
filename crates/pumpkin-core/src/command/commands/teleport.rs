@@ -1,4 +1,3 @@
-use crate::plugin::api::events::player::player_teleport::TeleportCause;
 use std::sync::Arc;
 
 use pumpkin_data::translation;
@@ -29,15 +28,6 @@ const ERROR_INVALID_POSITION: CommandErrorType<0> = CommandErrorType::new(
     translation::java::COMMANDS_TELEPORT_INVALIDPOSITION,
     translation::java::COMMANDS_TELEPORT_INVALIDPOSITION,
 );
-
-/// Vanilla `TeleportCommand` prints teleport coordinates with `%f` (six decimals).
-fn coordinate_text(value: f64) -> TextComponent {
-    TextComponent::text(format_coordinate(value))
-}
-
-fn format_coordinate(value: f64) -> String {
-    format!("{value:.6}")
-}
 
 fn yaw_pitch_facing_position(
     looking_from: &Vector3<f64>,
@@ -80,13 +70,7 @@ impl CommandExecutor for SelfToPosExecutor {
         let yaw = entity.get_entity().yaw.load();
         let pitch = entity.get_entity().pitch.load();
         let world = context.source.world();
-        entity.teleport_with_cause(
-            pos,
-            Some(yaw),
-            Some(pitch),
-            world.clone(),
-            TeleportCause::Command,
-        );
+        entity.teleport(pos, Some(yaw), Some(pitch), world.clone());
 
         context.source.send_feedback(
             TextComponent::translate_cross(
@@ -94,9 +78,9 @@ impl CommandExecutor for SelfToPosExecutor {
                 translation::bedrock::COMMANDS_TP_SUCCESS_COORDINATES,
                 [
                     entity.get_display_name(),
-                    coordinate_text(pos.x),
-                    coordinate_text(pos.y),
-                    coordinate_text(pos.z),
+                    TextComponent::text(pos.x.to_string()),
+                    TextComponent::text(pos.y.to_string()),
+                    TextComponent::text(pos.z.to_string()),
                 ],
             ),
             true,
@@ -123,7 +107,7 @@ impl CommandExecutor for SelfToEntityExecutor {
             return Err(ERROR_INVALID_POSITION.create_without_context());
         }
 
-        entity.teleport_with_cause(pos, Some(yaw), Some(pitch), world, TeleportCause::Command);
+        entity.teleport(pos, Some(yaw), Some(pitch), world);
 
         context.source.send_feedback(
             TextComponent::translate_cross(
@@ -158,13 +142,7 @@ impl CommandExecutor for EntitiesToEntityExecutor {
         }
 
         for target in &targets {
-            target.teleport_with_cause(
-                pos,
-                Some(yaw),
-                Some(pitch),
-                world.clone(),
-                TeleportCause::Command,
-            );
+            target.teleport(pos, Some(yaw), Some(pitch), world.clone());
         }
 
         let (key, target_arg) = success_key_and_arg(
@@ -200,13 +178,7 @@ impl CommandExecutor for EntitiesToPosExecutor {
         for target in &targets {
             let yaw = target.get_entity().yaw.load();
             let pitch = target.get_entity().pitch.load();
-            target.teleport_with_cause(
-                pos,
-                Some(yaw),
-                Some(pitch),
-                world.clone(),
-                TeleportCause::Command,
-            );
+            target.teleport(pos, Some(yaw), Some(pitch), world.clone());
         }
 
         let (key, target_arg) = success_key_and_arg(
@@ -220,9 +192,9 @@ impl CommandExecutor for EntitiesToPosExecutor {
                 translation::bedrock::COMMANDS_TP_SUCCESS_COORDINATES,
                 [
                     target_arg,
-                    coordinate_text(pos.x),
-                    coordinate_text(pos.y),
-                    coordinate_text(pos.z),
+                    TextComponent::text(pos.x.to_string()),
+                    TextComponent::text(pos.y.to_string()),
+                    TextComponent::text(pos.z.to_string()),
                 ],
             ),
             true,
@@ -249,13 +221,7 @@ impl CommandExecutor for EntitiesToPosWithRotationExecutor {
         let world = context.source.world();
 
         for target in &targets {
-            target.teleport_with_cause(
-                pos,
-                Some(yaw),
-                Some(pitch),
-                world.clone(),
-                TeleportCause::Command,
-            );
+            target.teleport(pos, Some(yaw), Some(pitch), world.clone());
         }
 
         let (key, target_arg) = success_key_and_arg(
@@ -269,9 +235,9 @@ impl CommandExecutor for EntitiesToPosWithRotationExecutor {
                 translation::bedrock::COMMANDS_TP_SUCCESS_COORDINATES,
                 [
                     target_arg,
-                    coordinate_text(pos.x),
-                    coordinate_text(pos.y),
-                    coordinate_text(pos.z),
+                    TextComponent::text(pos.x.to_string()),
+                    TextComponent::text(pos.y.to_string()),
+                    TextComponent::text(pos.z.to_string()),
                 ],
             ),
             true,
@@ -303,13 +269,7 @@ impl CommandExecutor for EntitiesToPosFacingPosExecutor {
             };
             let looking_from = Vector3::new(pos.x, pos.y + eye_offset, pos.z);
             let (yaw, pitch) = yaw_pitch_facing_position(&looking_from, &facing_pos);
-            target.teleport_with_cause(
-                pos,
-                Some(yaw),
-                Some(pitch),
-                world.clone(),
-                TeleportCause::Command,
-            );
+            target.teleport(pos, Some(yaw), Some(pitch), world.clone());
         }
 
         let (key, target_arg) = success_key_and_arg(
@@ -323,9 +283,9 @@ impl CommandExecutor for EntitiesToPosFacingPosExecutor {
                 translation::bedrock::COMMANDS_TP_SUCCESS_COORDINATES,
                 [
                     target_arg,
-                    coordinate_text(pos.x),
-                    coordinate_text(pos.y),
-                    coordinate_text(pos.z),
+                    TextComponent::text(pos.x.to_string()),
+                    TextComponent::text(pos.y.to_string()),
+                    TextComponent::text(pos.z.to_string()),
                 ],
             ),
             true,
@@ -365,13 +325,7 @@ impl CommandExecutor for EntitiesToPosFacingEntityExecutor {
             };
             let looking_from = Vector3::new(pos.x, pos.y + eye_offset, pos.z);
             let (yaw, pitch) = yaw_pitch_facing_position(&looking_from, &facing_pos);
-            target.teleport_with_cause(
-                pos,
-                Some(yaw),
-                Some(pitch),
-                world.clone(),
-                TeleportCause::Command,
-            );
+            target.teleport(pos, Some(yaw), Some(pitch), world.clone());
         }
 
         let (key, target_arg) = success_key_and_arg(
@@ -385,9 +339,9 @@ impl CommandExecutor for EntitiesToPosFacingEntityExecutor {
                 translation::bedrock::COMMANDS_TP_SUCCESS_COORDINATES,
                 [
                     target_arg,
-                    coordinate_text(pos.x),
-                    coordinate_text(pos.y),
-                    coordinate_text(pos.z),
+                    TextComponent::text(pos.x.to_string()),
+                    TextComponent::text(pos.y.to_string()),
+                    TextComponent::text(pos.z.to_string()),
                 ],
             ),
             true,
@@ -446,15 +400,4 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         );
 
     dispatcher.register_with_aliases(cmd, &["tp"]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::format_coordinate;
-
-    #[test]
-    fn coordinates_use_six_decimal_places() {
-        assert_eq!(format_coordinate(1.5), "1.500000");
-        assert_eq!(format_coordinate(-64.0), "-64.000000");
-    }
 }

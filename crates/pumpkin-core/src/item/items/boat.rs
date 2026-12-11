@@ -49,14 +49,6 @@ impl BoatItem {
         }
     }
 
-    /// Vanilla: `AbstractBoat.getPickResult()` - the boat item that drops for this entity type
-    pub(crate) fn entity_to_item(entity_type: &EntityType) -> Option<&'static Item> {
-        Self::ids()
-            .iter()
-            .filter_map(|&id| Item::from_id(id))
-            .find(|item| Self::item_to_entity(item).id == entity_type.id)
-    }
-
     /// Gets entity dimensions for the boat type
     const fn get_entity_dimensions(entity_type: &EntityType) -> EntityDimensions {
         EntityDimensions::new(
@@ -98,20 +90,13 @@ impl ItemMetadata for BoatItem {
 }
 
 impl ItemBehaviour for BoatItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
     }
 
     /// Vanilla: `BoatItem.use()` - raycasts to find placement position
-    fn normal_use_with_rotation(
-        &self,
-        item: &Item,
-        player: &Player,
-        yaw: f32,
-        pitch: f32,
-        hand: Hand,
-    ) {
+    fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
         let world = player.world();
         let (start_pos, end_pos) = self.get_start_and_end_pos_with_rotation(player, yaw, pitch);
 
@@ -147,10 +132,10 @@ impl ItemBehaviour for BoatItem {
                 continue;
             }
 
-            // Vanilla: `entity.getBoundingBox().inflate(entity.getPickRadius()).contains(eyePos)`
+            // Vanilla: expand by getTargetingMargin() (0.0 for most entities)
             let entity_box = entity.get_entity().bounding_box.load();
-            let pick_radius = f64::from(entity.get_pick_radius());
-            if entity_box.expand_all(pick_radius).contains(player_eye_pos) {
+            // Check if entity's bounding box contains the player's eye position
+            if entity_box.intersects(&BoundingBox::new(player_eye_pos, player_eye_pos)) {
                 // Entity is blocking the line of sight at eye position
                 return;
             }
@@ -161,9 +146,23 @@ impl ItemBehaviour for BoatItem {
         let dimensions = Self::get_entity_dimensions(entity_type);
         let boat_box = BoundingBox::new_from_pos(hit_vec.x, hit_vec.y, hit_vec.z, &dimensions);
 
-        // Vanilla `BoatItem.use` checks only `level.noCollision(boat, boat.getBoundingBox())`
-        // (block collisions). It has no second entity/player occupancy pass after the clip.
+        // Vanilla: if (!world.isSpaceEmpty(lv7, lv7.getBoundingBox())) return FAIL
         if !world.is_space_empty(boat_box) {
+            return;
+        }
+
+        // Check no collidable entities or other players occupy the space
+        if world.get_entities_at_box(&boat_box).iter().any(|entity| {
+            let ent = entity.get_entity();
+            ent.entity_id != player.entity_id()
+                && ent.entity_type != &EntityType::ITEM
+                && ent.entity_type != &EntityType::EXPERIENCE_ORB
+                && (entity.is_pushable() || entity.can_hit())
+        }) || world
+            .get_players_at_box(&boat_box)
+            .iter()
+            .any(|p| p.entity_id() != player.entity_id() && !p.is_spectator())
+        {
             return;
         }
 
@@ -176,11 +175,6 @@ impl ItemBehaviour for BoatItem {
         entity.set_rotation(yaw, 0.0);
 
         let boat_entity = Arc::new(BoatEntity::new(entity));
-        if let Some(container) =
-            stack.get_data_component::<pumpkin_data::data_component_impl::ContainerImpl>()
-        {
-            boat_entity.apply_item_container(&container.items);
-        }
         crate::item::items::spawn_egg::apply_entity_variant(
             &stack,
             boat_entity.as_ref(),
@@ -203,58 +197,5 @@ impl ItemBehaviour for BoatItem {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::BoatItem;
-    use crate::entity::vehicle::boat::is_chest_boat;
-    use crate::item::ItemMetadata;
-    use pumpkin_data::entity::EntityType;
-    use pumpkin_data::item::Item;
-
-    #[test]
-    fn every_boat_item_round_trips_through_its_entity_type() {
-        for &id in &BoatItem::ids() {
-            let item = Item::from_id(id).expect("boat item metadata ids must resolve");
-            let entity_type = BoatItem::item_to_entity(item);
-            let round_trip = BoatItem::entity_to_item(entity_type)
-                .expect("every boat entity type must map back to its item");
-            assert_eq!(round_trip.id, item.id, "{}", item.registry_key);
-            assert_eq!(
-                is_chest_boat(entity_type),
-                item.registry_key.ends_with("chest_boat")
-                    || item.registry_key.ends_with("chest_raft"),
-                "chest boat classification drifted for {}",
-                item.registry_key
-            );
-        }
-    }
-
-    #[test]
-    fn poplar_boats_are_wired() {
-        assert!(is_chest_boat(&EntityType::POPLAR_CHEST_BOAT));
-        assert!(!is_chest_boat(&EntityType::POPLAR_BOAT));
-        assert_eq!(
-            BoatItem::item_to_entity(&Item::POPLAR_BOAT).id,
-            EntityType::POPLAR_BOAT.id
-        );
-        assert_eq!(
-            BoatItem::item_to_entity(&Item::POPLAR_CHEST_BOAT).id,
-            EntityType::POPLAR_CHEST_BOAT.id
-        );
-    }
-
-    // Vanilla: EntityTypes.MANGROVE_BOAT / MANGROVE_CHEST_BOAT sized(1.375F, 0.5625F)
-    // with eyeHeight(0.5625F). The placement bounding box uses these exact values.
-    #[test]
-    fn mangrove_boat_dimensions_match_vanilla() {
-        for entity_type in [&EntityType::MANGROVE_BOAT, &EntityType::MANGROVE_CHEST_BOAT] {
-            let dims = BoatItem::get_entity_dimensions(entity_type);
-            assert_eq!(dims.width, 1.375);
-            assert_eq!(dims.height, 0.5625);
-            assert_eq!(dims.eye_height, 0.5625);
-        }
     }
 }

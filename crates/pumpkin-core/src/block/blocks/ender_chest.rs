@@ -7,7 +7,6 @@ use crate::block::{
     OnPlaceArgs, OnSyncedBlockEventArgs, PathComputationType, PlacedArgs,
     registry::BlockActionResult,
 };
-use crate::entity::mob::piglin_ai::PiglinAi;
 use crate::world::World;
 use pumpkin_data::block_properties::LadderLikeProperties;
 use pumpkin_data::fluid::Fluid;
@@ -67,7 +66,7 @@ impl BlockBehaviour for EnderChestBlock {
             .entity
             .get_horizontal_facing()
             .opposite();
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
 
@@ -80,7 +79,7 @@ impl BlockBehaviour for EnderChestBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -107,7 +106,7 @@ impl BlockBehaviour for EnderChestBlock {
             );
             args.player
                 .open_handled_screen(factory.as_ref(), Some(*args.position));
-            PiglinAi::on_guarded_block_interacted(args.world, args.player);
+            // TODO: PiglinBrain.onGuardedBlockInteracted(serverWorld, player, true);
         }
 
         BlockActionResult::Success
@@ -157,7 +156,7 @@ fn is_chest_blocked(world: &World, block_pos: &BlockPos) -> bool {
 fn has_block_on_top(world: &World, block_pos: &BlockPos) -> bool {
     let above_pos = block_pos.up();
     let above_state = world.get_block_state(&above_pos);
-    above_state.is_redstone_conductor()
+    above_state.is_solid_block()
 }
 impl EnderChestBlock {
     pub const LID_ANIMATION_EVENT_TYPE: u8 = 1;

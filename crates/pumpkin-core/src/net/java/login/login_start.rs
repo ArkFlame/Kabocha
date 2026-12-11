@@ -18,6 +18,17 @@ impl PendingConnection {
         }
         self.login_started = true;
 
+        let max_players = server.advanced_config.networking.java.max_players;
+        if max_players > 0 && server.get_player_count() >= max_players as usize {
+            self.kick(TextComponent::translate_cross(
+                translation::java::MULTIPLAYER_DISCONNECT_SERVER_FULL,
+                translation::bedrock::DISCONNECTIONSCREEN_SERVERFULL,
+                [],
+            ))
+            .await;
+            return Some(PacketHandlerResult::Stop);
+        }
+
         if !is_valid_player_name(&login_start.name) {
             self.kick(TextComponent::text("Invalid characters in username"))
                 .await;
@@ -75,14 +86,9 @@ impl PendingConnection {
                     || self.version.load() >= pumpkin_util::version::JavaMinecraftVersion::V_1_20_5)
             {
                 let verify_token: [u8; 4] = rand::random();
-                let Ok(request) = server.encryption_request(&verify_token, online_mode).await
-                else {
-                    self.kick(TextComponent::text("Failed to create encryption keys"))
-                        .await;
-                    return Some(PacketHandlerResult::Stop);
-                };
                 self.verify_token = Some(verify_token);
-                self.send_packet_now(&request).await;
+                self.send_packet_now(&server.encryption_request(&verify_token, online_mode).await)
+                    .await;
                 None
             } else {
                 self.finish_login(server, &profile).await

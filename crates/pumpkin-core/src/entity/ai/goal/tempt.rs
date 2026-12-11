@@ -12,6 +12,8 @@ use pumpkin_data::item::Item;
 use pumpkin_data::tag::{Tag, Taggable};
 use pumpkin_util::math::vector3::Vector3;
 
+use rand::RngExt;
+
 const DEFAULT_STOP_DISTANCE: f64 = 2.5;
 /// Following stops once the player moves further than this while being watched.
 const SCARE_RANGE_SQ: f64 = 36.0;
@@ -27,6 +29,7 @@ enum TemptItems {
 pub enum TemptNavigation {
     Path,
     CubeMob(Weak<dyn CubeMob>),
+    MoveControl,
 }
 
 pub struct TemptGoal {
@@ -42,13 +45,7 @@ pub struct TemptGoal {
     cooldown: i32,
     running: bool,
     navigation: TemptNavigation,
-    /// Extra condition combined with `can_scare` on every continue check
-    /// (`OcelotTemptGoal#canScare`).
-    scare_condition: Option<Box<TemptGate>>,
 }
-
-/// Subclass hook, ported as a closure: `OcelotTemptGoal#canScare` (trust state).
-type TemptGate = dyn Fn(&dyn Mob) -> bool + Send + Sync;
 
 impl TemptGoal {
     #[must_use]
@@ -94,35 +91,6 @@ impl TemptGoal {
             cooldown: 0,
             running: false,
             navigation: TemptNavigation::Path,
-            scare_condition: None,
-        }
-    }
-
-    /// Like [`Self::new`], but the startle check additionally requires `condition`.
-    ///
-    /// Mirrors vanilla `OcelotTemptGoal#canScare`'s `&& !ocelot.isTrusting()`: a trusting
-    /// ocelot keeps following the fish instead of being startled by player movement.
-    #[must_use]
-    pub fn with_scare_condition<F>(mut self, condition: F) -> Self
-    where
-        F: Fn(&dyn Mob) -> bool + Send + Sync + 'static,
-    {
-        self.scare_condition = Some(Box::new(condition));
-        self
-    }
-
-    /// Tempts with a per-item predicate evaluated on every check, so it can follow the mob's
-    /// state (for example vanilla's baby or harnessed `HappyGhast` food tag switch).
-    #[must_use]
-    pub fn with_item_predicate(
-        speed: f64,
-        predicate: fn(&dyn Mob, &pumpkin_data::item_stack::ItemStack) -> bool,
-        can_scare: bool,
-        stop_distance: f64,
-    ) -> Self {
-        Self {
-            tempt_items: TemptItems::Predicate(predicate),
-            ..Self::with_stop_distance(speed, &[], can_scare, stop_distance)
         }
     }
 
@@ -139,6 +107,32 @@ impl TemptGoal {
             tempt_items: TemptItems::Predicate(predicate),
             navigation: TemptNavigation::CubeMob(cube),
             ..Self::with_stop_distance(speed, &[], can_scare, stop_distance)
+        }
+    }
+
+    #[must_use]
+    pub fn with_predicate_and_stop_distance(
+        speed: f64,
+        predicate: fn(&dyn Mob, &pumpkin_data::item_stack::ItemStack) -> bool,
+        can_scare: bool,
+        stop_distance: f64,
+    ) -> Self {
+        Self {
+            tempt_items: TemptItems::Predicate(predicate),
+            ..Self::with_stop_distance(speed, &[], can_scare, stop_distance)
+        }
+    }
+
+    #[must_use]
+    pub fn for_non_pathfinders(
+        speed: f64,
+        predicate: fn(&dyn Mob, &pumpkin_data::item_stack::ItemStack) -> bool,
+        can_scare: bool,
+        stop_distance: f64,
+    ) -> Self {
+        Self {
+            navigation: TemptNavigation::MoveControl,
+            ..Self::with_predicate_and_stop_distance(speed, predicate, can_scare, stop_distance)
         }
     }
 
@@ -207,6 +201,13 @@ impl TemptGoal {
                     cube.cube_data().speed_modifier.store(Some(0.0));
                 }
             }
+            TemptNavigation::MoveControl => {
+                mob.get_mob_entity()
+                    .move_control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_wait();
+            }
         }
     }
 
@@ -227,6 +228,17 @@ impl TemptGoal {
                     data.target_yaw.store(cube.get_entity().yaw.load());
                     data.is_aggressive.store(true, Ordering::Relaxed);
                 }
+            }
+            TemptNavigation::MoveControl => {
+                let mob_pos = mob.get_entity().pos.load();
+                let player_eye = player.eye_position();
+                let factor = mob.get_random().random::<f64>();
+                let target = mob_pos + (player_eye - mob_pos) * factor;
+                mob.get_mob_entity()
+                    .move_control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_wanted_position(target.x, target.y, target.z, self.speed);
             }
         }
     }
@@ -270,12 +282,7 @@ impl Goal for TemptGoal {
     }
 
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        if self.can_scare
-            && self
-                .scare_condition
-                .as_ref()
-                .is_none_or(|condition| condition(mob))
-        {
+        if self.can_scare {
             let Some(player) = self.target_player.as_ref().and_then(Weak::upgrade) else {
                 return false;
             };

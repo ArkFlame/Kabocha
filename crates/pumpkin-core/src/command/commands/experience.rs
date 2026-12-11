@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::math::experience;
@@ -45,11 +46,11 @@ impl ExperienceExecutor {
     fn handle_query(&self, context: &CommandContext, target: &Player) -> i32 {
         let (val, translation_key) = match self.exp_type {
             ExpType::Levels => (
-                target.get_experience_level(),
+                target.experience_level.load(Ordering::Relaxed),
                 "commands.experience.query.levels",
             ),
             ExpType::Points => (
-                target.get_total_experience(),
+                target.experience_points.load(Ordering::Relaxed),
                 "commands.experience.query.points",
             ),
         };
@@ -96,12 +97,14 @@ impl ExperienceExecutor {
             }
         };
 
+        let bedrock_amount = if amount >= 0 { amount } else { amount.abs() };
+
         if targets.len() > 1 {
             TextComponent::translate_cross(
                 format!("commands.experience.{mode_str}.{type_str}.success.multiple"),
                 bedrock_key,
                 [
-                    TextComponent::text(amount.to_string()),
+                    TextComponent::text(bedrock_amount.to_string()),
                     TextComponent::text(targets.len().to_string()),
                 ],
             )
@@ -109,7 +112,10 @@ impl ExperienceExecutor {
             TextComponent::translate_cross(
                 format!("commands.experience.{mode_str}.{type_str}.success.single"),
                 bedrock_key,
-                [TextComponent::text(amount.to_string()), first_target_name],
+                [
+                    TextComponent::text(bedrock_amount.to_string()),
+                    first_target_name,
+                ],
             )
         }
     }
@@ -127,7 +133,7 @@ impl ExperienceExecutor {
                 if self.mode == Mode::Add {
                     target.add_experience_points(amount);
                 } else {
-                    let current_lvl = target.get_experience_level();
+                    let current_lvl = target.experience_level.load(Ordering::Relaxed);
                     if amount >= experience::points_in_level(current_lvl) {
                         return false;
                     }

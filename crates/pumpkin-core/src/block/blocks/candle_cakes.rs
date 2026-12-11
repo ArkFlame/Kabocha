@@ -103,11 +103,9 @@ impl BlockBehaviour for CandleCakeBlock {
                 SoundCategory::Blocks,
                 &args.position.to_centered_f64(),
             );
-            // Vanilla `extinguish` records the extinguishing player as the game-event source.
-            args.world.emit_game_event_with_source(
+            args.world.emit_game_event(
                 GameEvent::BlockChange.name(),
                 args.position.to_centered_f64(),
-                Some(args.player.clone()),
             );
             return BlockActionResult::Success;
         }
@@ -120,7 +118,7 @@ impl BlockBehaviour for CandleCakeBlock {
 
     fn on_projectile_hit(&self, args: OnProjectileHitArgs<'_>) {
         let mut properties = CandleCakeProperties::from_state_id(args.state.id);
-        if args.projectile.get_entity().is_on_fire() && !properties.lit {
+        if args.projectile.is_on_fire() && !properties.lit {
             properties.lit = true;
             args.world.set_block_state(
                 args.position,
@@ -131,9 +129,6 @@ impl BlockBehaviour for CandleCakeBlock {
     }
 
     fn explode(&self, args: ExplodeArgs<'_>) {
-        if !args.explosion.can_trigger_blocks(args.world) {
-            return;
-        }
         let (current_block, current_state) = args.world.get_block_and_state(args.position);
         if current_block != args.block {
             return;

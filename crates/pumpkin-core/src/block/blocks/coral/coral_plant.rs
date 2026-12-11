@@ -28,7 +28,7 @@ pub type CoralPlantLikeProperties = MangroveRootsLikeProperties;
 impl BlockBehaviour for CoralPlantBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = CoralPlantLikeProperties::default(args.block);
-        props.waterlogged = args.replacing.is_full_water();
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
     fn placed(&self, args: PlacedArgs<'_>) {
@@ -80,7 +80,7 @@ impl BlockBehaviour for CoralPlantBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

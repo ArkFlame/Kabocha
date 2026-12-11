@@ -92,8 +92,6 @@ impl Goal for RangedAttackGoal {
     }
 
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        // Vanilla re-runs `canUse`, which switches to the mob's current target; without one
-        // the goal keeps walking to the old target while it lives and the path is not done.
         self.can_start(mob)
             || (self.target_alive() && !mob.get_mob_entity().steered().navigator().is_done())
     }
@@ -173,7 +171,7 @@ impl Goal for RangedAttackGoal {
             let ratio = target_dist_sq.sqrt() / f64::from(self.attack_radius);
             let min = f64::from(self.attack_interval_min);
             let max = f64::from(self.attack_interval_max);
-            self.attack_time = (min + ratio * (max - min)).floor() as i32;
+            self.attack_time = ratio.mul_add(max - min, min).floor() as i32;
         }
     }
 }

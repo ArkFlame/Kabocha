@@ -25,6 +25,7 @@ use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag};
 use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::custom_sound::CustomSound;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
     ageable::{AgeableData, AgeableMob},
@@ -62,10 +63,8 @@ const TOO_FAR_DISTANCE: i32 = 48;
 const MIN_FIND_FLOWER_RETRY_COOLDOWN: i32 = 20;
 const MAX_FIND_FLOWER_RETRY_COOLDOWN: i32 = 60;
 const COOLDOWN_BEFORE_LOCATING_NEW_HIVE: i32 = 200;
+const TICKS_WITHOUT_NECTAR_BEFORE_GOING_HOME: i32 = 3600;
 const MAX_CROPS_GROWABLE: i32 = 10;
-
-/// Vanilla `Bee.TICKS_WITHOUT_NECTAR_BEFORE_GOING_HOME`.
-pub const TICKS_WITHOUT_NECTAR_BEFORE_GOING_HOME: i32 = 3600;
 
 fn is_angry(mob: &dyn Mob) -> bool {
     mob.as_neutral().is_some_and(NeutralMob::is_angry)
@@ -91,7 +90,6 @@ pub struct BeeEntity {
     pub flags: AtomicU8,
     pub ticks_without_nectar: AtomicI32,
     pub cannot_enter_hive_ticks: AtomicI32,
-    pub hive_search_cooldown: AtomicI32,
     pub crops_grown_since_pollination: AtomicI32,
     pub time_since_sting: AtomicI32,
     underwater_ticks: AtomicI32,
@@ -138,7 +136,6 @@ impl BeeEntity {
             flags: AtomicU8::new(0),
             ticks_without_nectar: AtomicI32::new(0),
             cannot_enter_hive_ticks: AtomicI32::new(0),
-            hive_search_cooldown: AtomicI32::new(0),
             crops_grown_since_pollination: AtomicI32::new(0),
             time_since_sting: AtomicI32::new(0),
             underwater_ticks: AtomicI32::new(0),
@@ -197,18 +194,6 @@ impl BeeEntity {
             self.ticks_without_nectar.store(0, Ordering::Relaxed);
         }
         self.set_flag(FLAG_HAS_NECTAR, val);
-    }
-
-    #[must_use]
-    pub fn crops_grown_since_pollination(&self) -> i32 {
-        self.crops_grown_since_pollination.load(Ordering::Relaxed)
-    }
-
-    /// Adds one fertilized crop and returns the new count.
-    pub fn record_crop_grown(&self) -> i32 {
-        self.crops_grown_since_pollination
-            .fetch_add(1, Ordering::Relaxed)
-            + 1
     }
 
     #[must_use]
@@ -333,11 +318,6 @@ impl NeutralMob for BeeEntity {
     fn stays_angry_with_target(&self) -> bool {
         false
     }
-
-    /// The client picks the angry eyes from this value.
-    fn anger_end_time_data(&self) -> Option<pumpkin_data::tracked_data::TrackedData> {
-        Some(pumpkin_data::tracked_data::bee::DATA_ANGER_END_TIME)
-    }
 }
 
 impl CustomSound for BeeEntity {
@@ -401,8 +381,8 @@ impl Mob for BeeEntity {
         Some(self)
     }
 
-    fn get_walk_target_value(&self, pos: &BlockPos) -> f32 {
-        if self.get_entity().world.load().get_block_state(pos).is_air() {
+    fn get_walk_target_value_in(&self, pos: &BlockPos, level: &dyn SpawnRuleLevel) -> f32 {
+        if level.get_block_state(pos).is_air() {
             10.0
         } else {
             0.0

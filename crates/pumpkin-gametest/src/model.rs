@@ -1,5 +1,4 @@
 use pumpkin_data::block_rotation::Rotation;
-use pumpkin_util::identifier::Identifier;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -35,6 +34,13 @@ pub enum GameTestRotation {
 }
 
 impl GameTestRotation {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::Clockwise90,
+        Self::Clockwise180,
+        Self::Counterclockwise90,
+    ];
+
     #[must_use]
     pub const fn serialized_name(self) -> &'static str {
         match self {
@@ -76,6 +82,16 @@ impl GameTestRotation {
             _ => Self::Counterclockwise90,
         }
     }
+
+    #[must_use]
+    pub const fn steps(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::Clockwise90 => 1,
+            Self::Clockwise180 => 2,
+            Self::Counterclockwise90 => 3,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -83,6 +99,8 @@ pub struct GameTestDefinition {
     #[serde(rename = "type")]
     pub instance_type: TestType,
     pub environment: Value,
+    #[serde(default = "default_dimension")]
+    pub dimension: String,
     pub structure: String,
     #[serde(default)]
     pub function: Option<String>,
@@ -105,32 +123,20 @@ pub struct GameTestDefinition {
     pub padding: i32,
 }
 
+fn default_dimension() -> String {
+    "minecraft:overworld".to_string()
+}
+
 impl GameTestDefinition {
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        // Vanilla decodes `structure` with Identifier.CODEC and `function` with
-        // ResourceKey.codec(Registries.TEST_FUNCTION), so a malformed id fails the entry.
-        let structure_valid = self.structure.parse::<Identifier>().is_ok();
         let function_valid = match self.instance_type {
             TestType::BlockBased => true,
-            TestType::Function => self
-                .function
-                .as_ref()
-                .is_some_and(|f| !f.is_empty() && f.parse::<Identifier>().is_ok()),
+            TestType::Function => self.function.as_ref().is_some_and(|f| !f.is_empty()),
         };
 
-        // Vanilla's TestEnvironmentDefinition.CODEC is a registry holder codec: a string
-        // resource-key reference, or an inline object dispatched by its type field. Any other
-        // shape fails to decode on the client.
-        let environment_valid = match &self.environment {
-            Value::String(id) => id.parse::<Identifier>().is_ok(),
-            Value::Object(map) => map.contains_key("type"),
-            _ => false,
-        };
-
-        environment_valid
-            && structure_valid
-            && function_valid
+        function_valid
+            && !self.structure.is_empty()
             && self.max_ticks > 0
             && self.setup_ticks >= 0
             && self.max_attempts > 0
@@ -145,58 +151,4 @@ const fn default_true() -> bool {
 
 const fn default_one() -> i32 {
     1
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[expect(
-        clippy::expect_used,
-        clippy::needless_pass_by_value,
-        reason = "test helper over literal JSON"
-    )]
-    fn definition(environment: Value) -> GameTestDefinition {
-        serde_json::from_value(serde_json::json!({
-            "type": "minecraft:function",
-            "environment": environment,
-            "function": "minecraft:always_pass",
-            "structure": "minecraft:empty",
-            "max_ticks": 1
-        }))
-        .expect("valid test definition")
-    }
-
-    #[test]
-    fn is_valid_accepts_holder_shaped_environment() {
-        assert!(definition(Value::String("minecraft:default".into())).is_valid());
-        assert!(
-            definition(serde_json::json!({ "type": "minecraft:weather", "weather": "clear" }))
-                .is_valid()
-        );
-    }
-
-    #[test]
-    fn is_valid_rejects_non_holder_environment() {
-        assert!(!definition(Value::Null).is_valid());
-        assert!(!definition(serde_json::json!(42)).is_valid());
-        assert!(!definition(serde_json::json!(true)).is_valid());
-        assert!(!definition(serde_json::json!([])).is_valid());
-        assert!(!definition(serde_json::json!({ "weather": "clear" })).is_valid());
-    }
-
-    #[test]
-    fn is_valid_rejects_malformed_resource_locations() {
-        let mut instance = definition(Value::String("minecraft:default".into()));
-        instance.structure = "Not A Structure".to_string();
-        assert!(!instance.is_valid());
-
-        let mut instance = definition(Value::String("minecraft:default".into()));
-        instance.function = Some("minecraft:always pass".to_string());
-        assert!(!instance.is_valid());
-
-        let mut instance = definition(Value::String("minecraft:default".into()));
-        instance.function = Some(String::new());
-        assert!(!instance.is_valid());
-    }
 }

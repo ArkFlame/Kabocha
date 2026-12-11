@@ -1,6 +1,5 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
-use crate::plugin::api::events::player::player_teleport::TeleportCause;
 
 impl JavaClient {
     pub fn handle_teleport_to_entity(
@@ -18,30 +17,16 @@ impl JavaClient {
             return;
         }
 
-        // Vanilla handleTeleportToEntityPacket: the first level holding the UUID wins,
-        // the spectator moves there and no camera target is set.
-        let Some((target_world, target)) = server.worlds.load().iter().find_map(|world| {
-            world
-                .get_entity_by_uuid(packet.target)
-                .map(|entity| (world.clone(), entity))
-                .or_else(|| {
-                    world
-                        .get_player_by_uuid(packet.target)
-                        .map(|target| (world.clone(), target as Arc<dyn EntityBase>))
-                })
-        }) else {
-            return;
-        };
+        if let Some(target_player) = server.get_player_by_uuid(packet.target) {
+            let target_pos = target_player.living_entity.entity.pos.load();
+            let target_yaw = target_player.living_entity.entity.yaw.load();
+            let target_pitch = target_player.living_entity.entity.pitch.load();
 
-        let target_pos = target.get_entity().pos.load();
-        let yaw = player.living_entity.entity.yaw.load();
-        let pitch = player.living_entity.entity.pitch.load();
-        player.teleport_with_cause(
-            target_pos,
-            Some(yaw),
-            Some(pitch),
-            target_world,
-            TeleportCause::Spectate,
-        );
+            let target_id = target_player.living_entity.entity.entity_id;
+            player.camera_target_id.store(Some(target_id));
+            player.try_send_client_packet(&CSetCamera::new(target_id.into()));
+
+            player.request_teleport(target_pos, target_yaw, target_pitch);
+        }
     }
 }

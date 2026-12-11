@@ -1,6 +1,6 @@
 use crate::block::blocks::weathering_copper::change_over_time;
 use crate::block::{
-    BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
+    BlockBehaviour, BlockIsReplacing, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
     PathComputationType, RandomTickArgs, can_support_center,
 };
 use crate::entity::EntityBase;
@@ -18,12 +18,10 @@ pub struct LanternBlock;
 impl BlockBehaviour for LanternBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = LanternLikeProperties::default(args.block);
-        props.r#waterlogged = args.replacing.is_water();
+        props.r#waterlogged = args.replacing.water_source();
 
         let mut directions = args.player.get_entity().get_entity_facing_order();
-        // Vanilla `BlockPlaceContext.getNearestLookingDirections` reorders only when the
-        // clicked block does not give way, i.e. the block lands at the relative position.
-        if *args.position != args.use_item_on.position {
+        if args.replacing == BlockIsReplacing::None {
             let face = args.direction.to_facing();
             if let Some(i) = directions.iter().position(|&d| d == face)
                 && i > 0
@@ -64,7 +62,7 @@ impl BlockBehaviour for LanternBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

@@ -3,8 +3,8 @@ use crate::data_component::DataComponent;
 use crate::data_component_impl::{
     BlocksAttacksImpl, ConsumableImpl, CustomDataImpl, DamageImpl, DamageResistantImpl,
     DataComponentImpl, EnchantmentGlintOverrideImpl, EnchantmentsImpl, IDSet,
-    MAX_ENCHANTMENT_LEVEL, MapIdImpl, MaxDamageImpl, MaxStackSizeImpl, Rarity, RarityImpl,
-    SwingAnimationImpl, ToolImpl, UnbreakableImpl, UseCooldownImpl, get, get_mut, read_data,
+    MAX_ENCHANTMENT_LEVEL, MaxDamageImpl, MaxStackSizeImpl, Rarity, RarityImpl, SwingAnimationImpl,
+    ToolImpl, UnbreakableImpl, UseCooldownImpl, get, get_mut, read_data,
 };
 
 use crate::item::Item;
@@ -251,13 +251,7 @@ impl ItemStack {
     pub fn has_foil(&self) -> bool {
         self.get_data_component::<EnchantmentGlintOverrideImpl>()
             .map_or_else(
-                || {
-                    // Vanilla: Item.isFoil -> isEnchanted; CompassItem.isFoil adds
-                    // `has(LODESTONE_TRACKER)`, which checks component presence, not `tracked()`.
-                    self.has_enchantments()
-                        || (self.item.id == Item::COMPASS.id
-                            && self.has_data_component(DataComponent::LodestoneTracker))
-                },
+                || self.has_enchantments(),
                 |override_glint| override_glint.glint,
             )
     }
@@ -469,11 +463,7 @@ impl ItemStack {
         damage > 0.0
     }
 
-    /// Rolls Unbreaking once per damage point and returns the durability actually applied.
-    /// Exposed so vanilla `PlayerItemDamageEvent` can fire with the post-Unbreaking amount
-    /// before the wear is committed (`ItemStack.hurtAndBreak` -> `processDurabilityChange`).
-    #[must_use]
-    pub fn compute_durability_damage_applied(&self, amount: i32) -> Option<(i32, i32)> {
+    fn compute_durability_damage_applied(&self, amount: i32) -> Option<(i32, i32)> {
         if amount <= 0 || !self.is_damageable() || self.is_unbreakable() {
             return None;
         }
@@ -498,30 +488,16 @@ impl ItemStack {
         (applied > 0).then_some((applied, max_damage))
     }
 
-    /// Commits an already-rolled durability amount with vanilla break handling.
-    /// Unbreaking must already have been applied by the caller via
-    /// [`Self::compute_durability_damage_applied`]; it is deliberately not re-rolled here.
+    /// Apply durability damage to this item and return the outcome.
+    /// Callers must check the return value to handle break broadcasts and item stack updates.
+    /// TODO: Restore `#[must_use]` once all callsites (esp. tool/mob block-hit/damage sites)
+    /// implement proper `DamageResult::Broken` handling instead of suppressing with `let _ =`.
+    /// Without this enforcement, the fix is incomplete vs vanilla break behavior.
     #[must_use]
-    pub fn apply_durability_damage(&mut self, applied: i32, allow_break: bool) -> DamageResult {
-        if applied <= 0 {
+    pub fn damage_item(&mut self, amount: i32) -> DamageResult {
+        let Some((applied, max_damage)) = self.compute_durability_damage_applied(amount) else {
             return DamageResult::Untouched;
-        }
-        let max_damage = self.get_max_damage().unwrap_or(0);
-        if max_damage <= 0 {
-            return DamageResult::Untouched;
-        }
-
-        if !allow_break {
-            let old_damage = self.get_damage();
-            let new_damage = old_damage
-                .saturating_add(applied)
-                .min((max_damage - 1).max(0));
-            if new_damage == old_damage {
-                return DamageResult::Untouched;
-            }
-            self.set_damage(new_damage);
-            return DamageResult::Damaged;
-        }
+        };
 
         let new_damage = self.get_damage().saturating_add(applied);
         if new_damage >= max_damage {
@@ -541,27 +517,23 @@ impl ItemStack {
         DamageResult::Damaged
     }
 
-    /// Apply durability damage to this item and return the outcome.
-    /// Callers must check the return value to handle break broadcasts and item stack updates.
-    /// TODO: Restore `#[must_use]` once all callsites (esp. tool/mob block-hit/damage sites)
-    /// implement proper `DamageResult::Broken` handling instead of suppressing with `let _ =`.
-    /// Without this enforcement, the fix is incomplete vs vanilla break behavior.
-    #[must_use]
-    pub fn damage_item(&mut self, amount: i32) -> DamageResult {
-        let Some((applied, _)) = self.compute_durability_damage_applied(amount) else {
-            return DamageResult::Untouched;
-        };
-        self.apply_durability_damage(applied, true)
-    }
-
     /// Vanilla `ItemStack.hurtWithoutBreaking`: applies durability damage after Unbreaking,
     /// clamping at `max_damage - 1` so the item never breaks from this call.
     #[must_use]
     pub fn damage_item_without_breaking(&mut self, amount: i32) -> DamageResult {
-        let Some((applied, _)) = self.compute_durability_damage_applied(amount) else {
+        let Some((applied, max_damage)) = self.compute_durability_damage_applied(amount) else {
             return DamageResult::Untouched;
         };
-        self.apply_durability_damage(applied, false)
+
+        let old_damage = self.get_damage();
+        let new_damage = old_damage
+            .saturating_add(applied)
+            .min((max_damage - 1).max(0));
+        if new_damage == old_damage {
+            return DamageResult::Untouched;
+        }
+        self.set_damage(new_damage);
+        DamageResult::Damaged
     }
 
     #[must_use]
@@ -577,9 +549,9 @@ impl ItemStack {
             return 72000;
         }
         if let Some(inst) = self.get_data_component::<crate::data_component_impl::InstrumentImpl>()
-            && let Some(ticks) = inst.use_duration_ticks()
+            && let Some(instrument) = crate::instrument::Instrument::from_name(&inst.instrument)
         {
-            return i32::try_from(ticks).unwrap_or(i32::MAX);
+            return i32::try_from(instrument.use_duration_ticks()).unwrap_or(i32::MAX);
         }
         0
     }
@@ -595,7 +567,7 @@ impl ItemStack {
 
     #[must_use]
     pub fn is_stackable(&self) -> bool {
-        self.get_max_stack_size() > 1 && (!self.is_damageable() || self.get_damage() == 0)
+        self.get_max_stack_size() > 1 // TODO: && (!this.isDamageable() || !this.isDamaged());
     }
 
     #[must_use]
@@ -969,8 +941,7 @@ impl ItemStack {
             return None;
         }
         let mut compound = NbtCompound::new();
-        // Dynamic items keep their own namespace, so use the full resource location.
-        compound.put_string("id", self.item.resource_location().into_owned());
+        compound.put_string("id", format!("minecraft:{}", self.item.registry_key));
         compound.put_int("count", i32::from(self.item_count));
 
         let mut tag = NbtCompound::new();
@@ -994,11 +965,11 @@ impl ItemStack {
         // Get ID, which is a string like "minecraft:diamond_sword"
         let full_id = compound.get_string("id")?;
 
-        // Items of a plugin that is no longer loaded are dropped instead of failing the whole read.
-        let Some(item) = Item::from_registry_key(full_id) else {
-            tracing::warn!("Skipping item stack with unknown item '{full_id}'");
-            return None;
-        };
+        // Remove the "minecraft:" prefix if present
+        let registry_key = full_id.strip_prefix("minecraft:").unwrap_or(full_id);
+
+        // Try to get item by registry key
+        let item = Item::from_registry_key(registry_key)?;
 
         // Vanilla `ItemStack.CODEC`: `count` defaults to 1 and must be within 1..=99.
         let count = u8::try_from(compound.get_numeric_int("count").unwrap_or(1))
@@ -1010,34 +981,19 @@ impl ItemStack {
 
         // Process any additional data in the components compound
         if let Some(tag) = compound.get_compound("components") {
-            // Components that were removed from the game (datapacks written for older
-            // versions, e.g. `hide_additional_tooltip`) or that Pumpkin can't decode yet are
-            // skipped, so the rest of the stack still loads instead of turning into air.
             for (name, data) in &tag.child_tags {
                 if let Some(name) = name.strip_prefix("!") {
-                    if let Some(id) = DataComponent::try_from_name(name)
-                        && id.is_persistent()
-                    {
+                    let id = DataComponent::try_from_name(name)?;
+                    if id.is_persistent() {
                         item_stack.patch.push((id, None));
                     }
-                } else if let Some(id) = DataComponent::try_from_name(name)
-                    && id.is_persistent()
-                    && let Some(value) = read_data(id, data)
-                {
-                    item_stack.patch.push((id, Some(value)));
+                } else {
+                    let id = DataComponent::try_from_name(name)?;
+                    if id.is_persistent() {
+                        item_stack.patch.push((id, Some(read_data(id, data)?)));
+                    }
                 }
             }
-        }
-
-        // Legacy 1.20.4 maps stored their id as tag.map instead of the
-        // minecraft:map_id component. The modern component wins when both exist.
-        if let Some(tag) = compound.get_compound("tag")
-            && let Some(id) = tag.get_numeric_int("map")
-            && item_stack.get_data_component::<MapIdImpl>().is_none()
-        {
-            item_stack
-                .patch
-                .push((DataComponent::MapId, Some(MapIdImpl { id }.to_dyn())));
         }
 
         Some(item_stack)
@@ -1110,117 +1066,12 @@ mod tests {
     use super::*;
     use crate::data_component::DataComponent;
     use crate::data_component_impl::{
-        CustomDataImpl, CustomNameImpl, DataComponentImpl, EnchantmentGlintOverrideImpl,
-        EnchantmentsImpl, ItemNameImpl, LodestoneTrackerImpl, LoreImpl, MapDecorationsImpl,
-        MapIdImpl, UnbreakableImpl,
+        CustomDataImpl, CustomNameImpl, DataComponentImpl, EnchantmentsImpl, ItemNameImpl,
+        LoreImpl, MapDecorationsImpl, UnbreakableImpl,
     };
     use pumpkin_nbt::Nbt;
     use pumpkin_nbt::deserializer::NbtReadHelperJava;
-    use pumpkin_util::text::TextContent;
     use std::io::Cursor;
-
-    #[test]
-    fn compass_foil_comes_from_lodestone_tracker_or_enchantments() {
-        let plain = ItemStack::new(1, &Item::COMPASS);
-        assert!(!plain.has_foil());
-
-        let mut tracked = ItemStack::new(1, &Item::COMPASS);
-        tracked.set_data_component(LodestoneTrackerImpl {
-            target: None,
-            tracked: true,
-        });
-        assert!(tracked.has_foil());
-
-        // Vanilla CompassItem.isFoil checks component presence, not the tracked field.
-        let mut untracked = ItemStack::new(1, &Item::COMPASS);
-        untracked.set_data_component(LodestoneTrackerImpl {
-            target: None,
-            tracked: false,
-        });
-        assert!(untracked.has_foil());
-
-        // A recovery compass is a plain Item in vanilla: no lodestone foil override.
-        let mut recovery = ItemStack::new(1, &Item::RECOVERY_COMPASS);
-        recovery.set_data_component(LodestoneTrackerImpl {
-            target: None,
-            tracked: true,
-        });
-        assert!(!recovery.has_foil());
-
-        // The glint override still wins over the compass lodestone foil.
-        let mut suppressed = ItemStack::new(1, &Item::COMPASS);
-        suppressed.set_data_component(LodestoneTrackerImpl {
-            target: None,
-            tracked: true,
-        });
-        suppressed.set_data_component(EnchantmentGlintOverrideImpl { glint: false });
-        assert!(!suppressed.has_foil());
-    }
-
-    #[test]
-    fn unknown_components_do_not_drop_the_stack() {
-        let mut components = NbtCompound::new();
-        components.put_compound("hide_additional_tooltip", NbtCompound::new());
-        components.put_int("minecraft:max_stack_size", 1);
-        let mut compound = NbtCompound::new();
-        compound.put_string("id", "minecraft:firework_star".to_string());
-        compound.put_int("count", 1);
-        compound.put_compound("components", components);
-        let stack = ItemStack::read_item_stack(&compound);
-        assert!(stack.is_some_and(|stack| stack.item == &Item::FIREWORK_STAR));
-    }
-
-    /// Regression for #4685 3.1: lore NBT may mix plain string lines with
-    /// `{text: ...}` compounds; both must become lore lines.
-    #[test]
-    fn lore_reads_raw_strings_and_text_compounds() -> Result<(), &'static str> {
-        let mut text_compound = NbtCompound::new();
-        text_compound.put_string("text", "compound line".to_string());
-        let mut components = NbtCompound::new();
-        components.put(
-            "minecraft:lore",
-            NbtTag::List(vec![
-                NbtTag::String(r#"{"text":"string line"}"#.into()),
-                NbtTag::Compound(text_compound),
-            ]),
-        );
-        let mut compound = NbtCompound::new();
-        compound.put_string("id", "minecraft:stone".to_string());
-        compound.put_int("count", 1);
-        compound.put_compound("components", components);
-        let stack = ItemStack::read_item_stack(&compound).ok_or("stack must read")?;
-        let lore = stack
-            .get_data_component::<LoreImpl>()
-            .ok_or("lore component must be present")?;
-        assert_eq!(lore.lines.len(), 2, "both lore lines must survive reading");
-        let texts: Vec<&str> = lore
-            .lines
-            .iter()
-            .map(|line| match &*line.0.content {
-                TextContent::Text { text } => text.as_ref(),
-                _ => "",
-            })
-            .collect();
-        assert_eq!(texts, ["string line", "compound line"]);
-        Ok(())
-    }
-
-    /// Regression for #4685 3.2: legacy 1.20.4 `tag: {map: id}` must map to MapId.
-    #[test]
-    fn legacy_map_tag_reads_as_map_id_component() -> Result<(), &'static str> {
-        let mut tag = NbtCompound::new();
-        tag.put_int("map", 7);
-        let mut compound = NbtCompound::new();
-        compound.put_string("id", "minecraft:filled_map".to_string());
-        compound.put_int("count", 1);
-        compound.put_compound("tag", tag);
-        let stack = ItemStack::read_item_stack(&compound).ok_or("stack must read")?;
-        let map_id = stack
-            .get_data_component::<MapIdImpl>()
-            .ok_or("map id component must be present")?;
-        assert_eq!(map_id.id, 7);
-        Ok(())
-    }
 
     /// Helper: creates a fresh Iron Sword (max_damage 250, damage 0).
     fn iron_sword() -> ItemStack {
@@ -1269,17 +1120,6 @@ mod tests {
             ItemStack::read_item_stack(&nbt).map(|stack| stack.item_count),
             Some(99)
         );
-    }
-
-    #[test]
-    fn damaged_damageable_item_is_not_stackable() {
-        let mut stack = iron_sword();
-        stack.set_data_component(MaxStackSizeImpl { size: 64 });
-
-        assert!(stack.is_stackable());
-
-        stack.set_damage(1);
-        assert!(!stack.is_stackable());
     }
 
     #[test]
@@ -1530,84 +1370,6 @@ mod tests {
             components.get("minecraft:map_decorations"),
             Some(NbtTag::Compound(_))
         ));
-    }
-
-    #[test]
-    fn attribute_modifiers_survive_player_data_byte_roundtrip() {
-        use crate::AttributeModifierSlot;
-        use crate::attributes::Attributes;
-        use crate::data_component_impl::{AttributeModifiersImpl, Modifier, Operation};
-
-        // A broken tag here makes everything after it in the file unreadable.
-        let mut sword = iron_sword();
-        sword.patch.push((
-            DataComponent::AttributeModifiers,
-            Some(
-                AttributeModifiersImpl {
-                    attribute_modifiers: Cow::Owned(vec![Modifier {
-                        r#type: &Attributes::ATTACK_DAMAGE,
-                        id: Cow::Borrowed("minecraft:base_attack_damage"),
-                        amount: 11.0,
-                        operation: Operation::AddValue,
-                        slot: AttributeModifierSlot::MainHand,
-                        display: crate::data_component_impl::ModifierDisplay::Default,
-                    }]),
-                }
-                .to_dyn(),
-            ),
-        ));
-        sword.patch.push((
-            DataComponent::CustomData,
-            Some(
-                CustomDataImpl {
-                    data: NbtCompound::new(),
-                }
-                .to_dyn(),
-            ),
-        ));
-
-        // Shaped like a player file: the inventory, then more fields after it.
-        let mut inventory = Vec::new();
-        for stack in [&sword, &ItemStack::new(3, &Item::COAL)] {
-            let compound = stack.to_nbt().expect("stack saves");
-            inventory.push(NbtTag::Compound(compound));
-        }
-        let mut player = NbtCompound::new();
-        player.put_list("Inventory", inventory);
-        player.put_int("foodLevel", 17);
-
-        let bytes = Nbt::new(String::new(), player).write();
-        let mut reader = NbtReadHelperJava::new(Cursor::new(bytes.as_ref()));
-        let decoded = Nbt::read(&mut reader)
-            .expect("player data should re-read")
-            .root_tag;
-
-        assert_eq!(
-            decoded.get_int("foodLevel"),
-            Some(17),
-            "fields after the inventory must survive"
-        );
-        let items = decoded
-            .get_list("Inventory")
-            .expect("inventory should survive");
-        assert_eq!(items.len(), 2);
-
-        let loaded = ItemStack::read_item_stack(items[0].extract_compound().unwrap())
-            .expect("sword should load");
-        let modifiers = loaded
-            .get_data_component::<AttributeModifiersImpl>()
-            .expect("modifiers should load");
-        assert_eq!(modifiers.attribute_modifiers.len(), 1);
-        assert_eq!(modifiers.attribute_modifiers[0].amount, 11.0);
-        assert_eq!(
-            modifiers.attribute_modifiers[0].id,
-            "minecraft:base_attack_damage"
-        );
-        assert!(loaded.get_data_component::<CustomDataImpl>().is_some());
-
-        let coal = ItemStack::read_item_stack(items[1].extract_compound().unwrap())
-            .expect("the next item should load");
-        assert_eq!(coal.item_count, 3);
     }
 
     // ── damage_item ───────────────────────────────────────────────
@@ -2024,20 +1786,6 @@ mod tests {
             (300..=400).contains(&applied),
             "Unbreaking III armor: expected ~350 applications in 500 trials, got {applied}"
         );
-    }
-
-    /// A rolled durability amount must be committed verbatim, without a second Unbreaking roll.
-    #[test]
-    fn apply_durability_damage_does_not_reapply_unbreaking() {
-        let mut stack = with_unbreaking(&Item::NETHERITE_PICKAXE, 3);
-        let before = stack.get_damage();
-        for _ in 0..100 {
-            assert_eq!(
-                stack.apply_durability_damage(1, true),
-                DamageResult::Damaged
-            );
-        }
-        assert_eq!(stack.get_damage(), before + 100);
     }
 
     // ── enchant ──────────────────────────────────────────────────────

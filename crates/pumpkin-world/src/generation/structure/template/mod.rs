@@ -38,8 +38,6 @@ use pumpkin_util::HeightMap;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::random::{RandomImpl, hash_block_pos, legacy_rand::LegacyRand};
 
-use crate::ProtoChunk;
-
 pub use block_state_resolver::BlockStateResolver;
 pub use cache::{
     TemplateCache, all_embedded_datapack_names, all_pool_names, all_structure_names,
@@ -52,7 +50,7 @@ pub use processor::{
 pub use pumpkin_data::{BlockState, Mirror as BlockMirror, Rotation as BlockRotation};
 pub use structure_template::{
     JigsawBlockInfo, Palette, PaletteEntry, SimplePalette, StructureBlockInfo, StructureEntityInfo,
-    StructurePlaceSettings, StructureTemplate, TemplateEntity,
+    StructurePlaceSettings, StructureTemplate, TemplateBlock, TemplateEntity,
 };
 pub use template_piece::TemplatePiece;
 
@@ -62,6 +60,7 @@ pub trait BlockPlacer {
     fn get_block_state(&self, pos: &Vector3<i32>) -> BlockStateId;
     fn set_block_state(&mut self, pos: &Vector3<i32>, state: &BlockState);
     fn add_block_entity(&mut self, nbt: NbtCompound);
+    fn add_template_entity(&mut self, _nbt: NbtCompound, _finalize: bool) {}
     /// The first free y above the heightmap column, like vanilla `LevelReader.getHeight`, or
     /// `None` if this placer has no such heightmap.
     fn get_height(&self, heightmap: HeightMap, x: i32, z: i32) -> Option<i32>;
@@ -123,7 +122,7 @@ pub fn place_template_with_options(
     let mut context_rng = LegacyRand::from_seed(hash_block_pos(world_x, origin.y, world_z) as u64);
     let mut context = processor::ProcessorContext::new(origin, processors, &mut context_rng);
 
-    for block in template.blocks() {
+    for block in &template.blocks {
         // Rotate block position within template bounds
         let local_pos = rotation.transform_pos(block.pos, template.size);
 
@@ -131,19 +130,21 @@ pub fn place_template_with_options(
         let wy = origin.y + local_pos.y;
         let wz = world_z + local_pos.z;
 
-        // Blocks outside the target chunk still go through the processors: vanilla runs the
-        // processor pipeline over the whole template, so capped processors (for example the
-        // trail ruins archaeology cap) count the same blocks regardless of which chunk is
-        // being written.
+        // The y is checked after the processors, since gravity can move the block.
+        if let Some(bbox) = chunk_box
+            && (wx < bbox.min.x || wx > bbox.max.x || wz < bbox.min.z || wz > bbox.max.z)
+        {
+            continue;
+        }
 
-        let palette_entry: &PaletteEntry = &block.state;
+        let palette_entry = &template.palette[block.state as usize];
 
         // Structure blocks are data markers.
         if palette_entry.name == "minecraft:structure_block" {
             continue;
         }
 
-        let mut block_entity_nbt = block.nbt.as_deref().cloned();
+        let mut block_entity_nbt = block.nbt.clone();
         let jigsaw_entry: PaletteEntry;
         let placed_entry = if !keep_jigsaws && palette_entry.name == "minecraft:jigsaw" {
             // Jigsaw blocks are replaced during template processing, before block entities are
@@ -209,14 +210,7 @@ pub fn place_template_with_options(
             state = processed_state;
         }
         if !should_place
-            || chunk_box.is_some_and(|bbox| {
-                wx < bbox.min.x
-                    || wx > bbox.max.x
-                    || wz < bbox.min.z
-                    || wz > bbox.max.z
-                    || world_pos.y < bbox.min.y
-                    || world_pos.y > bbox.max.y
-            })
+            || chunk_box.is_some_and(|bbox| world_pos.y < bbox.min.y || world_pos.y > bbox.max.y)
         {
             continue;
         }
@@ -263,12 +257,12 @@ pub fn place_template_with_options(
 }
 
 pub(crate) fn place_template_entities(
-    chunk: &mut ProtoChunk,
+    placer: &mut impl BlockPlacer,
     template: &StructureTemplate,
     origin: Vector3<i32>,
     rotation: Rotation,
-    chunk_box: &pumpkin_util::math::block_box::BlockBox,
-    finalize_entities: bool,
+    chunk_box: Option<&pumpkin_util::math::block_box::BlockBox>,
+    finalize: bool,
 ) {
     for entity in &template.entities {
         let block_pos = rotation.transform_pos(entity.block_pos, template.size);
@@ -277,7 +271,9 @@ pub(crate) fn place_template_entities(
             origin.y + block_pos.y,
             origin.z + block_pos.z,
         );
-        if !chunk_box.contains_pos(&world_block_pos) {
+        if let Some(chunk_box) = chunk_box
+            && !chunk_box.contains_pos(&world_block_pos)
+        {
             continue;
         }
 
@@ -324,7 +320,7 @@ pub(crate) fn place_template_entities(
             nbt.put("Rotation", NbtTag::List(vec![yaw.into(), pitch.into()]));
         }
 
-        chunk.add_structure_entity(nbt, finalize_entities);
+        placer.add_template_entity(nbt, finalize);
     }
 }
 

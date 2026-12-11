@@ -6,11 +6,10 @@ use pumpkin_data::{
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::{BlockAccessor, BlockFlags};
-use rand::RngExt;
 
 use crate::block::{
-    BlockBehaviour, BonemealArgs, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
-    PathComputationType, RandomTickArgs,
+    BlockBehaviour, BlockIsReplacing, BonemealArgs, CanPlaceAtArgs, GetStateForNeighborUpdateArgs,
+    OnPlaceArgs, PathComputationType, RandomTickArgs,
 };
 use crate::entity::EntityBase;
 
@@ -57,9 +56,7 @@ impl BlockBehaviour for CocoaBlock {
         let mut props = CocoaProperties::default(args.block);
         props.age = 0;
 
-        // Vanilla `BlockPlaceContext.getNearestLookingDirections` reorders only when the
-        // clicked block does not give way, i.e. the block lands at the relative position.
-        if *args.position != args.use_item_on.position
+        if args.replacing == BlockIsReplacing::None
             && let Some(facing) = args.direction.to_horizontal_facing()
             && Self::can_survive(args.world, args.position, facing)
         {
@@ -94,8 +91,7 @@ impl BlockBehaviour for CocoaBlock {
     }
 
     fn random_tick(&self, args: RandomTickArgs<'_>) {
-        // Vanilla `CocoaBlock.randomTick`: `nextInt(5) == 0`, a 1-in-5 chance.
-        if rand::rng().random_range(0..5) == 0 {
+        if rand::random::<u8>().is_multiple_of(5) {
             let state_id = args.world.get_block_state_id(args.position);
             let mut props = CocoaProperties::from_state_id(state_id);
             if props.age < MAX_AGE {

@@ -1,12 +1,16 @@
-use crate::entity::player::Player;
+use std::sync::Arc;
+
 use pumpkin_macros::{Event, cancellable};
 use pumpkin_util::math::position::BlockPos;
-use std::sync::Arc;
+
+use crate::{entity::player::Player, world::World};
 
 /// An event that occurs when a player empties a bucket.
 #[cancellable]
 #[derive(Event, Clone)]
 pub struct PlayerBucketEmptyEvent {
+    pub world: Arc<World>,
+
     /// The player emptying the bucket.
     pub player: Arc<Player>,
 
@@ -15,24 +19,21 @@ pub struct PlayerBucketEmptyEvent {
 
     /// The bucket item used.
     pub bucket: String,
-
-    /// The clicked block face as a Bukkit-style name.
-    pub block_face: String,
 }
 
 impl PlayerBucketEmptyEvent {
     #[must_use]
     pub const fn new(
+        world: Arc<World>,
         player: Arc<Player>,
         block_pos: BlockPos,
         bucket: String,
-        block_face: String,
     ) -> Self {
         Self {
+            world,
             player,
             block_pos,
             bucket,
-            block_face,
             cancelled: false,
         }
     }
@@ -42,6 +43,8 @@ impl PlayerBucketEmptyEvent {
 #[cancellable]
 #[derive(Event, Clone)]
 pub struct PlayerBucketFillEvent {
+    pub world: Arc<World>,
+
     /// The player filling the bucket.
     pub player: Arc<Player>,
 
@@ -50,24 +53,21 @@ pub struct PlayerBucketFillEvent {
 
     /// The bucket item used.
     pub bucket: String,
-
-    /// The clicked block face as a Bukkit-style name.
-    pub block_face: String,
 }
 
 impl PlayerBucketFillEvent {
     #[must_use]
     pub const fn new(
+        world: Arc<World>,
         player: Arc<Player>,
         block_pos: BlockPos,
         bucket: String,
-        block_face: String,
     ) -> Self {
         Self {
+            world,
             player,
             block_pos,
             bucket,
-            block_face,
             cancelled: false,
         }
     }

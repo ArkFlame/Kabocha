@@ -78,7 +78,7 @@ fn check_and_perform_attack(goal: &mut MeleeAttackGoal, mob: &dyn Mob, target: &
         return;
     }
 
-    let reach = target.get_entity().entity_dimension.load().width + 3.0;
+    let reach = target.get_entity().width() + 3.0;
     let distance_sq = mob
         .get_entity()
         .pos
@@ -89,7 +89,7 @@ fn check_and_perform_attack(goal: &mut MeleeAttackGoal, mob: &dyn Mob, target: &
             bear.set_standing(false);
             goal.reset_attack_cooldown();
         }
-        if goal.cooldown <= STAND_UP_TICKS_BEFORE_ATTACK {
+        if goal.get_ticks_until_next_attack() <= STAND_UP_TICKS_BEFORE_ATTACK {
             bear.set_standing(true);
             bear.play_warning_sound();
         }
@@ -202,6 +202,10 @@ impl Animal for PolarBearEntity {
 }
 
 impl NeutralMob for PolarBearEntity {
+    fn updates_anger_in_ai_step(&self) -> bool {
+        true
+    }
+
     fn get_neutral_data(&self) -> &NeutralData {
         &self.neutral_data
     }
@@ -217,9 +221,16 @@ impl Mob for PolarBearEntity {
     }
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
+        // Vanilla restores the saved grudge target on load, so before any AI target selection.
+        self.restore_persistent_target(&self.get_entity().world.load());
         if self.warning_sound_ticks.load(Ordering::Relaxed) > 0 {
             self.warning_sound_ticks.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    // Vanilla updates anger at the end of tick(), after the target and melee goals ran.
+    fn post_tick(&self) {
+        self.update_persistent_anger();
     }
 
     fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
@@ -270,7 +281,6 @@ mod tests {
 
     // Inside the stand-up range of 3 blocks past the target's width, but outside melee reach.
     const WARNING_RANGE: f64 = 4.0;
-    const OUT_OF_RANGE: f64 = 8.0;
 
     fn bear_and_target(
         world: &Arc<World>,
@@ -287,82 +297,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rears_up_and_growls_in_the_last_ten_ticks_before_an_attack() -> TestResult {
+    async fn stands_up_only_within_ten_ticks_of_the_attack() -> TestResult {
         let folder = tempfile::tempdir()?;
         let world = world(&folder);
         let (bear, target) = bear_and_target(&world, WARNING_RANGE);
-        assert!(!bear.is_in_attack_range(target.as_ref()));
         let mut goal = MeleeAttackGoal::new(1.25, true);
 
-        goal.cooldown = 11;
+        goal.set_ticks_until_next_attack(STAND_UP_TICKS_BEFORE_ATTACK + 1);
         check_and_perform_attack(&mut goal, bear.as_ref(), target.as_ref());
         assert!(!bear.is_standing());
         assert_eq!(bear.warning_sound_ticks.load(Ordering::Relaxed), 0);
 
-        goal.cooldown = 10;
+        goal.set_ticks_until_next_attack(STAND_UP_TICKS_BEFORE_ATTACK);
         check_and_perform_attack(&mut goal, bear.as_ref(), target.as_ref());
         assert!(bear.is_standing());
-        assert_eq!(bear.warning_sound_ticks.load(Ordering::Relaxed), 40);
-        world.level.shutdown().await;
-        Ok(())
-    }
+        assert_eq!(
+            bear.warning_sound_ticks.load(Ordering::Relaxed),
+            WARNING_SOUND_COOLDOWN
+        );
 
-    #[tokio::test]
-    async fn growls_again_only_after_the_warning_cooldown() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let (bear, target) = bear_and_target(&world, WARNING_RANGE);
-        let mut goal = MeleeAttackGoal::new(1.25, true);
-
-        goal.cooldown = 10;
-        check_and_perform_attack(&mut goal, bear.as_ref(), target.as_ref());
-        for _ in 0..39 {
-            bear.mob_tick(bear.as_ref());
-        }
-        assert_eq!(bear.warning_sound_ticks.load(Ordering::Relaxed), 1);
-
-        bear.mob_tick(bear.as_ref());
-        goal.cooldown = 10;
-        check_and_perform_attack(&mut goal, bear.as_ref(), target.as_ref());
-        assert_eq!(bear.warning_sound_ticks.load(Ordering::Relaxed), 40);
-        world.level.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn stands_down_when_the_target_leaves_the_warning_range() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let (bear, target) = bear_and_target(&world, WARNING_RANGE);
-        let mut goal = MeleeAttackGoal::new(1.25, true);
-
-        goal.cooldown = 5;
-        check_and_perform_attack(&mut goal, bear.as_ref(), target.as_ref());
-        assert!(bear.is_standing());
-
-        target
-            .get_entity()
-            .set_pos(Vector3::new(0.5 + OUT_OF_RANGE, 64.0, 0.5));
+        // Ready to attack but out of melee reach: drops down and waits a full cooldown.
+        goal.set_ticks_until_next_attack(0);
         check_and_perform_attack(&mut goal, bear.as_ref(), target.as_ref());
         assert!(!bear.is_standing());
-        assert_eq!(goal.cooldown, goal.get_max_cooldown());
+        assert_eq!(goal.get_ticks_until_next_attack(), goal.get_max_cooldown());
         world.level.shutdown().await;
         Ok(())
     }
 
     #[tokio::test]
-    async fn stands_down_after_hitting_the_target() -> TestResult {
+    async fn resets_the_cooldown_outside_the_warning_band() -> TestResult {
         let folder = tempfile::tempdir()?;
         let world = world(&folder);
-        let (bear, target) = bear_and_target(&world, 1.5);
+        // The band is the target's width plus 3 blocks.
+        let (bear, target) = bear_and_target(&world, WARNING_RANGE + 1.0);
         let mut goal = MeleeAttackGoal::new(1.25, true);
-        goal.cooldown = 0;
-        assert!(goal.can_perform_attack(bear.as_ref(), target.as_ref()));
 
         bear.set_standing(true);
+        goal.set_ticks_until_next_attack(STAND_UP_TICKS_BEFORE_ATTACK);
         check_and_perform_attack(&mut goal, bear.as_ref(), target.as_ref());
         assert!(!bear.is_standing());
-        assert_eq!(goal.cooldown, goal.get_max_cooldown());
+        assert_eq!(goal.get_ticks_until_next_attack(), goal.get_max_cooldown());
+        assert_eq!(bear.warning_sound_ticks.load(Ordering::Relaxed), 0);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stands_down_after_an_attack() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let (bear, target) = bear_and_target(&world, 1.0);
+        let mut goal = MeleeAttackGoal::new(1.25, true);
+
+        bear.set_standing(true);
+        goal.set_ticks_until_next_attack(0);
+        assert!(goal.can_perform_attack(bear.as_ref(), target.as_ref()));
+        check_and_perform_attack(&mut goal, bear.as_ref(), target.as_ref());
+        assert!(!bear.is_standing());
+        assert_eq!(goal.get_ticks_until_next_attack(), goal.get_max_cooldown());
         world.level.shutdown().await;
         Ok(())
     }

@@ -416,12 +416,15 @@ interface %world {
         get-head-yaw: func() -> f32;
 
         teleport: async func(pos: position, world-ref: %world);
+        teleport-with-rotation: async func(pos: position, yaw: f32, pitch: f32, world-ref: %world);
         set-velocity: func(velocity: position);
         get-velocity: func() -> position;
 
         get-pose: func() -> entity-pose;
+        set-pose: async func(pose: entity-pose);
         get-name: func() -> text-component;
         set-custom-name: func(name: text-component);
+        clear-custom-name: func();
         get-custom-name: func() -> option<text-component>;
         set-custom-name-visible: func(visible: bool);
         is-custom-name-visible: func() -> bool;
@@ -485,15 +488,6 @@ interface %world {
         add-passenger: async func(passenger: entity);
         remove-passenger: async func(passenger: entity);
         eject-passengers: async func();
-
-        /// Returns whether this entity is currently leashed to another entity.
-        is-leashed: func() -> bool;
-
-        /// Returns the entity this entity is leashed to, if any.
-        get-leash-holder: func() -> option<entity>;
-
-        /// Returns all entities currently leashed to this entity.
-        get-leashed-entities: func() -> list<entity>;
 
         get-bounding-box: func() -> bounding-box;
 
@@ -689,9 +683,6 @@ interface %world {
         set-freeze-ticks: func(ticks: s32);
         /// Returns the number of freeze ticks currently on this entity.
         get-freeze-ticks: func() -> s32;
-
-        /// Sets the entity this mob is leashed to, or clears the leash when `none` is passed.
-        set-leash-holder: func(holder: option<entity>);
     }
 
     /// Result of a raycast operation.
@@ -864,63 +855,34 @@ interface %world {
         /// Returns whether the specified position is within the border.
         contains-pos: func(pos: position) -> bool;
 
+        /// Gets the portal teleport boundary / max center coordinate of the border.
+        get-max-center-coordinate: func() -> s32;
+        /// Sets the portal teleport boundary / max center coordinate of the border.
+        set-max-center-coordinate: func(max: s32);
+
         /// Resets the world border to vanilla default settings.
         reset: func();
+    }
+
+    /// World difficulty level.
+    enum world-difficulty {
+        peaceful,
+        easy,
+        normal,
+        hard,
+    }
+
+    /// Heightmap type for querying column surface heights.
+    enum heightmap-type {
+        world-surface,
+        motion-blocking,
+        motion-blocking-no-leaves,
     }
 
     /// Represents an axis-aligned bounding box.
     record bounding-box {
         min: position,
         max: position,
-    }
-
-    /// The running state of a custom weather phase.
-    record weather-phase-state {
-        /// The phase id from the weather profile.
-        id: string,
-        active: bool,
-        /// Ticks until the phase flips between active and inactive.
-        ticks-left: s32,
-    }
-
-    /// A snapshot of a world's weather.
-    record weather-state {
-        clear-time: s32,
-        rain-time: s32,
-        thunder-time: s32,
-        /// Whether the weather cycle currently rains (without custom phases).
-        raining: bool,
-        thundering: bool,
-        /// The current client-visible rain level, from 0 to 1.
-        rain-level: f32,
-        thunder-level: f32,
-        /// The custom phases of the world's weather profile.
-        phases: list<weather-phase-state>,
-    }
-
-    /// The weather a fixed cycle holds.
-    record fixed-weather {
-        raining: bool,
-        thundering: bool,
-    }
-
-    /// Which weather cycle a world follows
-    variant weather-cycle {
-        /// The server's cycle, shared with the other worlds
-        shared,
-        /// A cycle of its own, saved with the world
-        dedicated,
-        /// Never changes by itself
-        fixed(fixed-weather),
-    }
-
-    /// How a created world handles weather.
-    record world-weather-settings {
-        cycle: weather-cycle,
-        /// A registered weather profile for an own or fixed cycle.
-        profile: option<string>,
-        /// Overrides whether the world has weather; the dimension decides if unset.
-        enabled: option<bool>,
     }
 
     /// Represents the configured shared spawn location for a world.
@@ -945,9 +907,7 @@ interface %world {
 
     /// Represents a Minecraft world (dimension).
     resource %world {
-        /// Returns the dimension key of this world, which uniquely identifies its dimension
-        /// (e.g., \"minecraft:overworld\", \"minecraft:the_nether\", \"minecraft:the_end\").
-        /// Worlds in the same dimension share it; pair it with `get-name` to identify a specific world.
+        /// Returns the unique identifier of this world.
         get-id: func() -> string;
 
         /// Returns the unique UUID of this world.
@@ -1048,7 +1008,7 @@ interface %world {
         set-time-of-day: func(time: u64);
 
         /// Returns the total age of the world in ticks.
-        get-world-age: func() -> u64;
+        get-world-age: func() -> s64;
 
         /// Returns the dimension type (e.g., \"minecraft:overworld\").
         get-dimension: func() -> string;
@@ -1077,42 +1037,23 @@ interface %world {
         /// Sets whether there should be a thunderstorm.
         set-thundering: async func(thundering: bool);
 
-        /// Returns whether this world has weather at all.
-        has-weather: func() -> bool;
-
-        /// Returns a snapshot of this world's weather cycle and levels.
-        get-weather: func() -> weather-state;
-
-        /// Sets the weather cycle of this world like `/weather` does: `clear-time` ticks of
-        /// clear sky, then `rain-time` ticks of the given state. Negative values count as 0.
-        /// A rain or thunder flip fires a cancellable `weather-change-event` or
-        /// `thunder-change-event` with the `plugin` cause; a cancelled flip is put back.
-        set-weather: async func(clear-time: s32, rain-time: s32, raining: bool, thundering: bool);
-
-        /// Sets the ticks of clear sky left from `/weather clear`. Negative values count as 0.
-        set-clear-weather-duration: func(ticks: s32);
-
-        /// Sets the ticks until the rain next starts or stops. Negative values count as 0.
-        set-rain-duration: func(ticks: s32);
-
-        /// Sets the ticks until the thunder next starts or stops. Negative values count as 0.
-        set-thunder-duration: func(ticks: s32);
-
-        /// Starts or ends a custom phase of the weather profile. Without `ticks` the phase
-        /// lasts its profile duration (or waits its delay when ended).
-        set-weather-phase: async func(id: string, active: bool, ticks: option<s32>) -> result<_, string>;
-
-        /// Returns the ticks until the rain next starts or stops.
+        /// Returns the remaining duration of the current rain/weather state in ticks.
         get-weather-duration: func() -> s32;
 
-        /// Sets the ticks until the rain next starts or stops. Same as `set-rain-duration`.
-        set-weather-duration: func(ticks: s32);
+        /// Sets the remaining duration of the current rain/weather state in ticks.
+        set-weather-duration: func(duration: s32);
 
-        /// Returns the ticks until the thunder next starts or stops.
+        /// Returns the remaining duration of the current thunder state in ticks.
         get-thunder-duration: func() -> s32;
 
-        /// Returns the ticks of clear sky left.
+        /// Sets the remaining duration of the current thunder state in ticks.
+        set-thunder-duration: func(duration: s32);
+
+        /// Returns the remaining duration of clear weather in ticks.
         get-clear-weather-duration: func() -> s32;
+
+        /// Sets the remaining duration of clear weather in ticks.
+        set-clear-weather-duration: func(duration: s32);
 
         /// Broadcasts a system message to all players in this world.
         broadcast-system-message: func(message: text-component, overlay: bool);
@@ -1165,12 +1106,6 @@ interface %world {
         /// Sets the 4x4x4 biome cell containing the specified position (if the chunk is loaded).
         set-biome: func(pos: block-pos, biome: biome);
 
-        /// Fills the biomes of the cuboid between `min` and `max` (inclusive).
-        ///
-        /// Writes every loaded 4x4x4 biome cell the box touches. Players are not
-        /// told; refresh the affected chunks afterwards.
-        fill-biome: func(min: block-pos, max: block-pos, biome: biome);
-
         /// Spawns an entity of the specified type at the given position.
         spawn-entity: async func(entity-type: entity-type, pos: position) -> entity;
 
@@ -1185,11 +1120,6 @@ interface %world {
 
         /// Spawns one or more experience orbs totaling `amount` XP at the given position.
         spawn-experience-orb: async func(pos: position, amount: u32);
-
-        /// Spawns a falling block with the given block state.
-        /// Obtain a state ID with `resolve-block-state`; resolving
-        /// `minecraft:glass` with no properties produces a falling glass block.
-        spawn-falling-block: async func(pos: position, block-state: u16) -> entity;
 
         /// Returns a list of all entities in this world.
         get-entities: func() -> list<entity>;
@@ -1250,6 +1180,36 @@ interface %world {
         get-game-rule: func(rule: game-rule) -> game-rule-value;
         /// Sets the value of a game rule in this world.
         set-game-rule: func(rule: game-rule, value: game-rule-value);
+
+        /// Sets the total age of the world in ticks.
+        set-world-age: func(age: s64);
+
+        /// Returns this world's difficulty level.
+        get-difficulty: func() -> world-difficulty;
+
+        /// Sets this world's difficulty level.
+        set-difficulty: func(difficulty: world-difficulty);
+
+        /// Gets the heightmap Y coordinate at `(x, z)` for the requested heightmap type.
+        get-heightmap-height: func(heightmap: heightmap-type, x: s32, z: s32) -> s32;
+
+        /// Removes the block entity at the specified position, if any.
+        remove-block-entity: func(pos: block-pos);
+
+        /// Plays a sound with an explicit random seed for audible players in the world (Java Edition only).
+        play-sound-with-seed: func(sound: sound, category: sound-category, pos: position, volume: f32, pitch: f32, seed: s64);
+
+        /// Spawns particles with Java `CParticle` extra data bytes and long-distance force flag (Java Edition only).
+        spawn-particle-raw: func(particle: particle, force: bool, pos: position, offset: position, max-speed: f32, count: s32, data: list<u8>);
+
+        /// Spawns an entity of the specified type at the given position and rotation using an explicit UUID.
+        spawn-entity-with-uuid: async func(entity-type: entity-type, pos: position, id: uuid, yaw: f32, pitch: f32) -> option<entity>;
+
+        /// Spawns a dropped item entity with an explicit UUID, position, and rotation.
+        spawn-item-with-uuid: async func(pos: position, item: item-stack, id: uuid, yaw: f32, pitch: f32) -> option<entity>;
+
+        /// Spawns an experience orb entity with an explicit UUID, XP value, position, and rotation.
+        spawn-experience-orb-with-uuid: async func(pos: position, amount: u32, id: uuid, yaw: f32, pitch: f32) -> option<entity>;
     }
 
     /// Generation phase for custom chunk generation.

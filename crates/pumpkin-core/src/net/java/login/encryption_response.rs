@@ -1,7 +1,5 @@
-use super::duplicate_login::{duplicate_login_message, evict_duplicate_players};
 #[allow(clippy::wildcard_imports)]
 use super::*;
-use crate::net::PlayerConfig;
 use pumpkin_util::version::JavaMinecraftVersion;
 
 impl PendingConnection {
@@ -50,14 +48,7 @@ impl PendingConnection {
         };
 
         if let Err(error) = self.set_encryption(&shared_secret).await {
-            debug!(
-                "Rejecting encryption response from '{}': {error}",
-                self.address
-            );
-            // Same message as a decrypt failure. Telling the two apart turns the
-            // reply into a padding oracle for the server's RSA key.
-            self.kick(TextComponent::text("Failed to decrypt shared secret"))
-                .await;
+            self.kick(TextComponent::text(error.to_string())).await;
             return Some(PacketHandlerResult::Stop);
         }
 
@@ -87,9 +78,6 @@ impl PendingConnection {
                             translation::bedrock::DISCONNECT_LOGINFAILEDINFO_INVALIDSESSION,
                             [],
                         ),
-                        AuthError::RateLimited => TextComponent::text(
-                            "Authentication servers are busy, try again in a few seconds",
-                        ),
                         e => TextComponent::text(e.to_string()),
                     })
                     .await;
@@ -101,6 +89,34 @@ impl PendingConnection {
         let Some(profile) = self.gameprofile.clone() else {
             return Some(PacketHandlerResult::Stop);
         };
+
+        if let Some(online_player) = &server.get_player_by_uuid(profile.id) {
+            debug!(
+                "Player (IP '{}', username '{}') tried to log in with the same UUID ('{}') as an online player (username '{}')",
+                &self.address, &profile.name, &profile.id, &online_player.gameprofile.name
+            );
+            self.kick(TextComponent::translate_cross(
+                translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
+                translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
+                [],
+            ))
+            .await;
+            return Some(PacketHandlerResult::Stop);
+        }
+
+        if let Some(online_player) = &server.get_player_by_name(&profile.name) {
+            debug!(
+                "A player (IP '{}', attempted username '{}') tried to log in with the same username as an online player (UUID '{}', username '{}')",
+                &self.address, &profile.name, &profile.id, &online_player.gameprofile.name
+            );
+            self.kick(TextComponent::translate_cross(
+                translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
+                translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
+                [],
+            ))
+            .await;
+            return Some(PacketHandlerResult::Stop);
+        }
 
         self.finish_login(server, &profile).await
     }
@@ -138,18 +154,9 @@ impl PendingConnection {
                 kick_message: TextComponent::text("Disconnected"),
                 cancelled: false,
             };
-        server
-            .plugin_manager
-            .fire(server, &mut pre_login_event)
-            .await;
+        pre_login_event = server.plugin_manager.fire(server, pre_login_event).await;
         if pre_login_event.cancelled {
             self.kick(pre_login_event.kick_message).await;
-            return Some(PacketHandlerResult::Stop);
-        }
-
-        // Vanilla placeNewPlayer: the online duplicate is kicked and this login is admitted.
-        if !evict_duplicate_players(server, profile).await {
-            self.kick(duplicate_login_message()).await;
             return Some(PacketHandlerResult::Stop);
         }
 
@@ -172,9 +179,7 @@ impl PendingConnection {
             }
             return Some(PacketHandlerResult::ReadyToPlay(
                 profile.clone(),
-                self.config
-                    .clone()
-                    .unwrap_or_else(|| PlayerConfig::for_server(server)),
+                self.config.clone().unwrap_or_default(),
             ));
         }
         None
@@ -187,9 +192,7 @@ impl PendingConnection {
         shared_secret: &[u8],
         username: &str,
     ) -> Result<GameProfile, AuthError> {
-        let hash = server
-            .digest_secret(shared_secret)
-            .map_err(|_| AuthError::KeyGeneration)?;
+        let hash = server.digest_secret(shared_secret);
         let ip = self.address.ip();
         let mut profile = authentication::authenticate(
             username,

@@ -2,8 +2,10 @@ use crate::block::registry::BlockRegistry;
 use crate::command::commands::default_dispatcher;
 use crate::command::commands::defaultgamemode::DefaultGamemode;
 use crate::data::VanillaData;
+use crate::data::datapack::DatapackManager;
 use crate::data::player_server::ServerPlayerData;
 use crate::entity::NBTStorage;
+use crate::entity::player::simulated_player::SimulatedPlayer;
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
@@ -14,11 +16,6 @@ use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
 use crate::world::custom_bossbar::CustomBossbars;
-use crate::world::scoreboard::Scoreboard;
-use crate::world::weather::{SharedWeatherData, WeatherData, WeatherSetup};
-use crate::world::weather_profile::{
-    DEFAULT_WEATHER_PROFILE, WeatherCycle, WeatherProfile, WeatherProfiles, WorldWeatherSettings,
-};
 use crate::{
     command::node::dispatcher::CommandDispatcher, entity::player::Player, world::World,
     world::map::MapManager,
@@ -26,29 +23,28 @@ use crate::{
 use arc_swap::ArcSwap;
 use connection_cache::{CachedBranding, CachedStatus};
 use key_store::KeyStore;
-use pumpkin_config::{
-    AdvancedConfiguration, BasicConfiguration, LoadConfiguration, PumpkinConfig, TelemetryConfig,
-};
+use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
 use pumpkin_data::dimension::Dimension;
-use pumpkin_data::game_rules::{GameRule, GameRuleValue};
-use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::permission::PermissionManager;
 use pumpkin_util::text::color::NamedColor;
-use pumpkin_world::dimension::into_level;
+use pumpkin_world::generation::generator::GeneratorInit;
+use pumpkin_world::level::Level;
 use pumpkin_world::world::WorldPortalExt;
 use tracing::{debug, error, info, warn};
 
-use crate::world::weather::own_weather_folder;
 use pumpkin_protocol::java::client::login::CEncryptionRequest;
-use pumpkin_protocol::java::client::play::{CChangeDifficulty, CGameEvent, CTabList, GameEvent};
+use pumpkin_protocol::java::client::play::{CChangeDifficulty, CTabList};
 use pumpkin_protocol::{ClientPacket, java::client::config::CPluginMessage};
+use pumpkin_util::Difficulty;
+use pumpkin_util::GameMode;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
-use pumpkin_util::{Difficulty, GameMode};
 use pumpkin_world::world_info::anvil::{
     AnvilLevelInfo, LEVEL_DAT_BACKUP_FILE_NAME, LEVEL_DAT_FILE_NAME,
 };
-use pumpkin_world::world_info::data_files::read_weather;
-use pumpkin_world::world_info::{LevelData, WorldInfoError, WorldInfoReader, WorldInfoWriter};
+use pumpkin_world::world_info::{
+    DataPacks, LevelData, WorldInfoError, WorldInfoReader, WorldInfoWriter,
+};
 use rand::seq::IndexedRandom;
 use rayon::prelude::*;
 use rsa::PublicKey as RsaPublicKey;
@@ -62,47 +58,32 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub mod builtin_game_tests;
+pub mod builtin_test_functions;
 mod connection_cache;
 pub(crate) mod debug_profiler;
 pub mod enchantment;
 mod key_store;
-pub mod login_admission;
 pub mod perf_profiler;
-#[cfg(profiler)]
-pub(crate) mod profiler;
 pub mod recipe;
 pub mod scheduler;
 pub mod seasonal_events;
 pub mod server_test_manager;
+pub mod structure_editor;
+mod test_environment;
 pub mod tick_rate_manager;
 pub mod ticker;
 
+pub use pumpkin_gametest::{GameTestOutcome, GameTestOutcomeStatus, GameTestReporter};
 pub use recipe::RecipeManager;
+pub use server_test_manager::{GameTestBatchReport, GameTestRetryOptions, GameTestRunRequest};
 
 use crate::data::advancement_data::AdvancementManager;
-
-/// Saved scoreboard file in `<world>/data/minecraft/`.
-const SCOREBOARD_FILE: &str = "scoreboard.dat";
-/// Prefix of the per-namespace command storage files in `<world>/data/minecraft/`.
-const COMMAND_STORAGE_PREFIX: &str = "command_storage_";
-/// Force-loaded chunks of a dimension, saved under its own folder.
-const FORCED_CHUNKS_FILE: &str = "chunks.dat";
-/// Pending `/schedule` events, saved like vanilla's `TimerQueue`.
-const SCHEDULED_EVENTS_FILE: &str = "scheduled_events.dat";
-/// Rolling TPS window sizes, in ticks at the vanilla 20 TPS rate. Vanilla's
-/// `tickTimes60s` is 1200 samples (one minute); Paper reports 1m/5m/15m TPS.
-const TPS_SAMPLES_1M: usize = 20 * 60;
-const TPS_SAMPLES_5M: usize = 20 * 60 * 5;
-const TPS_SAMPLES_15M: usize = 20 * 60 * 15;
 
 /// Represents a Minecraft server instance.
 #[repr(C)]
 pub struct Server {
     pub basic_config: BasicConfiguration,
     pub advanced_config: AdvancedConfiguration,
-    /// Live resource pack configuration, mutable at runtime through the plugin API.
-    pub resource_pack: pumpkin_config::resource_pack::ResourcePackSettings,
     pub telemetry_config: TelemetryConfig,
     /// Tracks active and completed player session durations for anonymous telemetry.
     pub telemetry_sessions: crate::telemetry::TelemetrySessionTracker,
@@ -122,10 +103,6 @@ pub struct Server {
     /// Cached Bedrock server private key (process-lifetime). Generated on first Bedrock login and reused.
     /// Manages server status information.
     listing: std::sync::Mutex<CachedStatus>,
-    /// Makes the join checks and the insertion into a world atomic.
-    player_join_lock: std::sync::Mutex<()>,
-    /// Per-IP connection, status and login rate limiter with its ban list.
-    pub rate_limiter: std::sync::Mutex<crate::net::rate_limit::RateLimiter>,
     /// Saves server branding information.
     branding: CachedBranding,
     /// Saves and dispatches commands to appropriate handlers.
@@ -142,6 +119,8 @@ pub struct Server {
     container_id: AtomicU32,
     pub recipe_manager: Arc<recipe::RecipeManager>,
     pub datapack_manager: Arc<crate::data::datapack::DatapackManager>,
+    game_test_state: server_test_manager::GameTestServerState,
+    game_test_driver: server_test_manager::GameTestDriver,
     pub enchantment_manager: Arc<enchantment::EnchantmentManager>,
     /// Assigns unique IDs to maps.
     map_id: AtomicI32,
@@ -171,16 +150,8 @@ pub struct Server {
     pub tick_rate_manager: Arc<ServerTickRateManager>,
     /// Stores the duration of the last 100 ticks for performance analysis
     pub tick_times_nanos: std::sync::Mutex<[i64; 100]>,
-    /// Tick durations over the last 1, 5 and 15 minutes, backing Paper-style rolling TPS.
-    /// Boxed so the large rings do not bloat `Server`'s (and `new`'s) stack frame.
-    pub tick_times_1m_nanos: std::sync::Mutex<Box<[i64]>>,
-    pub tick_times_5m_nanos: std::sync::Mutex<Box<[i64]>>,
-    pub tick_times_15m_nanos: std::sync::Mutex<Box<[i64]>>,
     /// Aggregated tick times for efficient rolling average calculation
     pub aggregated_tick_times_nanos: AtomicI64,
-    /// Wall-clock instant of the previous tick-time debug sample, used to
-    /// measure the raw full tick interval for the client's `TICK_TIME` chart.
-    last_tick_sample_instant: std::sync::Mutex<Option<std::time::Instant>>,
     /// Total number of ticks processed by the server
     pub tick_count: AtomicI32,
     /// Owns the server-wide tick profiling session used by `/debug`.
@@ -212,12 +183,6 @@ pub struct Server {
 
     // world stuff which maybe should be put into a struct
     pub level_info: Arc<ArcSwap<LevelData>>,
-    /// The single scoreboard shared by every world, matching vanilla's server-wide scoreboard.
-    pub scoreboard: Arc<std::sync::Mutex<Scoreboard>>,
-    /// The weather cycle every world follows.
-    pub weather_data: SharedWeatherData,
-    /// Weather profiles, loaded from `<world>/weather_profiles` and registered by plugins.
-    pub weather_profiles: WeatherProfiles,
     world_info_writer: Arc<dyn WorldInfoWriter>,
 }
 
@@ -245,10 +210,9 @@ impl Server {
 
         let block_registry = super::block::registry::default_registry();
 
-        let is_new_world;
         let level_info = match AnvilLevelInfo.read_world_info(&world_path) {
-            Ok(level_info) => {
-                is_new_world = false;
+            Ok(mut level_info) => {
+                DatapackManager::configure_world_packs(&world_path, &mut level_info, false);
                 let dat_path = world_path.join(LEVEL_DAT_FILE_NAME);
                 if dat_path.exists() {
                     let backup_path = world_path.join(LEVEL_DAT_BACKUP_FILE_NAME);
@@ -260,26 +224,26 @@ impl Server {
             }
             Err(WorldInfoError::InfoNotFound) => {
                 warn!(
-                    "No {LEVEL_DAT_FILE_NAME} in {}, creating a new {} world with seed {}",
+                    "No {LEVEL_DAT_FILE_NAME} in {}, creating a new world with seed {}",
                     world_path.display(),
-                    basic_config.level_type,
                     basic_config.seed.0 as i64
                 );
-                let mut default_data = LevelData::for_new_world(
+                let overworld_gen = pumpkin_world::generation::generator::VanillaGenerator::new(
                     basic_config.seed,
-                    &basic_config.level_type,
-                    &basic_config.generator_settings,
-                    basic_config.generate_structures,
+                    Dimension::OVERWORLD,
                 );
-                // A brand-new world inherits the server's legacy-combat setting; worlds loaded
-                // from disk keep the rule value already saved in their level data.
-                default_data.game_rules.legacy_combat = advanced_config.pvp.legacy_combat;
+                let mut default_data =
+                    LevelData::from_world_generator(basic_config.seed, &overworld_gen);
                 if basic_config.hardcore {
                     default_data.difficulty = Difficulty::Hard;
                     default_data.difficulty_locked = true;
                 }
+                default_data.data_packs = DataPacks {
+                    enabled: basic_config.initial_enabled_packs.clone(),
+                    disabled: basic_config.initial_disabled_packs.clone(),
+                };
+                DatapackManager::configure_world_packs(&world_path, &mut default_data, true);
                 AnvilLevelInfo.write_world_info(&default_data, &world_path)?;
-                is_new_world = true;
                 default_data
             }
             Err(
@@ -311,20 +275,7 @@ impl Server {
             }
         }
 
-        // Vanilla applies the default-game-mode property to the level's own game type
-        // when the world loads (MinecraftServer.loadLevel -> worldData.setGameType).
-        level_info.game_type = basic_config.default_gamemode;
-
         let seed = level_info.world_gen_settings.seed;
-        let weather_profiles = WeatherProfiles::default();
-        weather_profiles.load_folder(&basic_config.get_world_path().join("weather_profiles"));
-        // The `default` profile, if there is one, shapes the cycle the worlds share.
-        let mut weather_data = WeatherData::from_level_data(&level_info);
-        if let Some(profile) = weather_profiles.get(DEFAULT_WEATHER_PROFILE) {
-            weather_data = weather_data.with_profile(profile);
-            weather_data.restore_phases(&level_info.weather_phases);
-        }
-        let weather_data = Arc::new(std::sync::Mutex::new(weather_data));
         let level_info = Arc::new(ArcSwap::new(Arc::new(level_info)));
 
         let listing = std::sync::Mutex::new(CachedStatus::new(
@@ -394,15 +345,8 @@ impl Server {
                 .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e)))?,
         );
 
-        let rate_limiter = std::sync::Mutex::new(crate::net::rate_limit::RateLimiter::from_config(
-            &advanced_config.networking.java.rate_limit,
-        ));
-
         let server = Self {
             basic_config,
-            resource_pack: pumpkin_config::resource_pack::ResourcePackSettings::new(
-                advanced_config.resource_pack.clone(),
-            ),
             advanced_config,
             telemetry_config,
             telemetry_sessions: crate::telemetry::TelemetrySessionTracker::default(),
@@ -412,6 +356,8 @@ impl Server {
             container_id: 0.into(),
             recipe_manager: Arc::new(recipe::RecipeManager::new()),
             datapack_manager: Arc::new(crate::data::datapack::DatapackManager::new()),
+            game_test_state: server_test_manager::GameTestServerState::default(),
+            game_test_driver: server_test_manager::GameTestDriver::default(),
             enchantment_manager: Arc::new(enchantment::EnchantmentManager::new()),
             map_id: level_info.load().map_id.into(),
             worlds: ArcSwap::from_pointee(vec![]),
@@ -422,8 +368,6 @@ impl Server {
             key_store: OnceCell::new(),
             bedrock_oidc_keys: Arc::new(OnceCell::new()),
             listing,
-            player_join_lock: std::sync::Mutex::new(()),
-            rate_limiter,
             branding: CachedBranding::new(),
             bossbars: std::sync::Mutex::new(CustomBossbars::new()),
             map_manager: MapManager::new(),
@@ -438,13 +382,7 @@ impl Server {
             white_list,
             tick_rate_manager,
             tick_times_nanos: std::sync::Mutex::new([0; 100]),
-            tick_times_1m_nanos: std::sync::Mutex::new(vec![0; TPS_SAMPLES_1M].into_boxed_slice()),
-            tick_times_5m_nanos: std::sync::Mutex::new(vec![0; TPS_SAMPLES_5M].into_boxed_slice()),
-            tick_times_15m_nanos: std::sync::Mutex::new(
-                vec![0; TPS_SAMPLES_15M].into_boxed_slice(),
-            ),
             aggregated_tick_times_nanos: AtomicI64::new(0),
-            last_tick_sample_instant: std::sync::Mutex::new(None),
             tick_count: AtomicI32::new(0),
             debug_profiler: debug_profiler::DebugProfiler::new(),
             perf_profiler: perf_profiler::PerfProfiler::default(),
@@ -459,9 +397,6 @@ impl Server {
             player_idle_timeout: AtomicI32::new(0),
             mojang_public_keys: ArcSwap::from_pointee(Vec::new()),
             world_info_writer: Arc::new(AnvilLevelInfo),
-            scoreboard: Arc::new(std::sync::Mutex::new(Scoreboard::default())),
-            weather_data,
-            weather_profiles,
             level_info,
             management_hub,
             available_update: std::sync::OnceLock::new(),
@@ -471,13 +406,8 @@ impl Server {
         // Fetch / generate keys in background tasks to avoid blocking startup
         let server_clone = server.clone();
         server.spawn_task(async move {
-            match KeyStore::new() {
-                Ok(key_store) => {
-                    let _ = server_clone.key_store.set(Arc::new(key_store));
-                }
-                // `get_or_init_key_store` retries on first use and reports the failure there.
-                Err(err) => error!("Failed to generate encryption keys: {err}"),
-            }
+            let key_store = Arc::new(KeyStore::new());
+            let _ = server_clone.key_store.set(key_store);
         });
 
         if server.basic_config.allow_chat_reports {
@@ -532,6 +462,20 @@ impl Server {
             });
         }
 
+        let level_data = server.level_info.load_full();
+        let mut dimension_definitions = std::collections::HashMap::new();
+        server.datapack_manager.load_all_with_dimensions(
+            &world_path,
+            &level_data.data_packs.enabled,
+            &server.recipe_manager,
+            Some(&mut dimension_definitions),
+        );
+        let dimensions = DatapackManager::resolve_dimensions(
+            level_data.world_gen_settings.dimensions.clone(),
+            dimension_definitions,
+            &server.dimensions,
+        )?;
+
         let mut worlds_vec = Vec::new();
         for dim in &server.dimensions {
             info!(
@@ -541,266 +485,55 @@ impl Server {
                     .to_pretty_console()
             );
             let config = Arc::new(server.advanced_config.world.clone());
-            let level = into_level(dim.clone(), &config, world_path.clone(), seed);
-            let mut world = World::load(
+            let dim = server
+                .datapack_manager
+                .with_dimension_type_attributes(dim.clone());
+            let generator = dimensions
+                .get(dim.minecraft_name)
+                .map(|definition| &definition.generator);
+            let level = Level::from_root_folder_with_generator(
+                &config,
+                world_path.clone(),
+                seed,
+                dim.clone(),
+                generator,
+            );
+            let world = Arc::new(World::load(
                 level.clone(),
                 server.level_info.clone(),
-                dim.clone(),
+                dim,
                 block_registry.clone(),
-                WeatherSetup {
-                    data: server.weather_data.clone(),
-                    ..WeatherSetup::default()
-                },
                 Arc::downgrade(&server),
-            );
-            world.scoreboard = server.scoreboard.clone();
-            let world = Arc::new(world);
+            ));
             let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
             level.world_portal.store(Arc::new(Some(portal)));
+            world.attach_level_hooks();
             worlds_vec.push(world);
         }
 
+        // TODO: Refactor startup to share the resolved Overworld generator with these callbacks
+        // while keeping world publication after them. Until then, Nether and End callbacks can
+        // see the saved generator's flatness when a datapack overrides the Overworld.
         for world in &worlds_vec {
             let mut world_init_event =
                 crate::plugin::api::events::world::world_init::WorldInitEvent::new(world.clone());
-            server
-                .plugin_manager
-                .fire(&server, &mut world_init_event)
-                .await;
+            world_init_event = server.plugin_manager.fire(&server, world_init_event).await;
 
             let mut world_load_event =
                 crate::plugin::api::events::world::world_load::WorldLoadEvent::new(world.clone());
-            server
-                .plugin_manager
-                .fire(&server, &mut world_load_event)
-                .await;
+            world_load_event = server.plugin_manager.fire(&server, world_load_event).await;
         }
 
         server.worlds.store(Arc::new(worlds_vec));
-        server.load_persistent_data(&world_path);
-
-        // Vanilla puts a new world's spawn on the surface. The default level data is written
-        // with `DEFAULT_SPAWN_Y` before any chunk exists, so replace it with the real spawn
-        // height once the spawn chunk can be generated; the console command source uses this
-        // position for relative coordinates.
-        if is_new_world && let Some(world) = server.get_world_from_dimension(&Dimension::OVERWORLD)
-        {
-            let (spawn_x, spawn_z, fallback_y) = {
-                let info = server.level_info.load();
-                (info.spawn_x, info.spawn_z, info.spawn_y)
-            };
-            let position = world
-                .get_safe_player_spawn_position(spawn_x, spawn_z, fallback_y)
-                .await;
-            let spawn_y = position.y.floor() as i32;
-            server.level_info.rcu(|info| {
-                let mut info = (**info).clone();
-                info.spawn_y = spawn_y;
-                info
-            });
-            let info = server.level_info.load();
-            if let Err(err) = AnvilLevelInfo.write_world_info(&info, &world_path) {
-                error!("Failed to persist the world spawn height: {err}");
-            }
-        }
 
         info!("All worlds loaded successfully.");
 
-        let enabled_packs = server.level_info.load().data_packs.enabled.clone();
-        if let Err(err) =
-            server
-                .datapack_manager
-                .load_all(&world_path, &enabled_packs, &server.recipe_manager)
-        {
-            error!("Failed to load datapacks at startup: {err}");
-        }
-
-        // Vanilla runs the load tag from the function manager tick, not during startup.
-        server.datapack_manager.mark_load_pending();
+        let source = crate::command::CommandSender::Console.into_source(&server);
+        let _ = server
+            .datapack_manager
+            .execute_function(&server, &source, "#minecraft:load");
 
         Ok(server)
-    }
-
-    /// Loads the scoreboard and command storage that datapacks rely on across restarts.
-    /// Vanilla keeps one scoreboard for the server, so every world starts from the saved copy.
-    /// The overworld's game time, which vanilla uses as the clock for scheduled events.
-    fn overworld_game_time(&self) -> i64 {
-        self.worlds
-            .load()
-            .iter()
-            .find(|world| world.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name)
-            .map_or(0, |world| {
-                world
-                    .level_time
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .world_age
-            })
-    }
-
-    /// Restores a world's forced chunks from its `<dim_folder>/data/minecraft/chunks.dat`.
-    /// Vanilla restores these in every `ServerLevel` constructor, including levels created at
-    /// runtime, so this cannot live only in the startup `load_persistent_data` pass.
-    fn restore_forced_chunks(world: &Arc<World>) {
-        use pumpkin_world::world_info::data_files::read_saved_data;
-
-        let Some(data) = read_saved_data(&world.level.level_folder.dim_folder, FORCED_CHUNKS_FILE)
-        else {
-            return;
-        };
-        let Some(forced) = data.get_long_array("Forced") else {
-            return;
-        };
-        let mut forced_chunks = world
-            .forced_chunks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut chunk_loading = world
-            .level
-            .chunk_loading
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut newly_forced = Vec::new();
-        for packed in forced {
-            // Vanilla `ChunkPos.toLong`: x in the low 32 bits, z in the high 32 bits.
-            let x = *packed as i32;
-            let z = (*packed >> 32) as i32;
-            let pos = pumpkin_util::math::vector2::Vector2::new(x, z);
-            if forced_chunks.insert(pos) {
-                chunk_loading.add_force_ticket(pos);
-                newly_forced.push(pos);
-            }
-        }
-        chunk_loading.send_change();
-        drop(chunk_loading);
-        drop(forced_chunks);
-        world.update_active_chunks();
-        world.load_forced_entity_chunks(newly_forced);
-    }
-
-    fn load_persistent_data(&self, world_path: &std::path::Path) {
-        use pumpkin_world::world_info::data_files::{minecraft_data_dir, read_saved_data};
-
-        if let Some(data) = read_saved_data(world_path, SCOREBOARD_FILE) {
-            self.scoreboard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .load_saved_nbt(&data);
-        }
-
-        if let Some(data) = read_saved_data(world_path, SCHEDULED_EVENTS_FILE) {
-            self.scheduled_functions.load_saved_nbt(
-                &data,
-                self.tick_count.load(Ordering::Relaxed) as u64,
-                self.overworld_game_time(),
-            );
-        }
-
-        for world in self.worlds.load().iter() {
-            Self::restore_forced_chunks(world);
-        }
-
-        let Ok(entries) = std::fs::read_dir(minecraft_data_dir(world_path)) else {
-            return;
-        };
-        let mut storage = self
-            .command_storage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(namespace) = file_name
-                .to_str()
-                .and_then(|name| name.strip_prefix(COMMAND_STORAGE_PREFIX))
-                .and_then(|name| name.strip_suffix(".dat"))
-            else {
-                continue;
-            };
-            let Some(mut data) = read_saved_data(
-                world_path,
-                &format!("{COMMAND_STORAGE_PREFIX}{namespace}.dat"),
-            ) else {
-                continue;
-            };
-            let Some(pumpkin_nbt::tag::NbtTag::Compound(contents)) =
-                data.child_tags.remove("contents")
-            else {
-                continue;
-            };
-            for (path, tag) in contents.child_tags {
-                if let pumpkin_nbt::tag::NbtTag::Compound(compound) = tag {
-                    storage.insert(format!("{namespace}:{path}"), compound);
-                }
-            }
-        }
-    }
-
-    /// Writes the scoreboard and command storage to `<world>/data/minecraft/`.
-    pub fn save_persistent_data(&self) -> Result<(), String> {
-        use pumpkin_world::world_info::data_files::write_saved_data;
-
-        let world_path = self.basic_config.get_world_path();
-        let data_version = self.level_info.load().data_version;
-
-        if let Some(world) = self.worlds.load().first() {
-            let data = world
-                .scoreboard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .to_saved_nbt();
-            write_saved_data(&world_path, SCOREBOARD_FILE, data_version, data)
-                .map_err(|e| format!("Failed to save {SCOREBOARD_FILE}: {e}"))?;
-        }
-
-        let data = self.scheduled_functions.to_saved_nbt(
-            self.tick_count.load(Ordering::Relaxed) as u64,
-            self.overworld_game_time(),
-        );
-        write_saved_data(&world_path, SCHEDULED_EVENTS_FILE, data_version, data)
-            .map_err(|e| format!("Failed to save {SCHEDULED_EVENTS_FILE}: {e}"))?;
-
-        for world in self.worlds.load().iter() {
-            let forced: Vec<i64> = world
-                .forced_chunks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .map(|pos| i64::from(pos.x as u32) | (i64::from(pos.y as u32) << 32))
-                .collect();
-            let mut data = pumpkin_nbt::compound::NbtCompound::new();
-            data.put("Forced", pumpkin_nbt::tag::NbtTag::LongArray(forced));
-            write_saved_data(
-                &world.level.level_folder.dim_folder,
-                FORCED_CHUNKS_FILE,
-                data_version,
-                data,
-            )
-            .map_err(|e| format!("Failed to save {FORCED_CHUNKS_FILE}: {e}"))?;
-        }
-
-        let mut namespaces: std::collections::HashMap<String, pumpkin_nbt::compound::NbtCompound> =
-            std::collections::HashMap::new();
-        {
-            let storage = self
-                .command_storage
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (id, compound) in storage.iter() {
-                let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
-                namespaces
-                    .entry(namespace.to_string())
-                    .or_default()
-                    .put_compound(path, compound.clone());
-            }
-        }
-        for (namespace, contents) in namespaces {
-            let mut data = pumpkin_nbt::compound::NbtCompound::new();
-            data.put_compound("contents", contents);
-            let file_name = format!("{COMMAND_STORAGE_PREFIX}{namespace}.dat");
-            write_saved_data(&world_path, &file_name, data_version, data)
-                .map_err(|e| format!("Failed to save {file_name}: {e}"))?;
-        }
-        Ok(())
     }
 
     /// Spawns a task associated with this server. All tasks spawned with this method are awaited
@@ -813,79 +546,28 @@ impl Server {
         self.tasks.spawn_on(task, &self.runtime)
     }
 
-    /// Returns whether the dimension is enabled in the server configuration.
-    #[must_use]
-    pub fn is_dimension_enabled(&self, dimension: &Dimension) -> bool {
-        match dimension.minecraft_name {
-            name if name == Dimension::THE_NETHER.minecraft_name => self.basic_config.allow_nether,
-            name if name == Dimension::THE_END.minecraft_name => self.basic_config.allow_end,
-            _ => true,
-        }
-    }
-
-    /// Returns the world for `dimension`, falling back to the first loaded world, or `None`
-    /// when no world is loaded.
-    #[must_use]
-    pub fn get_world_from_dimension(&self, dimension: &Dimension) -> Option<Arc<World>> {
+    pub fn get_world_from_dimension(&self, dimension: &Dimension) -> Arc<World> {
         let worlds = self.worlds.load();
         worlds
             .iter()
             .find(|w| w.dimension.minecraft_name == dimension.minecraft_name)
             .cloned()
             .or_else(|| worlds.first().cloned())
+            .unwrap_or_else(|| {
+                error!("No default world exists");
+                std::process::exit(1);
+            })
     }
 
-    /// Creates a world, or returns the overworld if its dimension is disabled.
     pub fn create_world(self: &Arc<Self>, name: String, dimension: Dimension) -> Arc<World> {
-        if !self.is_dimension_enabled(&dimension) {
-            warn!(
-                "Cannot create world '{name}': dimension {} is disabled",
-                dimension.minecraft_name
-            );
-            if let Some(overworld) = self.get_world_from_dimension(&Dimension::OVERWORLD) {
-                return overworld;
-            }
-        }
-
-        self.spawn_world(name, dimension, &WorldWeatherSettings::default(), None)
+        self.create_world_with_seed(name, dimension, None)
     }
 
-    /// Creates or loads a world with its own weather handling. An already loaded world of
-    /// that name and dimension is returned as it is.
-    pub fn create_world_with_weather(
+    pub fn create_world_with_seed(
         self: &Arc<Self>,
         name: String,
         dimension: Dimension,
-        weather: &WorldWeatherSettings,
-    ) -> Result<Arc<World>, String> {
-        if !self.is_dimension_enabled(&dimension) {
-            return Err(format!(
-                "dimension {} is disabled",
-                dimension.minecraft_name
-            ));
-        }
-        let profile = match &weather.profile {
-            Some(id) if weather.cycle == WeatherCycle::Shared => {
-                return Err(format!(
-                    "weather profile '{id}' needs an own or fixed weather cycle"
-                ));
-            }
-            Some(id) => Some(
-                self.weather_profiles
-                    .get(id)
-                    .ok_or_else(|| format!("unknown weather profile '{id}'"))?,
-            ),
-            None => None,
-        };
-        Ok(self.spawn_world(name, dimension, weather, profile))
-    }
-
-    fn spawn_world(
-        self: &Arc<Self>,
-        name: String,
-        dimension: Dimension,
-        weather: &WorldWeatherSettings,
-        profile: Option<Arc<WeatherProfile>>,
+        seed: Option<i64>,
     ) -> Arc<World> {
         {
             let worlds = self.worlds.load();
@@ -898,70 +580,75 @@ impl Server {
             }
         }
 
+        let has_sibling_dimension = self
+            .worlds
+            .load()
+            .iter()
+            .any(|w| w.get_world_name() == name);
         let world_path = self.basic_config.get_world_path().join(name);
         let registry = self.block_registry.clone();
         let l_info = self.level_info.clone();
         let weak = Arc::downgrade(self);
         let config = Arc::new(self.advanced_config.world.clone());
-        let seed = self.level_info.load().world_gen_settings.seed;
+        let level_info = self.level_info.load();
+        let existing_settings =
+            pumpkin_world::world_info::data_files::read_world_gen_settings(&world_path);
+        let seed = if let Some(custom_seed) = seed {
+            if let Some(settings) = existing_settings {
+                if settings.seed != custom_seed {
+                    warn!(
+                        "Ignoring conflicting custom seed {custom_seed} for world at {}; keeping persisted seed {}",
+                        world_path.display(),
+                        settings.seed
+                    );
+                }
+                settings.seed
+            } else if has_sibling_dimension
+                || std::fs::read_dir(&world_path).is_ok_and(|mut entries| entries.next().is_some())
+            {
+                warn!(
+                    "Ignoring custom seed {custom_seed} for existing world at {}; keeping server seed {}",
+                    world_path.display(),
+                    level_info.world_gen_settings.seed
+                );
+                level_info.world_gen_settings.seed
+            } else {
+                let mut settings = level_info.world_gen_settings.clone();
+                settings.seed = custom_seed;
+                if let Err(err) = pumpkin_world::world_info::data_files::write_world_gen_settings(
+                    &world_path,
+                    &settings,
+                    level_info.data_version,
+                ) {
+                    error!(
+                        "Failed to persist custom seed for world at {}: {err}",
+                        world_path.display()
+                    );
+                }
+                custom_seed
+            }
+        } else {
+            existing_settings.map_or(level_info.world_gen_settings.seed, |settings| settings.seed)
+        };
 
+        let dimension = self
+            .datapack_manager
+            .with_dimension_type_attributes(dimension);
         let level =
             pumpkin_world::dimension::into_level(dimension.clone(), &config, world_path, seed);
-        let data = match weather.cycle {
-            WeatherCycle::Shared => self.weather_data.clone(),
-            WeatherCycle::Own | WeatherCycle::Fixed { .. } => {
-                let saved = (weather.cycle == WeatherCycle::Own)
-                    .then(|| read_weather(&own_weather_folder(&level, &dimension)));
-                let mut data = saved
-                    .as_ref()
-                    .map_or_else(WeatherData::default, WeatherData::from_file);
-                if let Some(profile) = profile {
-                    data = data.with_profile(profile);
-                    if let Some(saved) = &saved {
-                        data.restore_phases(&saved.custom_phases);
-                    }
-                }
-                if let WeatherCycle::Fixed {
-                    raining,
-                    thundering,
-                } = weather.cycle
-                {
-                    data.set_parameters(0, 0, raining, thundering);
-                }
-                Arc::new(std::sync::Mutex::new(data))
-            }
-        };
-        let mut world: World = World::load(
-            level.clone(),
-            l_info,
-            dimension,
-            registry,
-            WeatherSetup {
-                data,
-                cycle: weather.cycle,
-                enabled: weather.enabled,
-            },
-            weak,
-        );
-        world.scoreboard = self.scoreboard.clone();
+        let world: World = World::load(level.clone(), l_info, dimension, registry, weak);
         let world = Arc::new(world);
         let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
         level.world_portal.store(Arc::new(Some(portal)));
+        world.attach_level_hooks();
         self.worlds.rcu(|worlds| {
             let mut new_worlds = (**worlds).clone();
             new_worlds.push(world.clone());
             new_worlds
         });
-        // Vanilla restores forced chunks in the ServerLevel constructor, so runtime worlds
-        // need this too, not just the worlds present at startup.
-        Self::restore_forced_chunks(&world);
-        let mut event =
+        let event =
             crate::plugin::api::events::world::world_init::WorldInitEvent::new(world.clone());
-        self.plugin_manager.fire_blocking(self, &mut event);
-        // Startup worlds fire both events, so a world created at runtime must too.
-        let mut load_event =
-            crate::plugin::api::events::world::world_load::WorldLoadEvent::new(world.clone());
-        self.plugin_manager.fire_blocking(self, &mut load_event);
+        self.plugin_manager.fire_blocking(self, event);
         world
     }
 
@@ -998,123 +685,24 @@ impl Server {
         Ok(())
     }
 
-    /// Copies the overworld clock into the level data so `level.dat` keeps the
-    /// game time and time of day across restarts, like vanilla.
-    fn sync_level_time(&self) {
-        let Some((day_time, game_time, partial_tick, rate, paused)) = self
-            .worlds
-            .load()
-            .iter()
-            .find(|world| world.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name)
-            .map(|world| {
-                let time = world
-                    .level_time
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (
-                    time.time_of_day,
-                    time.world_age,
-                    time.partial_tick,
-                    time.rate,
-                    time.paused,
-                )
-            })
-        else {
-            return;
-        };
-        self.level_info.rcu(|info| {
-            let mut info = (**info).clone();
-            info.day_time = day_time;
-            info.game_time = game_time;
-            info.clock_partial_tick = partial_tick;
-            info.clock_rate = rate;
-            info.clock_paused = paused;
-            info
-        });
-    }
-
-    /// Copies the overworld world border into the level data so `/worldborder`
-    /// changes survive a restart, like vanilla's level.dat border fields.
-    fn sync_level_border(&self) {
-        let Some(world) = self
-            .worlds
-            .load()
-            .iter()
-            .find(|world| world.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name)
-            .cloned()
-        else {
-            return;
-        };
-        let border = world
-            .worldborder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let center_x = border.center_x;
-        let center_z = border.center_z;
-        let size = border.current_diameter();
-        let lerp_target = border.new_diameter;
-        let lerp_time = border.remaining_ms();
-        let warning_blocks = f64::from(border.warning_blocks);
-        let warning_time = f64::from(border.warning_time);
-        let damage_per_block = f64::from(border.damage_per_block);
-        let safe_zone = f64::from(border.buffer);
-        drop(border);
-        self.level_info.rcu(|info| {
-            let mut info = (**info).clone();
-            info.border_center_x = center_x;
-            info.border_center_z = center_z;
-            info.border_size = size;
-            info.border_size_lerp_target = lerp_target;
-            info.border_size_lerp_time = lerp_time;
-            info.border_warning_blocks = warning_blocks;
-            info.border_warning_time = warning_time;
-            info.border_damage_per_block = damage_per_block;
-            info.border_safe_zone = safe_zone;
-            info
-        });
-    }
-
-    /// The level data with the weather and clock, which only the world keeps.
-    fn level_data_to_save(&self) -> LevelData {
-        self.sync_level_time();
-        self.sync_level_border();
-        let mut level_data = (**self.level_info.load()).clone();
-        self.weather_data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .store_in(&mut level_data);
-        level_data
-    }
-
     pub fn save_world_info(&self) -> Result<(), WorldInfoError> {
-        let level_data = self.level_data_to_save();
+        let level_data = self.level_info.load();
         self.world_info_writer
             .write_world_info(&level_data, &self.basic_config.get_world_path())
     }
 
-    pub fn reload_datapacks(self: &Arc<Self>) -> Result<(), String> {
+    pub fn reload_datapacks(&self, server: &Arc<Self>) {
         let enabled_packs = self.level_info.load().data_packs.enabled.clone();
         let world_path = self.basic_config.get_world_path();
-        let result =
-            self.datapack_manager
-                .load_all(&world_path, &enabled_packs, &self.recipe_manager);
-        if let Err(err) = &result {
-            error!("Failed to reload datapacks: {err}");
-        }
+        self.datapack_manager
+            .load_all(&world_path, &enabled_packs, &self.recipe_manager);
 
-        // Vanilla runs `#minecraft:load` inside the reload itself. `/reload` and `/datapack`
-        // do not tick, so run it now, when the enabled pack set is already in effect.
-        if let Some(source) = crate::command::CommandSender::Console.into_source(self) {
-            let _ = self.datapack_manager.execute_function(
-                self,
-                &source.with_silent(),
-                "#minecraft:load",
-            );
-        }
+        let source = crate::command::CommandSender::Console.into_source(server);
+        let _ = self
+            .datapack_manager
+            .execute_function(server, &source, "#minecraft:load");
 
         let dynamic_recipes = self.recipe_manager.get_dynamic_recipes_internal();
-        // The stonecutter list only depends on the client version, so build it once per version.
-        let mut stonecutter_packets = std::collections::BTreeMap::new();
         for player in self.get_all_players() {
             if let crate::net::ClientPlatform::Java(java_client) = player.client.as_ref() {
                 let add_packet = pumpkin_protocol::java::client::play::CRecipeBookAdd::new(
@@ -1124,16 +712,8 @@ impl Server {
                 if let Ok(data) = java_client.serialize_packet(&add_packet) {
                     java_client.try_enqueue_packet(data);
                 }
-                if let Some(data) = stonecutter_packets
-                    .entry(java_client.version.load())
-                    .or_insert_with(|| java_client.stonecutter_recipes_packet(&dynamic_recipes))
-                    .clone()
-                {
-                    java_client.try_enqueue_packet(data);
-                }
             }
         }
-        result
     }
 
     #[must_use]
@@ -1148,29 +728,25 @@ impl Server {
 
     #[must_use]
     pub fn get_enabled_features(&self) -> Vec<&'static str> {
-        self.datapack_manager.get_enabled_features(self)
+        DatapackManager::get_enabled_features(self)
     }
 
     #[must_use]
     pub fn is_feature_enabled(&self, feature: &str) -> bool {
-        self.datapack_manager.is_feature_enabled(self, feature)
+        DatapackManager::is_feature_enabled(self, feature)
     }
 
     pub async fn save_all(&self) -> Result<(), String> {
         self.management_hub.broadcast_server_saving();
 
-        // Vanilla `saveEverything` keeps going after a failed step so one bad file does not
-        // skip the world saves; the failures are reported together at the end.
-        let mut errors: Vec<String> = Vec::new();
-
         if let Err(err) = self.save_world_info() {
             error!("Failed to save world info: {err}");
-            errors.push(format!("Failed to save world info: {err}"));
+            return Err(format!("Failed to save world info: {err}"));
         }
 
         if let Err(err) = self.player_data_storage.save_all_players(self) {
             error!("Failed to save player data: {err}");
-            errors.push(format!("Failed to save player data: {err}"));
+            return Err(format!("Failed to save player data: {err}"));
         }
 
         if let Err(err) = self
@@ -1179,12 +755,7 @@ impl Server {
             .await
         {
             error!("Failed to save player advancements: {err}");
-            errors.push(format!("Failed to save player advancements: {err}"));
-        }
-
-        if let Err(err) = self.save_persistent_data() {
-            error!("{err}");
-            errors.push(err);
+            return Err(format!("Failed to save player advancements: {err}"));
         }
 
         for world in self.worlds.load().iter() {
@@ -1193,37 +764,7 @@ impl Server {
 
         self.management_hub.broadcast_server_saved();
 
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
-        }
-    }
-
-    /// Discards placement from a disabled dimension before falling back to world spawn.
-    fn saved_login_world(&self, data: &mut NbtCompound) -> Option<Arc<World>> {
-        let key = data.get_string("Dimension")?;
-        let Some(dimension) = Dimension::from_name(key) else {
-            warn!("Invalid dimension key in player data: {key}");
-            return None;
-        };
-        if self.is_dimension_enabled(dimension) {
-            return self.get_world_from_dimension(dimension);
-        }
-
-        for tag in [
-            "Pos",
-            "Rotation",
-            "Motion",
-            "OnGround",
-            "fall_distance",
-            "FallDistance",
-            "RootVehicle",
-            "SleepTimer",
-        ] {
-            data.child_tags.remove(tag);
-        }
-        None
+        Ok(())
     }
 
     /// Adds a new player to the server.
@@ -1232,10 +773,10 @@ impl Server {
     ///
     /// 1. Generates a new entity ID for the player.
     /// 2. Determines the player's gamemode (defaulting to Survival if not specified in configuration).
-    /// 3. Selects the world for the player: the saved dimension when enabled, else the first world.
+    /// 3. **(TODO: Select default from config)** Selects the world for the player (currently uses the first world).
     /// 4. Creates a new `Player` instance using the provided information.
     /// 5. Adds the player to the chosen world.
-    /// 6. Updates server listing: the online count always, the sample only when the client allows listing.
+    /// 6. **(TODO: Config if we want increase online)** Optionally updates server listing information based on the player's configuration.
     ///
     /// # Arguments
     ///
@@ -1256,48 +797,32 @@ impl Server {
         id: &uuid::Uuid,
     ) -> Option<(Arc<World>, Option<pumpkin_nbt::compound::NbtCompound>)> {
         let first_world = self.worlds.load().first().cloned()?;
-        let Ok(Some(mut data)) = self.player_data_storage.load_data(id) else {
+        let Ok(Some(data)) = self.player_data_storage.load_data(id) else {
             return Some((first_world, None));
         };
-        let world = self.saved_login_world(&mut data).unwrap_or(first_world);
-        Some((world, Some(data)))
+        let Some(dimension_key) = data.get_string("Dimension") else {
+            return Some((first_world, Some(data)));
+        };
+        let Some(dimension) = Dimension::from_name(dimension_key) else {
+            warn!("Invalid dimension key in player data: {dimension_key}");
+            return Some((first_world, Some(data)));
+        };
+        Some((self.get_world_from_dimension(dimension), Some(data)))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the join sequence is kept in one ordered pass"
-    )]
-    pub async fn add_player(
+    pub fn add_player(
         self: &Arc<Self>,
         client: Arc<ClientPlatform>,
         profile: GameProfile,
         config: Option<PlayerConfig>,
     ) -> Option<(Arc<Player>, Arc<World>)> {
-        // The login handlers check this too, but long before the insertion
-        // and not on every path (proxies, no encryption, Bedrock).
-        {
-            let _join_guard = self
-                .player_join_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(reason) = self.join_rejection(&client, &profile) {
-                client.try_kick(DisconnectReason::Kicked, &reason);
-                return None;
-            }
-        }
-
-        let default_gamemode = self
+        let gamemode = self
             .defaultgamemode
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .gamemode;
-        let force_gamemode = self.basic_config.force_gamemode;
-        let (world, nbt) = self.load_player_world(&profile.id)?;
 
-        // Vanilla ServerPlayer.load: saved `playerGameType`, else the forced
-        // game type, else the level default. read_nbt restores the saved value
-        // too, so pass it in up front to avoid a transient default gamemode.
-        let gamemode = join_gamemode(default_gamemode, force_gamemode, nbt.as_ref());
+        let (world, nbt) = self.load_player_world(&profile.id)?;
 
         let mut player = Player::new(
             client,
@@ -1305,51 +830,31 @@ impl Server {
             config.clone().unwrap_or_default(),
             &world,
             gamemode,
-        )?;
+        );
 
         if let Some(mut nbt_data) = nbt {
-            if force_gamemode {
-                // getForcedGameType() wins on join; let read_nbt apply the
-                // forced mode's abilities instead of the saved mode's.
-                nbt_data.put_int("playerGameType", gamemode as i32);
-            }
             player.read_nbt(&mut nbt_data);
-            // Vanilla persists HasPlayedBefore. Only infer it from Pos for
-            // older Bedrock saves that predate the tag.
-            if infer_played_before(&nbt_data) {
-                player.has_played_before.store(true, Ordering::Relaxed);
-            }
-            // A save whose dimension is disabled loses its Pos (saved_login_world), so
-            // the join must place it at world spawn, not at the default entity position.
-            if !has_saved_position(&nbt_data) {
-                player.has_played_before.store(false, Ordering::Relaxed);
-            }
+            // The data file itself proves this is a returning player. Older Bedrock
+            // sessions could persist HasPlayedBefore as false and mask a valid Pos.
+            player.has_played_before.store(true, Ordering::Relaxed);
         }
 
         // Wrap in Arc after data is loaded
         let player = Arc::new(player);
         // Joining already sends play packets, which must reach `PacketSentEvent` for translation.
-        player.client.set_player(&player);
-        // Only Bedrock viewers see this skin, and the join must not wait for the download.
-        if self.advanced_config.networking.bedrock.enabled {
-            let weak_player = Arc::downgrade(&player);
-            let properties = player.gameprofile.properties.load_full();
-            let auth_config = self.advanced_config.networking.java.authentication.clone();
-            self.spawn_task(async move {
-                if let Some(mut skin) = Player::fetch_skin(&properties, &auth_config).await
-                    && let Some(player) = weak_player.upgrade()
-                {
-                    if skin.skin_id == "Standard_Custom" {
-                        let skin_id = format!("pumpkin:{}", player.gameprofile.id);
-                        skin.skin_id.clone_from(&skin_id);
-                        skin.full_id = skin_id;
-                    }
-                    player.bedrock_skin.store(Arc::new(skin));
-                    // Bedrock players already online were sent this player with the fallback skin.
-                    player.world().update_java_player_skin_for_bedrock(&player);
+        player.client.set_player(player.clone());
+        let player_clone = player.clone();
+        self.spawn_task(async move {
+            let properties = player_clone.gameprofile.properties.load().clone();
+            if let Some(mut skin) = Player::fetch_skin(&properties).await {
+                if skin.skin_id == "Standard_Custom" {
+                    let skin_id = format!("pumpkin:{}", player_clone.gameprofile.id);
+                    skin.skin_id.clone_from(&skin_id);
+                    skin.full_id = skin_id;
                 }
-            });
-        }
+                player_clone.bedrock_skin.store(Arc::new(skin));
+            }
+        });
         {
             let mut advancements = player
                 .advancements
@@ -1361,137 +866,203 @@ impl Server {
             advancements.player = Arc::downgrade(&player);
         };
 
-        if self.check_login_admission(&player).await.is_none() {
-            player.client.clear_player();
-            return None;
-        }
-        player.screen_handler_sync_handler.store_player(
-            &(player.clone() as Arc<dyn pumpkin_inventory::screen_handler::InventoryPlayer>),
-        );
-        if !self.admit_player(&world, &player) {
-            player.kick(
-                DisconnectReason::Shutdown,
-                &TextComponent::translate(
-                    pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_SERVER_SHUTDOWN,
-                    [],
-                ),
-            );
-            player.client.clear_player();
-            return None;
-        }
-        Some({
-            {
-                let mut user_cache = self
-                    .data
-                    .user_cache
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                user_cache.upsert(player.gameprofile.id, player.gameprofile.name.clone());
-            };
-
-            // Vanilla counts every player in the status response; only the
-            // sample lists players that allow server listing.
-            let allows_listing = config.is_some_and(|config| config.server_listing);
-            let listed = self
-                .listing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .add_player(&player, allows_listing);
-            player.listed_in_sample.store(listed, Ordering::Relaxed);
-
-            let player_dto = crate::net::management::dto::PlayerDto::new(
-                Some(player.gameprofile.id),
-                Some(player.gameprofile.name.clone()),
-            );
-            self.management_hub.broadcast_player_joined(&player_dto);
-            if self.telemetry_config.enabled {
-                self.telemetry_sessions.record_join(player.gameprofile.id);
-            }
-
-            (player, world)
-        })
+        self.admit_new_player(player, world, config)
     }
 
-    async fn check_login_admission(self: &Arc<Self>, player: &Arc<Player>) -> Option<()> {
-        let admission = player.login_admission.open();
-        let mut event = PlayerLoginEvent::new(
-            Arc::clone(player),
-            TextComponent::text("You have been kicked from the server"),
-        );
-        self.plugin_manager.fire(self, &mut event).await;
-        let deferred = admission.finish();
-        if event.cancelled {
-            drop(deferred);
-            player
-                .client
-                .kick(DisconnectReason::Kicked, event.kick_message)
-                .await;
-            return None;
-        }
-        if let Some(deferred) = deferred {
-            let wait = async {
-                tokio::select! {
-                    biased;
-                    () = self.stop_token.cancelled() => Err((DisconnectReason::Shutdown, TextComponent::text("Server stopped"))),
-                    verdict = deferred.verdict() => verdict.map_err(|message| (DisconnectReason::Kicked, message)),
+    fn admit_new_player(
+        self: &Arc<Self>,
+        player: Arc<Player>,
+        world: Arc<World>,
+        config: Option<PlayerConfig>,
+    ) -> Option<(Arc<Player>, Arc<World>)> {
+        send_cancellable_blocking! {{
+            self;
+            &mut PlayerLoginEvent::new(player.clone(), TextComponent::text("You have been kicked from the server"));
+            'after: {
+                player.screen_handler_sync_handler.store_player(player.clone());
+                if !self.admit_player(&world, &player) {
+                    player.kick(DisconnectReason::Shutdown, &TextComponent::text("Server stopped"));
+                    player.client.clear_player();
+                    return None;
                 }
-            };
-            let verdict = match player.client.as_ref() {
-                ClientPlatform::Java(client) => client.wait_for_login_admission(wait).await,
-                ClientPlatform::Bedrock(client) => tokio::select! {
-                    biased;
-                    () = client.await_close_interrupt() => None,
-                    verdict = wait => Some(verdict),
-                },
-            }?;
-            if let Err((reason, message)) = verdict {
-                player.client.kick(reason, message).await;
-                return None;
+                Some({
+                    if player.client.should_persist_player_data() {
+                        let mut user_cache = self
+                            .data
+                            .user_cache
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        user_cache.upsert(player.gameprofile.id, player.gameprofile.name.clone());
+                    }
+
+                    // TODO: Config if we want increase online
+                    if let Some(config) = config {
+                        // TODO: Config so we can also just ignore this hehe
+                        if config.server_listing {
+                            self.listing
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .add_player(&player);
+                        }
+                    }
+
+                    let player_dto = crate::net::management::dto::PlayerDto::new(
+                        Some(player.gameprofile.id),
+                        Some(player.gameprofile.name.clone()),
+                    );
+                    self.management_hub.broadcast_player_joined(&player_dto);
+                    if self.telemetry_config.enabled
+                        && !matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+                    {
+                        self.telemetry_sessions.record_join(player.gameprofile.id);
+                    }
+
+                    (player, world)
+                })
             }
-        }
-        if player.client.closed() {
-            return None;
-        }
-        Some(())
+
+            'cancelled: {
+                player.kick(DisconnectReason::Kicked, &event.kick_message);
+                player.client.clear_player();
+                None
+            }
+        }}
     }
 
-    /// Why `profile` can't join right now, if anything. Call with the join lock held.
-    fn join_rejection(
-        &self,
-        client: &ClientPlatform,
-        profile: &GameProfile,
-    ) -> Option<TextComponent> {
-        // Vanilla PlayerList#canBypassFullServerLogin applies the full-server kick only when
-        // the profile cannot bypass the player limit (an op with bypassesPlayerLimit set).
-        let bypasses_limit = {
-            let ops = self
-                .data
-                .operator_config
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            can_bypass_player_limit(&ops, &profile.id)
-        };
-        let max_players = match client {
-            ClientPlatform::Java(_) => self.advanced_config.networking.java.max_players,
-            ClientPlatform::Bedrock(_) => self.advanced_config.networking.bedrock.max_players,
-        };
-        if !bypasses_limit && max_players > 0 && self.get_player_count() >= max_players as usize {
-            return Some(TextComponent::translate_cross(
-                pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_SERVER_FULL,
-                pumpkin_data::translation::bedrock::DISCONNECTIONSCREEN_SERVERFULL,
-                [],
-            ));
+    /// Admits a simulated player whose profile and state are discarded on disconnect.
+    pub async fn spawn_simulated_player(
+        self: &Arc<Self>,
+        world: &Arc<World>,
+        name: &str,
+        position: Vector3<f64>,
+        gamemode: GameMode,
+    ) -> Result<Arc<SimulatedPlayer>, String> {
+        self.spawn_simulated_player_with_persistence(world, name, position, gamemode, false)
+            .await
+    }
+
+    /// Admits a simulated player with optional persistence.
+    ///
+    /// Persistent players use a stable UUID based on their name and restore saved data, subject
+    /// to the server's save settings. The supplied world and position are used on each spawn.
+    pub async fn spawn_simulated_player_with_persistence(
+        self: &Arc<Self>,
+        world: &Arc<World>,
+        name: &str,
+        position: Vector3<f64>,
+        gamemode: GameMode,
+        persistent: bool,
+    ) -> Result<Arc<SimulatedPlayer>, String> {
+        if name.is_empty() || name.len() > 16 || name.chars().any(char::is_control) {
+            return Err("Invalid simulated player name".to_string());
         }
-        if self.get_player_by_uuid(profile.id).is_some()
-            || self.get_player_by_name(&profile.name).is_some()
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
+            return Err("Invalid simulated player position".to_string());
+        }
+        if !self
+            .worlds
+            .load()
+            .iter()
+            .any(|candidate| Arc::ptr_eq(candidate, world))
         {
-            return Some(TextComponent::translate_cross(
-                pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
-                pumpkin_data::translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
-                [],
-            ));
+            return Err("Simulated player world is not loaded by this server".to_string());
         }
-        None
+        let id = if persistent {
+            uuid::Uuid::new_v3(
+                &uuid::Uuid::NAMESPACE_OID,
+                format!("pumpkin:simulated_player:{}", name.to_ascii_lowercase()).as_bytes(),
+            )
+        } else {
+            uuid::Uuid::new_v4()
+        };
+        let profile = GameProfile {
+            id,
+            name: name.to_string(),
+            properties: ArcSwap::new(Arc::new(Vec::new())),
+            profile_actions: None,
+        };
+        let config = PlayerConfig {
+            server_listing: false,
+            ..PlayerConfig::default()
+        };
+        let mut player = Player::new(
+            Arc::new(ClientPlatform::simulated_player(persistent)),
+            profile,
+            config.clone(),
+            world,
+            gamemode,
+        );
+        if persistent {
+            let server = self.clone();
+            player = self
+                .runtime
+                .spawn_blocking(move || {
+                    if let Ok(Some(mut data)) = server.player_data_storage.load_data(&id) {
+                        player.read_nbt(&mut data);
+                    }
+                    let mut advancements = player
+                        .advancements
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Err(error) = advancements.load() {
+                        warn!("Error loading player {id}: {error}");
+                    }
+                    drop(advancements);
+                    player
+                })
+                .await
+                .map_err(|error| format!("Failed to load simulated player: {error}"))?;
+        }
+        if self.get_player_by_name(name).is_some() {
+            return Err(format!("Player '{name}' is already online"));
+        }
+        let player = Arc::new(player);
+        player.tab_list_listed.store(false, Ordering::Relaxed);
+        player.living_entity.entity.set_pos(position);
+        player.has_played_before.store(true, Ordering::Relaxed);
+        player.on_screen_handler_opened(&player.player_screen_handler);
+        player
+            .advancements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .player = Arc::downgrade(&player);
+
+        let Some((player, world)) = self.admit_new_player(player, world.clone(), Some(config))
+        else {
+            return Err("Simulated player login was cancelled".to_string());
+        };
+        world.announce_player_join(&player, self).await;
+        Ok(Arc::new(SimulatedPlayer::new(player, Arc::downgrade(self))))
+    }
+
+    pub(crate) async fn disconnect_simulated_player(
+        self: &Arc<Self>,
+        player: &Arc<Player>,
+    ) -> Result<(), String> {
+        if !player
+            .world()
+            .get_player_by_uuid(player.gameprofile.id)
+            .is_some_and(|current| Arc::ptr_eq(&current, player))
+        {
+            return Ok(());
+        }
+        player.remove().await;
+        self.remove_player(player);
+        if !player.client.should_persist_player_data() {
+            return Ok(());
+        }
+
+        let save_player = player.clone();
+        let server = self.clone();
+        self.runtime
+            .spawn_blocking(move || server.player_data_storage.handle_player_leave(&save_player))
+            .await
+            .map_err(|error| format!("Failed to save simulated player: {error}"))?
+            .map_err(|error| format!("Failed to save simulated player data: {error}"))?;
+        self.advancement_manager
+            .save_player(player)
+            .await
+            .map_err(|error| format!("Failed to save simulated player advancements: {error}"))
     }
 
     pub fn remove_player(&self, player: &Player) {
@@ -1509,10 +1080,11 @@ impl Server {
             pumpkin_data::statistic::CustomStatistic::LeaveGame as i32,
             1,
         );
+        // TODO: Config if we want decrease online
         self.listing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove_player(player, player.listed_in_sample.load(Ordering::Relaxed));
+            .remove_player(player);
     }
 
     /// Adds player to `world` unless shutdown already closed admission.
@@ -1524,26 +1096,12 @@ impl Server {
         !*closed && world.add_player(player).is_ok()
     }
 
-    /// Refuses all later joins. Returns once every join in progress is in a world, so the
-    /// shutdown kick pass sees every admitted player.
+    /// Refuses all later joins. Returns once every join in progress is in a world
     pub fn close_admission(&self) {
-        // Joining holds this lock from the admission check until the player is in a world,
-        // so waiting for it guarantees no join is between the check and the insertion.
-        let _join_guard = self
-            .player_join_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *self
             .admission_closed
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-    }
-    /// Whether the server has begun shutting down and closed admission.
-    pub fn is_shutting_down(&self) -> bool {
-        *self
-            .admission_closed
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Asks this server to stop: the ticker ends and a standalone server stops accepting
@@ -1553,22 +1111,21 @@ impl Server {
     }
 
     pub async fn shutdown(&self) {
-        self.close_admission();
         self.management_hub.broadcast_server_stopping();
+
+        server_test_manager::stop_game_tests(self);
+        self.game_test_driver.shutdown().await;
 
         self.tasks.close();
         debug!("Awaiting tasks for server");
         self.tasks.wait().await;
         debug!("Done awaiting tasks for server");
 
-        info!("Stopping worlds");
+        info!("Starting worlds");
         for world in self.worlds.load().iter() {
             world.shutdown().await;
         }
-        if let Err(err) = self.save_persistent_data() {
-            error!("{err}");
-        }
-        let level_data = self.level_data_to_save();
+        let level_data = self.level_info.load();
         // then lets save the world info
 
         if let Err(err) = self
@@ -1577,20 +1134,7 @@ impl Server {
         {
             error!("Failed to save level.dat: {err}");
         }
-        info!("Stopped worlds");
-        #[cfg(profiler)]
-        {
-            let counters = profiler::counters(self);
-            match tokio::task::spawn_blocking(move || {
-                pumpkin_profiler::PROFILER.shutdown(&counters)
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => error!("Failed to save profiler report on shutdown: {error}"),
-                Err(error) => error!("Profiler shutdown task failed: {error}"),
-            }
-        }
+        info!("Completed worlds");
     }
 
     /// Broadcasts a packet to all players in all worlds.
@@ -1629,20 +1173,26 @@ impl Server {
         }
     }
 
+    /// Broadcasts a message to all worlds.
+    ///
+    /// Returns the message and sender that plugins accepted, or [`None`] if a
+    /// plugin cancelled the broadcast through [`ServerBroadcastEvent`].
     pub fn broadcast_message(
         self: &Arc<Self>,
         message: &TextComponent,
         sender_name: &TextComponent,
         chat_type: u8,
         target_name: Option<&TextComponent>,
-    ) {
+    ) -> Option<(TextComponent, TextComponent)> {
         let mut event = ServerBroadcastEvent::new(message.clone(), sender_name.clone());
-        self.plugin_manager.fire_blocking(self, &mut event);
-        if !event.cancelled {
-            for world in self.worlds.load().iter() {
-                world.broadcast_message(&event.message, &event.sender, chat_type, target_name);
-            }
+        event = self.plugin_manager.fire_blocking(self, event);
+        if event.cancelled {
+            return None;
         }
+        for world in self.worlds.load().iter() {
+            world.broadcast_message(&event.message, &event.sender, chat_type, target_name);
+        }
+        Some((event.message, event.sender))
     }
 
     pub fn broadcast_chat_message(
@@ -1685,9 +1235,7 @@ impl Server {
     ///
     /// # Note
     ///
-    /// Mob spawn flags need no separate update here: every spawn query derives them
-    /// from the live difficulty (`World::should_spawn_monsters`), like vanilla's
-    /// `updateMobSpawningFlags`.
+    /// This function does not handle the actual mob spawn options update, which is a TODO item for future implementation.
     pub fn set_difficulty(&self, difficulty: Difficulty, force_update: bool) {
         let current_info = self.level_info.load();
         if current_info.difficulty_locked && !force_update {
@@ -1717,32 +1265,6 @@ impl Server {
         }
     }
 
-    /// Notifies clients about game rule changes that they mirror locally.
-    pub fn on_game_rule_changed(&self, rule: &GameRule, value: &GameRuleValue<i64, bool>) {
-        if *rule != GameRule::ImmediateRespawn {
-            return;
-        }
-
-        let GameRuleValue::Bool(immediate_respawn) = value else {
-            return;
-        };
-        // Vanilla's `IMMEDIATE_RESPAWN` event: 1 hides the client's death screen.
-        let packet = CGameEvent::new(
-            GameEvent::EnabledRespawnScreen,
-            if *immediate_respawn { 1.0 } else { 0.0 },
-        );
-        let players = self.get_all_players();
-        World::broadcast_java_clients(
-            &packet,
-            players.iter().filter_map(|player| {
-                player
-                    .client
-                    .java()
-                    .filter(|client| client.login_sent.load(Ordering::Relaxed))
-            }),
-        );
-    }
-
     /// Sets the difficulty lock status of the server and broadcasts the update to all players.
     pub fn set_difficulty_locked(&self, locked: bool) {
         let current_info = self.level_info.load();
@@ -1759,36 +1281,6 @@ impl Server {
                 },
             );
         }
-    }
-
-    /// Turns the whitelist on or off and returns the previous value. A change is saved to
-    /// `white_list` in `pumpkin.toml`, so it stays after a restart.
-    pub fn set_using_whitelist(&self, enabled: bool) -> bool {
-        // Set after a failed save, so the next call saves again even if the value is the same.
-        // Holding the lock also keeps the file in step with memory when two changes race.
-        static SAVE_PENDING: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-        let mut save_pending = SAVE_PENDING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let previous = self.white_list.swap(enabled, Ordering::Relaxed);
-        if previous != enabled || *save_pending {
-            let path = std::env::current_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                .join(PumpkinConfig::get_path());
-            *save_pending =
-                match pumpkin_config::edit::set_top_level_bool(&path, "white_list", enabled) {
-                    Ok(()) => false,
-                    Err(err) => {
-                        warn!(
-                            "Couldn't save white_list to {}. Reason: {err}",
-                            path.display()
-                        );
-                        true
-                    }
-                };
-        }
-        previous
     }
 
     /// Searches for a player by their username across all worlds.
@@ -1817,7 +1309,7 @@ impl Server {
 
         for world in self.worlds.load().iter() {
             for player in world.players.load().iter() {
-                if player.client.address().ip() == ip {
+                if player.client.remote_ip() == Some(ip) {
                     players.push(player.clone());
                 }
             }
@@ -1878,17 +1370,24 @@ impl Server {
         None
     }
 
-    /// Counts the total number of players across all worlds.
+    /// Counts connected players across all worlds, excluding simulated players.
     ///
-    /// This function iterates through each world and sums up the number of players currently connected to that world.
+    /// This function iterates through each world and counts connected network players.
     ///
     /// # Returns
     ///
-    /// The total number of players connected to the server.
+    /// The number of connected network players.
     pub fn get_player_count(&self) -> usize {
         let mut count = 0;
         for world in self.worlds.load().iter() {
-            count += world.players.load().len();
+            count += world
+                .players
+                .load()
+                .iter()
+                .filter(|player| {
+                    !matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+                })
+                .count();
         }
         count
     }
@@ -1897,7 +1396,14 @@ impl Server {
     pub fn has_n_players(&self, n: usize) -> bool {
         let mut count = 0;
         for world in self.worlds.load().iter() {
-            count += world.players.load().len();
+            count += world
+                .players
+                .load()
+                .iter()
+                .filter(|player| {
+                    !matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+                })
+                .count();
             if count >= n {
                 return true;
             }
@@ -1950,14 +1456,14 @@ impl Server {
         &self.listing
     }
 
-    async fn get_or_init_key_store(&self) -> Result<&Arc<KeyStore>, rsa::Error> {
+    async fn get_or_init_key_store(&self) -> &Arc<KeyStore> {
         self.key_store
-            .get_or_try_init(|| async {
+            .get_or_init(|| async {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.compute_pool.spawn(move || {
-                    let _ = tx.send(KeyStore::new().map(Arc::new));
+                    let _ = tx.send(Arc::new(KeyStore::new()));
                 });
-                rx.await.unwrap_or_else(|_| KeyStore::new().map(Arc::new))
+                rx.await.unwrap_or_else(|_| Arc::new(KeyStore::new()))
             })
             .await
     }
@@ -1966,23 +1472,16 @@ impl Server {
         &'a self,
         verification_token: &'a [u8; 4],
         should_authenticate: bool,
-    ) -> Result<CEncryptionRequest<'a>, rsa::Error> {
-        Ok(self.get_or_init_key_store().await?.encryption_request(
+    ) -> CEncryptionRequest<'a> {
+        self.get_or_init_key_store().await.encryption_request(
             "",
             verification_token,
             should_authenticate,
-        ))
+        )
     }
 
     pub async fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>, EncryptionError> {
-        let key_store = self
-            .get_or_init_key_store()
-            .await
-            .map_err(|err| {
-                error!("Failed to load encryption keys: {err}");
-                EncryptionError::FailedDecrypt
-            })?
-            .clone();
+        let key_store = self.get_or_init_key_store().await.clone();
         let data = data.to_vec();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.compute_pool.spawn(move || {
@@ -1991,10 +1490,10 @@ impl Server {
         rx.await.map_err(|_| EncryptionError::FailedDecrypt)?
     }
 
-    pub fn digest_secret(&self, secret: &[u8]) -> Result<String, rsa::Error> {
+    pub fn digest_secret(&self, secret: &[u8]) -> String {
         self.key_store.get().map_or_else(
-            || KeyStore::new().map(|key_store| key_store.get_digest(secret)),
-            |key_store| Ok(key_store.get_digest(secret)),
+            || KeyStore::new().get_digest(secret),
+            |key_store| key_store.get_digest(secret),
         )
     }
 
@@ -2027,16 +1526,7 @@ impl Server {
         self.simulation_pool.install(|| {
             // Do not flush mid-tick; `Flush` is `flushChannel`.
             let suspended = self.suspend_player_flushes();
-            // Paper runs the plugin scheduler/functions heartbeat every tick,
-            // outside `runsNormally()`, so loader `on_tick` keeps running while
-            // `/tick freeze` pauses world game logic. Datapack tick/load tags and
-            // `/schedule` stay gated: ServerFunctionManager.tick gates the tags and
-            // the per-level TimerQueue is ticked under ServerLevel.tick's `runs` flag.
-            self.plugin_manager.tick_loaders(self);
-            // Vanilla `tickChildren` is gated on `runsNormally()` alone: a sprint
-            // clears the freeze, so `is_sprinting()` would wrongly revive a world
-            // tick after `/tick freeze` is issued mid-sprint.
-            if self.tick_rate_manager.runs_normally() {
+            if self.tick_rate_manager.runs_game_elements() {
                 self.tick_worlds();
                 // Always run player and network ticking, even when game is frozen
             } else {
@@ -2060,7 +1550,7 @@ impl Server {
         let worlds = self.worlds.load();
 
         for world in worlds.iter() {
-            // Block updates are flushed once at tick end by `flush_pending_block_updates`.
+            world.flush_block_updates();
             world.flush_synced_block_events();
 
             let players = world.players.load();
@@ -2068,8 +1558,6 @@ impl Server {
                 player.process_inbound_packets();
             });
             players.par_iter().for_each(|player| {
-                #[cfg(profiler)]
-                let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::Players);
                 player.tick(self);
             });
         }
@@ -2077,29 +1565,18 @@ impl Server {
 
     /// Ticks the game logic for all worlds. This is the part that is affected by `/tick freeze`.
     pub fn tick_worlds(self: &Arc<Self>) {
-        #[cfg(profiler)]
-        let functions_profile =
-            pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::Functions);
-        let Some(source) = crate::command::CommandSender::Console.into_source(self) else {
-            return;
-        };
-        let source = source.with_silent();
-        // `#minecraft:load` runs from the tick, before the automatic tick functions.
-        if self.datapack_manager.take_load_pending() {
-            let _ = self
-                .datapack_manager
-                .execute_function(self, &source, "#minecraft:load");
-        }
+        let source = crate::command::CommandSender::Console
+            .into_source(self)
+            .with_silent();
         let _ = self
             .datapack_manager
             .execute_function(self, &source, "#minecraft:tick");
 
+        self.plugin_manager.tick_loaders(self);
         self.scheduled_functions.tick(
             self,
             self.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
         );
-        #[cfg(profiler)]
-        drop(functions_profile);
 
         self.sync_game_time();
 
@@ -2110,55 +1587,12 @@ impl Server {
 
         // Global tasks
         self.player_data_storage.tick(self);
-
-        // Entities, scoreboard and command storage follow the world autosave.
-        self.autosave_if_due(false);
-    }
-
-    /// Vanilla `MinecraftServer.autoSave`. Runs on the autosave tick cadence
-    /// during normal ticks and once when pause-when-empty begins, so a long
-    /// empty period cannot lose unsaved progress.
-    pub(crate) fn autosave_if_due(self: &Arc<Self>, force: bool) {
-        let worlds = self.worlds.load();
-        let Some(world) = worlds.first() else {
-            return;
-        };
-        if !world.level.save_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let autosave = world.level.autosave_ticks;
-        let tick = u64::try_from(self.tick_count.load(Ordering::Relaxed)).unwrap_or(0);
-        let due = autosave > 0 && tick > 0 && tick.is_multiple_of(autosave);
-        if !force && !due {
-            return;
-        }
-        for world in worlds.iter() {
-            let world = world.clone();
-            self.spawn_task(async move { world.autosave_entities().await });
-        }
-        let server = self.clone();
-        self.spawn_task(async move {
-            // level.dat holds the game time that scheduled_events.dat is relative to,
-            // so both are saved together; otherwise a crash restores an old time and
-            // pushes every scheduled function far into the future.
-            let result = tokio::task::spawn_blocking(move || {
-                if let Err(err) = server.save_world_info() {
-                    error!("Failed to save level.dat: {err}");
-                }
-                server.save_persistent_data()
-            })
-            .await;
-            if let Ok(Err(err)) = result {
-                error!("{err}");
-            }
-        });
     }
 
     /// Vanilla `tickChildren` "timeSync": every 20 ticks, also while frozen.
-    /// Sync before `tickTime()`. `tick_count` is advanced at the top of the tick
-    /// loop, so it already holds the current vanilla tick.
+    /// Sync before `tickTime()`. `tick_count + 1` is this vanilla tick.
     fn sync_game_time(&self) {
-        if self.tick_count.load(Ordering::Relaxed) % 20 == 0
+        if self.tick_count.load(Ordering::Relaxed).wrapping_add(1) % 20 == 0
             && let Some(overworld) =
                 self.worlds.load().iter().find(|world| {
                     world.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name
@@ -2170,10 +1604,7 @@ impl Server {
 
     /// Updates the tick time statistics with the duration of the last tick.
     pub fn update_tick_times(&self, tick_duration_nanos: i64) {
-        // `tick_count` is advanced at the top of the tick loop, so in-tick
-        // readers see the current vanilla tick. The ring write stays
-        // unconditional; a frozen tick reuses the last tick_count slot.
-        let tick_count = self.tick_count.load(Ordering::Relaxed);
+        let tick_count = self.tick_count.fetch_add(1, Ordering::Relaxed);
         let index = (tick_count % 100) as usize;
 
         let mut tick_times = self
@@ -2184,48 +1615,18 @@ impl Server {
         tick_times[index] = tick_duration_nanos;
         drop(tick_times);
 
-        // Mirror vanilla's parallel `tickTimes5s`/`tickTimes10s`/`tickTimes60s`
-        // rings; Paper derives its 1m/5m/15m TPS from the longer windows.
-        {
-            let mut ring = self
-                .tick_times_1m_nanos
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ring[(tick_count as usize) % TPS_SAMPLES_1M] = tick_duration_nanos;
-        };
-        {
-            let mut ring = self
-                .tick_times_5m_nanos
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ring[(tick_count as usize) % TPS_SAMPLES_5M] = tick_duration_nanos;
-        };
-        {
-            let mut ring = self
-                .tick_times_15m_nanos
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ring[(tick_count as usize) % TPS_SAMPLES_15M] = tick_duration_nanos;
-        };
-
         self.aggregated_tick_times_nanos
             .fetch_add(tick_duration_nanos - old_time, Ordering::Relaxed);
 
-        // Vanilla's `TICK_TIME` sample measures the raw wall-clock interval
-        // between consecutive ticks (FULL_TICK) via `currentTime - lastTickNanos`,
-        // not a synthetic `work.max(target)`.
-        let now = std::time::Instant::now();
-        let mut last_sample = self
-            .last_tick_sample_instant
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let full_tick_nanos = last_sample
-            .map(|previous| now.saturating_duration_since(previous).as_nanos() as i64)
-            .unwrap_or(0);
-        *last_sample = Some(now);
-        drop(last_sample);
+        let target_tick_nanos = self.tick_rate_manager.nanoseconds_per_tick();
+        let idle_nanos = target_tick_nanos.saturating_sub(tick_duration_nanos);
 
-        let sample_slice = tick_time_sample(full_tick_nanos, tick_duration_nanos);
+        let sample_slice = [
+            tick_duration_nanos.max(target_tick_nanos),
+            tick_duration_nanos,
+            0,
+            idle_nanos,
+        ];
         let packet = pumpkin_protocol::java::client::play::CDebugSample::new(
             &sample_slice,
             pumpkin_protocol::codec::var_int::VarInt(0),
@@ -2261,49 +1662,12 @@ impl Server {
     }
 
     /// Returns the Ticks Per Second (TPS).
-    ///
-    /// Tick time measures work only, without the idle wait before the next deadline, so the
-    /// rate from MSPT alone can exceed the target. The ticker never runs faster than the
-    /// target rate, so cap there.
     pub fn get_tps(&self) -> f64 {
         let mspt = self.get_mspt();
         if mspt <= 0.0 {
             return 0.0;
         }
-        let target = 1_000_000_000.0 / self.tick_rate_manager.nanoseconds_per_tick().max(1) as f64;
-        (1000.0 / mspt).min(target)
-    }
-
-    /// Rolling TPS over the last 1, 5 and 15 minutes, in Paper's `getTPS()` order.
-    pub fn get_recent_tps(&self) -> [f64; 3] {
-        [self.get_tps_1m(), self.get_tps_5m(), self.get_tps_15m()]
-    }
-
-    /// TPS averaged over the last minute of ticks.
-    pub fn get_tps_1m(&self) -> f64 {
-        ring_tps(
-            &self.tick_times_1m_nanos,
-            self.tick_count.load(Ordering::Relaxed),
-            self.tick_rate_manager.nanoseconds_per_tick(),
-        )
-    }
-
-    /// TPS averaged over the last five minutes of ticks.
-    pub fn get_tps_5m(&self) -> f64 {
-        ring_tps(
-            &self.tick_times_5m_nanos,
-            self.tick_count.load(Ordering::Relaxed),
-            self.tick_rate_manager.nanoseconds_per_tick(),
-        )
-    }
-
-    /// TPS averaged over the last fifteen minutes of ticks.
-    pub fn get_tps_15m(&self) -> f64 {
-        ring_tps(
-            &self.tick_times_15m_nanos,
-            self.tick_count.load(Ordering::Relaxed),
-            self.tick_rate_manager.nanoseconds_per_tick(),
-        )
+        1000.0 / mspt
     }
 
     /// Returns a copy of the last 100 tick times.
@@ -2315,262 +1679,40 @@ impl Server {
     }
 
     pub async fn register_service(self: &Arc<Self>, service_name: String) {
-        let mut service_event =
+        let service_event =
             crate::plugin::api::events::server::service_register::ServiceRegisterEvent::new(
                 service_name,
             );
-        self.plugin_manager.fire(self, &mut service_event).await;
+        self.plugin_manager.fire(self, service_event).await;
     }
 
     pub async fn unregister_service(self: &Arc<Self>, service_name: String) {
-        let mut service_event =
+        let service_event =
             crate::plugin::api::events::server::service_unregister::ServiceUnregisterEvent::new(
                 service_name,
             );
-        self.plugin_manager.fire(self, &mut service_event).await;
+        self.plugin_manager.fire(self, service_event).await;
     }
 
-    /// Fires `TabCompleteEvent`. Returns `false` when a plugin cancelled the suggestions.
-    #[must_use]
-    pub fn tab_complete(self: &Arc<Self>, buffer: String, completions: Vec<String>) -> bool {
-        let mut tab_event = crate::plugin::api::events::server::tab_complete::TabCompleteEvent::new(
+    pub async fn tab_complete(self: &Arc<Self>, buffer: String, completions: Vec<String>) {
+        let tab_event = crate::plugin::api::events::server::tab_complete::TabCompleteEvent::new(
             buffer,
             completions,
         );
-        self.plugin_manager.fire_blocking(self, &mut tab_event);
-        !tab_event.cancelled
+        self.plugin_manager.fire(self, tab_event).await;
     }
 
     pub async fn enable_plugin(self: &Arc<Self>, plugin_name: String) {
-        let mut enable_event =
+        let enable_event =
             crate::plugin::api::events::server::plugin_enable::PluginEnableEvent::new(plugin_name);
-        self.plugin_manager.fire(self, &mut enable_event).await;
+        self.plugin_manager.fire(self, enable_event).await;
     }
 
     pub async fn disable_plugin(self: &Arc<Self>, plugin_name: String) {
-        let mut disable_event =
+        let disable_event =
             crate::plugin::api::events::server::plugin_disable::PluginDisableEvent::new(
                 plugin_name,
             );
-        self.plugin_manager.fire(self, &mut disable_event).await;
-    }
-}
-
-/// Vanilla `ServerOpList#canBypassPlayerLimit`: the profile is listed in ops.json and that
-/// entry has `bypassesPlayerLimit` set. A missing field defaults to false, matching vanilla's
-/// ops.json parsing (`object.has("bypassesPlayerLimit") && getAsBoolean()`).
-fn can_bypass_player_limit(ops: &crate::data::op::OperatorConfig, uuid: &uuid::Uuid) -> bool {
-    ops.get_entry(uuid)
-        .is_some_and(|op| op.bypasses_player_limit)
-}
-
-/// Join gamemode selection mirroring `ServerPlayer.load` / `getForcedGameType`.
-fn join_gamemode(default: GameMode, forced: bool, nbt: Option<&NbtCompound>) -> GameMode {
-    if forced {
-        return default;
-    }
-    nbt.and_then(|nbt| {
-        nbt.get_int("playerGameType")
-            .or_else(|| nbt.get_byte("playerGameType").map(i32::from))
-    })
-    .and_then(|value| GameMode::try_from(value).ok())
-    .unwrap_or(default)
-}
-
-/// Only old Bedrock saves lack `HasPlayedBefore`; infer it from a saved Pos.
-fn infer_played_before(nbt: &NbtCompound) -> bool {
-    nbt.get_bool("HasPlayedBefore").is_none() && has_saved_position(nbt)
-}
-
-/// Whether the save still holds a usable `Pos`.
-fn has_saved_position(nbt: &NbtCompound) -> bool {
-    nbt.get_list("Pos").is_some_and(|pos| pos.len() >= 3)
-}
-
-/// TPS from a rolling tick-time ring. Paper's `TickData.getTPSAverage` returns the
-/// ideal rate until the window has samples, then `1e9 / average tick time`.
-fn ring_tps(ring: &std::sync::Mutex<Box<[i64]>>, tick_count: i32, target_nanos: i64) -> f64 {
-    let ideal = 1_000_000_000.0 / target_nanos.max(1) as f64;
-    let times = ring
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let samples = (tick_count as usize).min(times.len());
-    if samples == 0 {
-        return ideal;
-    }
-    let total: i64 = times[..samples].iter().sum();
-    if total <= 0 {
-        return ideal;
-    }
-    (1_000_000_000.0 / (total as f64 / samples as f64)).min(ideal)
-}
-
-/// Mirrors the vanilla `TICK_TIME` debug sample layout:
-/// `[FULL_TICK, TICK_SERVER_METHOD, SCHEDULED_TASKS, IDLE]`.
-/// Pumpkin does not track scheduled-task time separately, so it is always zero
-/// and IDLE is the remainder of the raw full tick after the tick work.
-const fn tick_time_sample(full_tick_nanos: i64, tick_method_nanos: i64) -> [i64; 4] {
-    let scheduled_tasks_nanos: i64 = 0;
-    let remainder = full_tick_nanos
-        .saturating_sub(tick_method_nanos)
-        .saturating_sub(scheduled_tasks_nanos);
-    let idle_nanos = if remainder < 0 { 0 } else { remainder };
-    [
-        full_tick_nanos,
-        tick_method_nanos,
-        scheduled_tasks_nanos,
-        idle_nanos,
-    ]
-}
-
-/// Whether MinecraftServer.tickCount advances for a tick. Vanilla increments it
-/// inside the `runsNormally()` branch of tickServer; a sprint clears the freeze
-/// so sprint ticks advance it too, while frozen (non-stepping) ticks do not.
-const fn advances_tick_count(runs_normally: bool, is_sprinting: bool) -> bool {
-    runs_normally || is_sprinting
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        advances_tick_count, can_bypass_player_limit, infer_played_before, join_gamemode, ring_tps,
-        tick_time_sample,
-    };
-    use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
-    use pumpkin_util::GameMode;
-
-    fn saved_gamemode(mode: GameMode) -> NbtCompound {
-        let mut nbt = NbtCompound::new();
-        nbt.put_int("playerGameType", mode as i32);
-        nbt
-    }
-
-    #[test]
-    fn tick_time_sample_mirrors_vanilla_dimensions() {
-        // Normal tick: FULL_TICK is the raw interval, IDLE is the remainder.
-        assert_eq!(
-            tick_time_sample(50_000_000, 15_000_000),
-            [50_000_000, 15_000_000, 0, 35_000_000]
-        );
-        // Overloaded tick: no idle, full tick equals the work time.
-        assert_eq!(
-            tick_time_sample(80_000_000, 80_000_000),
-            [80_000_000, 80_000_000, 0, 0]
-        );
-        // A work time larger than the measured interval cannot yield negative idle.
-        assert_eq!(tick_time_sample(10, 30), [10, 30, 0, 0]);
-    }
-
-    #[test]
-    fn ring_tps_uses_filled_samples_and_caps_at_target() {
-        const TARGET: i64 = 50_000_000; // 20 TPS
-        let ring = std::sync::Mutex::new(vec![0i64; 4].into_boxed_slice());
-        // No samples yet: like Paper, report the ideal rate.
-        assert_eq!(ring_tps(&ring, 0, TARGET), 20.0);
-        // Only filled samples count; trailing zero slots are ignored.
-        ring.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[0] = 50_000_000;
-        assert_eq!(ring_tps(&ring, 1, TARGET), 20.0);
-        ring.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[1] = 100_000_000;
-        assert!((ring_tps(&ring, 2, TARGET) - 13.333333333333334).abs() < 1e-9);
-        // A ring faster than the target is capped, as Paper's getTPS() does.
-        let fast = std::sync::Mutex::new(vec![10_000_000i64; 4].into_boxed_slice());
-        assert_eq!(ring_tps(&fast, 4, TARGET), 20.0);
-    }
-
-    #[test]
-    fn player_limit_bypass_requires_op_with_flag() {
-        use crate::data::op::OperatorConfig;
-        use pumpkin_config::op::Op;
-        use pumpkin_util::PermissionLvl;
-        use uuid::Uuid;
-
-        let uuid = Uuid::from_u128(1);
-        let mut config = OperatorConfig::default();
-
-        // Not an op: no bypass.
-        assert!(!can_bypass_player_limit(&config, &uuid));
-
-        // Op without bypassesPlayerLimit (vanilla ops.json default): no bypass.
-        config
-            .ops
-            .push(Op::new(uuid, "op".to_owned(), PermissionLvl::Four, false));
-        assert!(!can_bypass_player_limit(&config, &uuid));
-
-        // Op with the flag: bypass allowed.
-        config.ops[0].bypasses_player_limit = true;
-        assert!(can_bypass_player_limit(&config, &uuid));
-
-        // A different op with the flag does not grant this uuid a bypass.
-        config.ops.push(Op::new(
-            Uuid::from_u128(2),
-            "op2".to_owned(),
-            PermissionLvl::Four,
-            true,
-        ));
-        assert!(!can_bypass_player_limit(&config, &Uuid::from_u128(3)));
-    }
-
-    #[test]
-    fn join_gamemode_prefers_forced_then_saved_then_default() {
-        let nbt = saved_gamemode(GameMode::Adventure);
-        assert_eq!(
-            join_gamemode(GameMode::Survival, false, Some(&nbt)),
-            GameMode::Adventure
-        );
-        assert_eq!(
-            join_gamemode(GameMode::Survival, true, Some(&nbt)),
-            GameMode::Survival
-        );
-        assert_eq!(
-            join_gamemode(GameMode::Creative, false, None),
-            GameMode::Creative
-        );
-    }
-
-    #[test]
-    fn played_before_uses_tag_when_present() {
-        let mut nbt = NbtCompound::new();
-        nbt.put_bool("HasPlayedBefore", false);
-        nbt.put_list(
-            "Pos",
-            vec![
-                NbtTag::Double(1.0),
-                NbtTag::Double(2.0),
-                NbtTag::Double(3.0),
-            ],
-        );
-        assert!(!infer_played_before(&nbt));
-
-        nbt.put_bool("HasPlayedBefore", true);
-        assert!(!infer_played_before(&nbt));
-    }
-
-    #[test]
-    fn played_before_falls_back_to_pos_only_without_tag() {
-        let mut nbt = NbtCompound::new();
-        nbt.put_list(
-            "Pos",
-            vec![
-                NbtTag::Double(1.0),
-                NbtTag::Double(2.0),
-                NbtTag::Double(3.0),
-            ],
-        );
-        assert!(infer_played_before(&nbt));
-
-        nbt.put_list("Pos", vec![NbtTag::Double(1.0)]);
-        assert!(!infer_played_before(&nbt));
-    }
-
-    #[test]
-    fn tick_count_advances_only_when_game_runs() {
-        // Normal tick and step-forward both report runsNormally.
-        assert!(advances_tick_count(true, false));
-        // A sprint clears the freeze, so sprint ticks advance the count too.
-        assert!(advances_tick_count(false, true));
-        // Frozen and not sprinting: tick_count must stay put.
-        assert!(!advances_tick_count(false, false));
+        self.plugin_manager.fire(self, disable_event).await;
     }
 }

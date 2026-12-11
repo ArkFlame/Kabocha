@@ -49,9 +49,12 @@ fn toggle_door(player: &Player, world: &Arc<World>, block_pos: &BlockPos) {
     let mut other_door_props = DoorProperties::from_state_id(other_state_id);
     other_door_props.open = door_props.open;
 
-    if let Some(sound) = get_sound(block, door_props.open) {
-        world.play_block_sound_expect(player, sound, SoundCategory::Blocks, *block_pos);
-    }
+    world.play_block_sound_expect(
+        player,
+        get_sound(block, door_props.open),
+        SoundCategory::Blocks,
+        *block_pos,
+    );
 
     let game_event = if door_props.open {
         pumpkin_data::game_event::GameEvent::BlockOpen
@@ -73,19 +76,26 @@ fn toggle_door(player: &Player, world: &Arc<World>, block_pos: &BlockPos) {
 }
 
 fn can_open_door(block: &Block) -> bool {
-    block
-        .block_set_type
-        .is_some_and(|set_type| set_type.can_open_by_hand)
+    block != &Block::IRON_DOOR
 }
 
-fn get_sound(block: &Block, open: bool) -> Option<Sound> {
-    block.block_set_type.map(|set_type| {
-        if open {
-            set_type.door_open
+// Todo: The sounds should be from BlockSetType
+fn get_sound(block: &Block, open: bool) -> Sound {
+    if open {
+        if block.has_tag(&tag::Block::MINECRAFT_WOODEN_DOORS) {
+            Sound::BlockWoodenDoorOpen
+        } else if block == &Block::IRON_DOOR {
+            Sound::BlockIronDoorOpen
         } else {
-            set_type.door_close
+            Sound::BlockCopperDoorOpen
         }
-    })
+    } else if block.has_tag(&tag::Block::MINECRAFT_WOODEN_DOORS) {
+        Sound::BlockWoodenDoorClose
+    } else if block == &Block::IRON_DOOR {
+        Sound::BlockIronDoorClose
+    } else {
+        Sound::BlockCopperDoorClose
+    }
 }
 
 #[expect(clippy::pedantic)]
@@ -182,9 +192,7 @@ impl DoorBlock {
 
         let (other_block, other_state_id) = world.get_block_and_state_id(&other_pos);
 
-        if let Some(sound) = get_sound(block, open) {
-            world.play_block_sound(sound, SoundCategory::Blocks, *block_pos);
-        }
+        world.play_block_sound(get_sound(block, open), SoundCategory::Blocks, *block_pos);
 
         let game_event = if open {
             pumpkin_data::game_event::GameEvent::BlockOpen
@@ -305,6 +313,23 @@ impl BlockBehaviour for DoorBlock {
             || block_receives_redstone_power(args.world, &other_pos);
 
         if door_props.powered != powered {
+            let Some(powered) = crate::block::blocks::redstone::fire_block_redstone_event(
+                args.world,
+                *args.position,
+                block_state.id,
+                door_props.powered,
+                powered,
+            ) else {
+                return;
+            };
+            if door_props.powered == powered {
+                return;
+            }
+            if args.world.get_block_state_id(args.position) != block_state.id
+                || args.world.get_block_state_id(&other_pos) != other_state_id
+            {
+                return;
+            }
             let sound_half = if door_props.open {
                 DoubleBlockHalf::Lower
             } else {
@@ -321,10 +346,11 @@ impl BlockBehaviour for DoorBlock {
                 other_door_props.open = powered;
 
                 if door_props.half == sound_half {
-                    if let Some(sound) = get_sound(args.block, powered) {
-                        args.world
-                            .play_block_sound(sound, SoundCategory::Blocks, *args.position);
-                    }
+                    args.world.play_block_sound(
+                        get_sound(args.block, powered),
+                        SoundCategory::Blocks,
+                        *args.position,
+                    );
                     let game_event = if powered {
                         pumpkin_data::game_event::GameEvent::BlockOpen
                     } else {
@@ -392,7 +418,7 @@ impl BlockBehaviour for DoorBlock {
                 args.world.break_block(
                     &other_half_pos,
                     None,
-                    (args.flags & BlockFlags::SKIP_DROPS) | BlockFlags::NOTIFY_ALL,
+                    BlockFlags::SKIP_DROPS | BlockFlags::NOTIFY_ALL,
                 );
             }
         }
@@ -412,85 +438,4 @@ fn has_support(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
     world
         .get_block_state(&block_pos.down())
         .is_side_solid(BlockDirection::Up)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn door_break_upper_half_drops_door() {
-        use pumpkin_data::block_properties::DoubleBlockHalf;
-        use pumpkin_util::math::vector2::Vector2;
-        use pumpkin_world::chunk::ChunkData;
-
-        let folder = tempfile::tempdir().unwrap();
-        let world = crate::entity::ai::test_support::world(&folder);
-        world
-            .level
-            .loaded_chunks
-            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
-
-        let lower_pos = BlockPos::new(0, 64, 0);
-        let upper_pos = BlockPos::new(0, 65, 0);
-
-        let mut lower_props = DoorProperties::default(&Block::OAK_DOOR);
-        lower_props.half = DoubleBlockHalf::Lower;
-        world.set_block_state(
-            &lower_pos,
-            lower_props.to_state_id(&Block::OAK_DOOR),
-            BlockFlags::NOTIFY_ALL,
-        );
-
-        let mut upper_props = DoorProperties::default(&Block::OAK_DOOR);
-        upper_props.half = DoubleBlockHalf::Upper;
-        world.set_block_state(
-            &upper_pos,
-            upper_props.to_state_id(&Block::OAK_DOOR),
-            BlockFlags::NOTIFY_ALL,
-        );
-
-        assert_eq!(world.entities.load().len(), 0);
-        world.break_block(&upper_pos, None, BlockFlags::NOTIFY_ALL);
-        let entities = world.entities.load();
-        assert_eq!(entities.len(), 1);
-        let item_entity = entities[0].get_item_entity().expect("expected item entity");
-        assert_eq!(
-            item_entity.get_item_stack().lock().unwrap().item,
-            &pumpkin_data::item::Item::OAK_DOOR
-        );
-    }
-
-    #[test]
-    fn can_open_by_hand_comes_from_the_block_set_type() {
-        assert!(!can_open_door(&Block::IRON_DOOR));
-        assert!(can_open_door(&Block::OAK_DOOR));
-        assert!(can_open_door(&Block::CHERRY_DOOR));
-        assert!(can_open_door(&Block::BAMBOO_DOOR));
-        assert!(can_open_door(&Block::COPPER_DOOR));
-    }
-
-    #[test]
-    fn door_sound_comes_from_the_block_set_type() {
-        assert_eq!(
-            get_sound(&Block::OAK_DOOR, true),
-            Some(Sound::BlockWoodenDoorOpen)
-        );
-        assert_eq!(
-            get_sound(&Block::CHERRY_DOOR, false),
-            Some(Sound::BlockCherryWoodDoorClose)
-        );
-        assert_eq!(
-            get_sound(&Block::BAMBOO_DOOR, true),
-            Some(Sound::BlockBambooWoodDoorOpen)
-        );
-        assert_eq!(
-            get_sound(&Block::IRON_DOOR, false),
-            Some(Sound::BlockIronDoorClose)
-        );
-        assert_eq!(
-            get_sound(&Block::COPPER_DOOR, true),
-            Some(Sound::BlockCopperDoorOpen)
-        );
-    }
 }

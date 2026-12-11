@@ -1,88 +1,90 @@
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, AtomicI32, Ordering},
+};
 
+use crossbeam::atomic::AtomicCell;
 use pumpkin_data::damage::DamageType;
+use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::sound::Sound;
+use pumpkin_data::tracked_data;
+use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 
 use crate::entity::ai::behavior::hunting::{self, Hunt};
-use crate::entity::ai::control::flying_move_control::FlyingMoveControl;
+use crate::entity::ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag};
+use crate::entity::ai::control::move_control::Operation;
+use crate::entity::ai::control::{Control, MoveControlTrait};
 use crate::entity::ai::target_match::TargetMatch;
-use crate::entity::mob::raider;
+use crate::entity::ai::target_predicate::TargetPredicate;
+use crate::entity::living::LivingEntity;
+use crate::entity::mob::{
+    Mob, MobEntity, equipment, raider,
+    spawn::{EntitySpawnReason, SpawnGroupData},
+};
 use crate::entity::projectile::owner::EntityReference;
 use crate::entity::{
     Entity, EntityBase,
-    ai::goal::{Controls, Goal, look_at_entity::LookAtEntityGoal, to_goal_ticks},
-    mob::{Mob, MobEntity},
+    ai::goal::{
+        Controls, Goal, look_at_entity::LookAtEntityGoal, swim::SwimGoal, to_goal_ticks,
+        track_target::TrackTargetGoal,
+    },
 };
+use crate::plugin::api::events::entity::entity_target::TargetReason;
+use crate::world::World;
 
-/// Vanilla `VexMoveControl` turn rate.
-const VEX_MAX_TURN: i32 = 20;
-/// Vanilla `reducedTickDelay(7)` for both the charge and the random move roll.
-const VEX_ROLL_TICKS: i32 = 7;
-/// Vanilla `VexRandomMoveGoal` tries three blocks per pick.
-const VEX_RANDOM_MOVE_ATTEMPTS: usize = 3;
-const VEX_RANDOM_MOVE_SPEED: f64 = 0.25;
-const VEX_CHARGE_SPEED: f64 = 1.0;
-/// Squared distance under which a charging vex keeps steering at the target.
-const VEX_CHARGE_STEER_DISTANCE_SQ: f64 = 9.0;
-/// Squared distance over which a vex starts a charge.
-const VEX_CHARGE_START_DISTANCE_SQ: f64 = 4.0;
-/// Vanilla `Vex.tick` starves the vex once per this many ticks at the end of its life.
-const VEX_STARVE_INTERVAL_TICKS: i32 = 20;
-/// Vanilla `Evoker.SummonVex` lifetime: `20 * (30 + nextInt(90))` ticks.
-const VEX_SUMMON_LIFE_BASE_SECONDS: i32 = 30;
-pub(crate) const VEX_SUMMON_LIFE_JITTER_SECONDS: i32 = 90;
-
-/// Limited life for an evoker-summoned vex, given a roll in `0..VEX_SUMMON_LIFE_JITTER_SECONDS`.
-#[must_use]
-pub fn summoned_vex_life_ticks(roll: i32) -> i32 {
-    20 * (VEX_SUMMON_LIFE_BASE_SECONDS + roll.clamp(0, VEX_SUMMON_LIFE_JITTER_SECONDS - 1))
-}
+const FLAG_IS_CHARGING: u8 = 1;
+const TICKS_PER_FLAP: i32 = 4;
 
 const VEX_HUNTS: &[Hunt] = &[Hunt::new(3, TargetMatch::Type(&EntityType::PLAYER), true)];
 
 pub struct VexEntity {
     pub mob_entity: MobEntity,
-    /// Vanilla `Vex.limitedLifeTicks`, `None` when the vex has no limited life.
-    limited_life_ticks: Mutex<Option<i32>>,
-    /// Vanilla `Vex.owner`: the summoner whose target this vex copies.
-    owner: Mutex<EntityReference>,
+    is_charging: AtomicBool,
+    bound_origin: AtomicCell<Option<BlockPos>>,
+    has_limited_life: AtomicBool,
+    limited_life_ticks: AtomicI32,
+    owner: EntityReference,
 }
 
 impl VexEntity {
+    #[must_use]
     pub fn new(entity: Entity) -> Arc<Self> {
+        entity.set_has_no_gravity(true);
+
         let mob_entity = MobEntity::new(entity);
-        *mob_entity
-            .move_control
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            Box::new(FlyingMoveControl::new(VEX_MAX_TURN, true));
         let vex = Self {
             mob_entity,
-            limited_life_ticks: Mutex::new(None),
-            owner: Mutex::new(EntityReference::none()),
+            is_charging: AtomicBool::new(false),
+            bound_origin: AtomicCell::new(None),
+            has_limited_life: AtomicBool::new(false),
+            limited_life_ticks: AtomicI32::new(0),
+            owner: EntityReference::none(),
         };
         let mob_arc = Arc::new(vex);
         let vex_weak = Arc::downgrade(&mob_arc);
         let mob_weak: Weak<dyn Mob> = {
-            let mob_arc: Arc<dyn Mob> = mob_arc.clone();
-            Arc::downgrade(&mob_arc)
+            let mob_dyn: Arc<dyn Mob> = mob_arc.clone();
+            Arc::downgrade(&mob_dyn)
         };
 
-        // Vanilla `Vex.tick` calls `setNoGravity(true)` on every tick and the vex never walks.
-        mob_arc
+        *mob_arc
             .mob_entity
-            .living_entity
-            .entity
-            .set_has_no_gravity(true);
+            .move_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Box::new(VexMoveControl::new());
 
         {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
 
-            goal_selector.add_goal(4, Box::new(VexChargeAttackGoal::default()));
-            goal_selector.add_goal(8, Box::new(VexRandomMoveGoal));
-            // Vanilla `LookAtPlayerGoal(this, Player.class, 3.0F, 1.0F)`.
+            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
+            goal_selector.add_goal(4, Box::new(VexChargeAttackGoal(vex_weak.clone())));
+            goal_selector.add_goal(8, Box::new(VexRandomMoveGoal(vex_weak.clone())));
             goal_selector.add_goal(
                 9,
                 Box::new(LookAtEntityGoal::new(
@@ -93,7 +95,6 @@ impl VexEntity {
                     false,
                 )),
             );
-            // Vanilla `LookAtPlayerGoal(this, Mob.class, 8.0F)`.
             goal_selector.add_goal(
                 10,
                 Box::new(LookAtEntityGoal::matching(
@@ -107,35 +108,48 @@ impl VexEntity {
 
             let target_selector = &mob_arc.mob_entity.target_selector;
             target_selector.add_goal(1, raider::revenge_goal());
-            // Vanilla `VexCopyOwnerTargetGoal(this)` at 2.
-            target_selector.add_goal(2, Box::new(VexCopyOwnerTargetGoal { vex: vex_weak }));
+            target_selector.add_goal(2, Box::new(VexCopyOwnerTargetGoal::new(vex_weak)));
             hunting::apply(target_selector, &mob_arc.mob_entity, VEX_HUNTS);
         };
 
         mob_arc
     }
 
-    /// Vanilla `Vex.setLimitedLife`: the vex starves once `ticks` run out.
+    #[must_use]
+    pub fn is_charging(&self) -> bool {
+        self.is_charging.load(Ordering::Relaxed)
+    }
+
+    pub fn set_charging(&self, charging: bool) {
+        self.is_charging.store(charging, Ordering::Relaxed);
+        let flags = if charging { FLAG_IS_CHARGING } else { 0 };
+        self.mob_entity
+            .living_entity
+            .entity
+            .set_synced_data(tracked_data::vex::DATA_FLAGS_ID, flags as i8);
+    }
+
+    #[must_use]
+    pub fn bound_origin(&self) -> Option<BlockPos> {
+        self.bound_origin.load()
+    }
+
+    pub fn set_bound_origin(&self, pos: BlockPos) {
+        self.bound_origin.store(Some(pos));
+    }
+
     pub fn set_limited_life(&self, ticks: i32) {
-        *self
-            .limited_life_ticks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(ticks);
+        self.has_limited_life.store(true, Ordering::Relaxed);
+        self.limited_life_ticks.store(ticks, Ordering::Relaxed);
     }
 
-    /// Vanilla `Vex.setOwner`: the summoner whose target this vex copies.
+    #[must_use]
+    pub const fn owner(&self) -> &EntityReference {
+        &self.owner
+    }
+
     pub fn set_owner(&self, owner: &Entity) {
-        *self.owner.lock().unwrap_or_else(PoisonError::into_inner) =
-            EntityReference::new(Some(owner));
-    }
-
-    /// Resolve the owner through its UUID, like vanilla `EntityReference.get`.
-    fn owner(&self) -> Option<Arc<dyn EntityBase>> {
-        let world = self.mob_entity.living_entity.entity.world.load();
-        self.owner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&world)
+        self.owner.set_uuid(Some(owner.entity_uuid));
     }
 }
 
@@ -144,127 +158,293 @@ impl Mob for VexEntity {
         &self.mob_entity
     }
 
+    fn get_ambient_sound(&self) -> Option<Sound> {
+        Some(Sound::EntityVexAmbient)
+    }
+
+    fn get_light_level_dependent_magic_value(&self) -> f32 {
+        1.0
+    }
+
+    fn finalize_spawn(
+        &self,
+        world: &Arc<World>,
+        _reason: EntitySpawnReason,
+        group_data: Option<SpawnGroupData>,
+    ) -> Option<SpawnGroupData> {
+        let difficulty = equipment::RegionalDifficulty::at(world, self.get_entity().pos.load());
+        self.populate_default_equipment_slots(world, &difficulty);
+        self.populate_default_equipment_enchantments(&difficulty);
+        self.default_finalize_spawn(world, group_data)
+    }
+
+    fn populate_default_equipment_slots(
+        &self,
+        _world: &Arc<World>,
+        _difficulty: &equipment::RegionalDifficulty,
+    ) {
+        self.mob_entity.set_item_slot(
+            &EquipmentSlot::MAIN_HAND,
+            ItemStack::new(1, &Item::IRON_SWORD),
+        );
+        self.mob_entity
+            .set_drop_chance(&EquipmentSlot::MAIN_HAND, 0.0);
+    }
+
+    fn mob_init_data_tracker(&self) {
+        self.set_charging(self.is_charging.load(Ordering::Relaxed));
+    }
+
+    fn mob_is_flapping(&self) -> bool {
+        self.mob_entity
+            .living_entity
+            .entity
+            .tick_count
+            .load(Ordering::Relaxed)
+            % TICKS_PER_FLAP
+            == 0
+    }
+
+    fn mob_is_affected_by_blocks(&self) -> bool {
+        !self.mob_entity.living_entity.entity.is_removed()
+    }
+
     fn mob_tick(&self, caller: &dyn EntityBase) {
-        let starve = {
-            let mut life = self
-                .limited_life_ticks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            life.as_mut().is_some_and(|remaining| {
-                *remaining -= 1;
-                if *remaining <= 0 {
-                    *remaining = VEX_STARVE_INTERVAL_TICKS;
-                    true
-                } else {
-                    false
-                }
-            })
-        };
-        if starve {
+        let entity = &self.mob_entity.living_entity.entity;
+        entity.no_physics.store(true, Ordering::Relaxed);
+
+        if self.has_limited_life.load(Ordering::Relaxed)
+            && self.limited_life_ticks.fetch_sub(1, Ordering::Relaxed) <= 1
+        {
+            self.limited_life_ticks.store(20, Ordering::Relaxed);
             self.mob_entity
                 .living_entity
                 .damage(caller, 1.0, DamageType::STARVE);
         }
     }
-}
 
-fn move_to(mob: &dyn Mob, pos: Vector3<f64>, speed: f64) {
-    mob.get_mob_entity()
-        .steered()
-        .move_control()
-        .set_wanted_position(pos.x, pos.y, pos.z, speed);
-}
-
-/// Vanilla `Vex.VexChargeAttackGoal`: swoop at the target's eyes, hit it on contact.
-#[derive(Default)]
-struct VexChargeAttackGoal {
-    charging: bool,
-}
-
-impl Goal for VexChargeAttackGoal {
-    fn can_start(&mut self, mob: &dyn Mob) -> bool {
-        let mob_entity = mob.get_mob_entity();
-        let Some(target) = mob_entity.get_target() else {
-            return false;
-        };
-        if mob_entity.steered().move_control().has_wanted()
-            || mob
-                .get_random()
-                .random_range(0..to_goal_ticks(VEX_ROLL_TICKS).max(1))
-                != 0
-        {
-            return false;
+    fn post_tick(&self) {
+        let entity = &self.mob_entity.living_entity.entity;
+        entity.no_physics.store(false, Ordering::Relaxed);
+        if !entity.has_no_gravity() {
+            entity.set_has_no_gravity(true);
         }
-        let mob_pos = mob_entity.living_entity.entity.pos.load();
-        let target_pos = target.get_entity().pos.load();
-        mob_pos.squared_distance_to_vec(&target_pos) > VEX_CHARGE_START_DISTANCE_SQ
     }
 
-    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        let mob_entity = mob.get_mob_entity();
-        self.charging
-            && mob_entity.steered().move_control().has_wanted()
-            && mob_entity
-                .get_target()
-                .is_some_and(|target| target.get_entity().is_alive())
+    fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
+        if let Some(bound) = self.bound_origin.load() {
+            nbt.put("bound_pos", block_pos_to_tag(bound));
+        }
+        if self.has_limited_life.load(Ordering::Relaxed) {
+            nbt.put_int(
+                "life_ticks",
+                self.limited_life_ticks.load(Ordering::Relaxed),
+            );
+        }
+        self.owner.write_nbt(nbt, "owner");
     }
 
-    fn start(&mut self, mob: &dyn Mob) {
-        self.charging = true;
-        if let Some(target) = mob.get_mob_entity().get_target() {
-            let eye = target.get_entity().get_eye_pos();
-            move_to(mob, eye, VEX_CHARGE_SPEED);
+    fn mob_read_nbt(&self, nbt: &NbtCompound) {
+        self.bound_origin
+            .store(nbt.get("bound_pos").and_then(block_pos_from_tag));
+        if let Some(life_ticks) = nbt.get_numeric_int("life_ticks") {
+            self.set_limited_life(life_ticks);
+        } else {
+            self.has_limited_life.store(false, Ordering::Relaxed);
+            self.limited_life_ticks.store(0, Ordering::Relaxed);
         }
+        self.owner.read_nbt(nbt, "owner");
+    }
+
+    fn mob_remove_nbt(&self, removed: &[Box<str>]) {
+        if removed.iter().any(|key| &**key == "owner") {
+            self.owner.clear();
+        }
+    }
+}
+
+struct VexMoveControl {
+    wanted: Vector3<f64>,
+    speed_modifier: f64,
+    operation: Operation,
+}
+
+impl VexMoveControl {
+    const fn new() -> Self {
+        Self {
+            wanted: Vector3::new(0.0, 0.0, 0.0),
+            speed_modifier: 0.0,
+            operation: Operation::Wait,
+        }
+    }
+}
+
+impl Control for VexMoveControl {}
+
+impl MoveControlTrait for VexMoveControl {
+    fn set_wanted_position(&mut self, x: f64, y: f64, z: f64, speed_modifier: f64) {
+        self.wanted = Vector3::new(x, y, z);
+        self.speed_modifier = speed_modifier;
+        self.operation = Operation::MoveTo;
+    }
+
+    fn has_wanted(&self) -> bool {
+        self.operation == Operation::MoveTo
+    }
+
+    fn get_speed_modifier(&self) -> f64 {
+        self.speed_modifier
+    }
+
+    fn get_wanted_position(&self) -> Vector3<f64> {
+        self.wanted
+    }
+
+    fn set_wait(&mut self) {
+        self.operation = Operation::Wait;
     }
 
     fn tick(&mut self, mob: &dyn Mob) {
-        let Some(target) = mob.get_mob_entity().get_target() else {
+        if self.operation != Operation::MoveTo {
+            return;
+        }
+        let mob_entity = mob.get_mob_entity();
+        let entity = &mob_entity.living_entity.entity;
+        let pos = entity.pos.load();
+        let delta = self.wanted - pos;
+        let dist = delta.length();
+        if dist < entity.bounding_box.load().get_average_side_length() {
+            self.operation = Operation::Wait;
+            let vel = entity.velocity.load();
+            entity.velocity.store(vel.multiply(0.5, 0.5, 0.5));
+        } else {
+            let scale = self.speed_modifier * 0.05 / dist;
+            let vel = entity.velocity.load() + delta.multiply(scale, scale, scale);
+            entity.velocity.store(vel);
+
+            let yaw = mob_entity.get_target().map_or_else(
+                || -((vel.x).atan2(vel.z) as f32).to_degrees(),
+                |target| {
+                    let target_pos = target.get_entity().pos.load();
+                    -((target_pos.x - pos.x).atan2(target_pos.z - pos.z) as f32).to_degrees()
+                },
+            );
+            entity.yaw.store(yaw);
+            entity.body_yaw.store(yaw);
+        }
+    }
+}
+
+fn alive_target(mob: &dyn Mob) -> Option<Arc<dyn EntityBase>> {
+    mob.get_mob_entity().get_target().filter(|target| {
+        target
+            .get_living_entity()
+            .is_some_and(LivingEntity::is_alive)
+    })
+}
+
+struct VexChargeAttackGoal(Weak<VexEntity>);
+
+impl Goal for VexChargeAttackGoal {
+    fn controls(&self) -> Controls {
+        Controls::MOVE
+    }
+
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        let Some(target) = alive_target(mob) else {
+            return false;
+        };
+        if mob.get_mob_entity().steered().move_control().has_wanted() {
+            return false;
+        }
+        if mob.get_random().random_range(0..to_goal_ticks(7)) != 0 {
+            return false;
+        }
+        mob.get_entity()
+            .pos
+            .load()
+            .squared_distance_to_vec(&target.get_entity().pos.load())
+            > 4.0
+    }
+
+    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
+        let Some(vex) = self.0.upgrade() else {
+            return false;
+        };
+        mob.get_mob_entity().steered().move_control().has_wanted()
+            && vex.is_charging()
+            && alive_target(mob).is_some()
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        let Some(vex) = self.0.upgrade() else {
             return;
         };
-        let target_entity = target.get_entity();
-        let bounding_box = mob
-            .get_mob_entity()
-            .living_entity
-            .entity
-            .bounding_box
-            .load();
-        if bounding_box.intersects(&target_entity.bounding_box.load()) {
-            mob.do_hurt_target(target.as_ref());
-            self.charging = false;
-            return;
+        if let Some(target) = alive_target(mob) {
+            let eye = target.get_entity().get_eye_pos();
+            mob.get_mob_entity()
+                .steered()
+                .move_control()
+                .set_wanted_position(eye.x, eye.y, eye.z, 1.0);
         }
-        let mob_pos = mob.get_mob_entity().living_entity.entity.pos.load();
-        if mob_pos.squared_distance_to_vec(&target_entity.pos.load()) < VEX_CHARGE_STEER_DISTANCE_SQ
-        {
-            move_to(mob, target_entity.get_eye_pos(), VEX_CHARGE_SPEED);
-        }
+        vex.set_charging(true);
+        mob.play_entity_sound(Sound::EntityVexCharge, 1.0, 1.0);
     }
 
     fn stop(&mut self, _mob: &dyn Mob) {
-        // Vanilla `VexChargeAttackGoal.stop` clears the synced charging flag.
-        self.charging = false;
+        if let Some(vex) = self.0.upgrade() {
+            vex.set_charging(false);
+        }
     }
 
     fn should_run_every_tick(&self) -> bool {
         true
     }
 
-    fn controls(&self) -> Controls {
-        Controls::MOVE
+    fn tick(&mut self, mob: &dyn Mob) {
+        let Some(vex) = self.0.upgrade() else {
+            return;
+        };
+        if !vex.is_charging() {
+            return;
+        }
+        let Some(target) = alive_target(mob) else {
+            return;
+        };
+        let entity = mob.get_entity();
+        let target_entity = target.get_entity();
+        if entity
+            .bounding_box
+            .load()
+            .intersects(&target_entity.bounding_box.load())
+        {
+            mob.do_hurt_target(target.as_ref());
+            vex.set_charging(false);
+        } else if entity
+            .pos
+            .load()
+            .squared_distance_to_vec(&target_entity.pos.load())
+            < 9.0
+        {
+            let eye = target_entity.get_eye_pos();
+            mob.get_mob_entity()
+                .steered()
+                .move_control()
+                .set_wanted_position(eye.x, eye.y, eye.z, 1.0);
+        }
     }
 }
 
-/// Vanilla `Vex.VexRandomMoveGoal`: picks a free block near the bound origin. Vanilla falls back
-/// to the vex's own block while no origin is set, which is the only case modelled here.
-struct VexRandomMoveGoal;
+struct VexRandomMoveGoal(Weak<VexEntity>);
 
 impl Goal for VexRandomMoveGoal {
+    fn controls(&self) -> Controls {
+        Controls::MOVE
+    }
+
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
         !mob.get_mob_entity().steered().move_control().has_wanted()
-            && mob
-                .get_random()
-                .random_range(0..to_goal_ticks(VEX_ROLL_TICKS).max(1))
-                == 0
+            && mob.get_random().random_range(0..self.get_tick_count(7)) == 0
     }
 
     fn should_continue(&mut self, _mob: &dyn Mob) -> bool {
@@ -272,81 +452,118 @@ impl Goal for VexRandomMoveGoal {
     }
 
     fn tick(&mut self, mob: &dyn Mob) {
-        let mob_entity = mob.get_mob_entity();
-        let entity = &mob_entity.living_entity.entity;
-        let world = entity.world.load_full();
-        let origin = entity.block_pos.load();
-        let mut rng = mob.get_random();
-        for _ in 0..VEX_RANDOM_MOVE_ATTEMPTS {
-            let offset = Vector3::new(
-                rng.random_range(-7..8),
-                rng.random_range(-5..6),
-                rng.random_range(-7..8),
-            );
-            let pos = origin.offset(offset);
-            if !world.get_block_state(&pos).is_air() {
-                continue;
-            }
-            let target = Vector3::new(
-                f64::from(pos.0.x) + 0.5,
-                f64::from(pos.0.y) + 0.5,
-                f64::from(pos.0.z) + 0.5,
-            );
-            move_to(mob, target, VEX_RANDOM_MOVE_SPEED);
-            if mob_entity.get_target().is_none() {
-                mob_entity
-                    .look_control
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .look_at_with_range(target.x, target.y, target.z, 180.0, 20.0);
-            }
-            break;
-        }
-    }
+        let Some(vex) = self.0.upgrade() else {
+            return;
+        };
+        let entity = mob.get_entity();
+        let origin = vex
+            .bound_origin()
+            .unwrap_or_else(|| entity.block_pos.load());
+        let world = entity.world.load();
 
-    fn controls(&self) -> Controls {
-        Controls::MOVE
+        for _ in 0..3 {
+            let (dx, dy, dz) = {
+                let mut rng = mob.get_random();
+                (
+                    rng.random_range(0..15) - 7,
+                    rng.random_range(0..11) - 5,
+                    rng.random_range(0..15) - 7,
+                )
+            };
+            let (Some(px), Some(py), Some(pz)) = (
+                origin.0.x.checked_add(dx),
+                origin.0.y.checked_add(dy),
+                origin.0.z.checked_add(dz),
+            ) else {
+                continue;
+            };
+            let pos = BlockPos(Vector3::new(px, py, pz));
+            if world.has_chunks_at(px, pz, px, pz) && world.get_block_state(&pos).is_air() {
+                let x = f64::from(pos.0.x) + 0.5;
+                let y = f64::from(pos.0.y) + 0.5;
+                let z = f64::from(pos.0.z) + 0.5;
+                mob.get_mob_entity()
+                    .steered()
+                    .move_control()
+                    .set_wanted_position(x, y, z, 0.25);
+                if mob.get_mob_entity().get_target().is_none() {
+                    mob.get_mob_entity()
+                        .look_control
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .look_at_with_range(x, y, z, 180.0, 20.0);
+                }
+                break;
+            }
+        }
     }
 }
 
-/// Vanilla `Vex.VexCopyOwnerTargetGoal`: adopt the owner's current target.
-///
-/// Vanilla uses `forNonCombat().ignoreLineOfSight().ignoreInvisibilityTesting()`; the owner's
-/// own `get_target` already applied its targeting conditions.
 struct VexCopyOwnerTargetGoal {
     vex: Weak<VexEntity>,
+    track_target_goal: TrackTargetGoal,
+    copy_owner_targeting: TargetPredicate,
+    target: Option<Weak<dyn EntityBase>>,
 }
 
 impl VexCopyOwnerTargetGoal {
-    fn owner_target(&self) -> Option<Arc<dyn EntityBase>> {
-        let vex = self.vex.upgrade()?;
-        vex.owner()?.get_mob()?.get_mob_entity().get_target()
+    fn new(vex: Weak<VexEntity>) -> Self {
+        let mut copy_owner_targeting = TargetPredicate::create_non_attackable();
+        copy_owner_targeting.respects_visibility = false;
+        copy_owner_targeting.use_distance_scaling_factor = false;
+        Self {
+            vex,
+            track_target_goal: TrackTargetGoal::with_default(false),
+            copy_owner_targeting,
+            target: None,
+        }
     }
 }
 
 impl Goal for VexCopyOwnerTargetGoal {
-    fn can_start(&mut self, _mob: &dyn Mob) -> bool {
-        self.owner_target().is_some()
+    fn controls(&self) -> Controls {
+        self.track_target_goal.controls()
+    }
+
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        let Some(vex) = self.vex.upgrade() else {
+            return false;
+        };
+        let world = mob.get_entity().world.load();
+        let Some(owner) = vex.owner.get(&world) else {
+            return false;
+        };
+        let Some(owner_mob) = owner.get_mob() else {
+            return false;
+        };
+        let Some(target) = owner_mob.get_mob_entity().get_target() else {
+            return false;
+        };
+        if !self
+            .track_target_goal
+            .can_track(mob, Some(target.as_ref()), &self.copy_owner_targeting)
+        {
+            return false;
+        }
+        self.target = Some(Arc::downgrade(&target));
+        true
+    }
+
+    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
+        self.track_target_goal.should_continue(mob)
     }
 
     fn start(&mut self, mob: &dyn Mob) {
-        if let Some(target) = self.owner_target() {
-            mob.get_mob_entity().set_target(Some(target));
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{VEX_SUMMON_LIFE_JITTER_SECONDS, summoned_vex_life_ticks};
-
-    #[test]
-    fn summoned_vex_life_spans_vanilla_range() {
-        assert_eq!(summoned_vex_life_ticks(0), 600);
-        assert_eq!(
-            summoned_vex_life_ticks(VEX_SUMMON_LIFE_JITTER_SECONDS - 1),
-            2380
+        self.track_target_goal.start_targeting(
+            mob,
+            self.target.as_ref().and_then(Weak::upgrade),
+            TargetReason::OwnerAttackedTarget,
         );
-        assert_eq!(summoned_vex_life_ticks(1000), 2380);
+        self.track_target_goal.start(mob);
+    }
+
+    fn stop(&mut self, mob: &dyn Mob) {
+        self.target = None;
+        self.track_target_goal.stop(mob);
     }
 }

@@ -1,10 +1,8 @@
-use crate::block::BlockPlaceContext;
 use crate::block::registry::BlockActionResult;
 use crate::entity::EntityBase;
 use crate::entity::mob::equipment::equip_on_target;
 use crate::entity::player::Player;
 use crate::server::Server;
-use crate::world::World;
 use pumpkin_data::Block;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::item::Item;
@@ -35,9 +33,9 @@ impl ItemRegistry {
         }
     }
 
-    pub fn on_use(&self, stack: &ItemStack, player: &Player, hand: Hand) -> BlockActionResult {
+    pub fn on_use(&self, stack: &ItemStack, player: &Player, hand: Hand) {
         let (yaw, pitch) = player.rotation();
-        self.on_use_with_rotation(stack, player, yaw, pitch, hand)
+        self.on_use_with_rotation(stack, player, yaw, pitch, hand);
     }
 
     pub fn on_use_with_rotation(
@@ -47,7 +45,7 @@ impl ItemRegistry {
         yaw: f32,
         pitch: f32,
         hand: Hand,
-    ) -> BlockActionResult {
+    ) {
         let item = stack.item;
         let cooldown = stack.get_use_cooldown();
         let cooldown_group = cooldown
@@ -55,46 +53,37 @@ impl ItemRegistry {
             .unwrap_or_else(|| item.registry_key.to_string());
 
         if player.is_on_cooldown(&cooldown_group) {
-            return BlockActionResult::Pass;
+            return;
         }
 
-        let result = self.get_pumpkin_item(item.id).map_or_else(
-            || {
-                if stack
-                    .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
-                    .is_some()
-                {
-                    crate::item::items::spear::SpearItem
-                        .normal_use_with_rotation(item, player, yaw, pitch, hand);
-                    crate::item::items::spear::SpearItem.use_result(stack)
-                } else if stack
-                    .get_data_component::<pumpkin_data::data_component_impl::RecipesImpl>()
-                    .is_some()
-                {
-                    crate::item::items::knowledge_book::KnowledgeBookItem
-                        .normal_use_with_rotation(item, player, yaw, pitch, hand);
-                    crate::item::items::knowledge_book::KnowledgeBookItem.use_result(stack)
-                } else {
-                    BlockActionResult::Pass
-                }
-            },
-            |pumpkin_item| {
-                pumpkin_item.normal_use_with_rotation(item, player, yaw, pitch, hand);
-                pumpkin_item.use_result(stack)
-            },
-        );
+        if let Some(pumpkin_item) = self.get_pumpkin_item(item.id) {
+            pumpkin_item.normal_use_with_hand(item, player, yaw, pitch, hand);
+        } else if stack
+            .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
+            .is_some()
+        {
+            crate::item::items::spear::SpearItem
+                .normal_use_with_hand(item, player, yaw, pitch, hand);
+        } else if stack
+            .get_data_component::<pumpkin_data::data_component_impl::InstrumentImpl>()
+            .is_some()
+        {
+            crate::item::items::goat_horn::GoatHornItem
+                .normal_use_with_hand(item, player, yaw, pitch, hand);
+        } else if stack
+            .get_data_component::<pumpkin_data::data_component_impl::RecipesImpl>()
+            .is_some()
+        {
+            crate::item::items::knowledge_book::KnowledgeBookItem
+                .normal_use_with_hand(item, player, yaw, pitch, hand);
+        }
 
-        // Vanilla `ItemStack.use` runs after-use side effects (including `use_cooldown`)
-        // only for a `Success` result; a `FAIL` such as an instrument-less horn skips them.
         if let Some(cooldown) = cooldown
-            && result != BlockActionResult::Fail
-            && self.get_use_duration(stack).is_none()
+            && self.get_use_duration(item.id).is_none()
             && stack.get_max_use_time() == 0
         {
             player.start_cooldown(cooldown_group, (cooldown.seconds * 20.0) as i32);
         }
-
-        result
     }
 
     pub fn on_stopped_using(&self, stack: &ItemStack, player: &Player) {
@@ -130,12 +119,12 @@ impl ItemRegistry {
         }
     }
 
-    /// Returns the item's use duration in ticks for `stack`, as defined by its registered behaviour.
+    /// Returns the item's use duration in ticks, as defined by its registered behaviour.
     /// Returns `None` if the item has no registered behaviour or its duration is 0.
     #[must_use]
-    pub fn get_use_duration(&self, stack: &ItemStack) -> Option<i32> {
-        self.get_pumpkin_item(stack.item.id)
-            .map(|b| b.get_use_duration(stack))
+    pub fn get_use_duration(&self, item_id: u16) -> Option<i32> {
+        self.get_pumpkin_item(item_id)
+            .map(|b| b.get_use_duration())
             .filter(|&d| d > 0)
     }
 
@@ -180,9 +169,10 @@ impl ItemRegistry {
             BlockActionResult::Pass
         };
 
-        // Block items are placed by the caller after Pass, so retain their cooldown.
-        if (result.consumes_action() || Block::from_item_id(stack.item.id).is_some())
-            && let Some(cooldown) = cooldown
+        if matches!(
+            result,
+            BlockActionResult::Success | BlockActionResult::SuccessServer
+        ) && let Some(cooldown) = cooldown
         {
             player.start_cooldown(cooldown_group, (cooldown.seconds * 20.0) as i32);
         }
@@ -195,17 +185,18 @@ impl ItemRegistry {
         stack: &mut ItemStack,
         player: &Player,
         entity: Arc<dyn EntityBase>,
-    ) -> BlockActionResult {
+    ) -> bool {
         if let Some(mob) = entity.get_mob()
             && equip_on_target(mob, player, stack)
         {
-            return BlockActionResult::Success;
+            return true;
         }
 
-        self.get_pumpkin_item(stack.item.id)
-            .map_or(BlockActionResult::Pass, |pumpkin_item| {
-                pumpkin_item.use_on_entity(stack, player, entity)
-            })
+        let pumpkin_item = self.get_pumpkin_item(stack.item.id);
+        if let Some(pumpkin_item) = pumpkin_item {
+            return pumpkin_item.use_on_entity(stack, player, entity);
+        }
+        false
     }
 
     pub fn can_mine(&self, item: &Item, player: &Player) -> bool {
@@ -214,33 +205,6 @@ impl ItemRegistry {
             return pumpkin_block.can_mine(player);
         }
         true
-    }
-
-    pub fn update_placement_context(
-        &self,
-        item_id: u16,
-        world: &World,
-        player: &Player,
-        context: BlockPlaceContext,
-    ) -> Option<BlockPlaceContext> {
-        match self.get_pumpkin_item(item_id) {
-            Some(pumpkin_item) => pumpkin_item.update_placement_context(world, player, context),
-            None => Some(context),
-        }
-    }
-
-    #[must_use]
-    pub fn must_survive(&self, item_id: u16) -> bool {
-        self.get_pumpkin_item(item_id)
-            .is_none_or(|pumpkin_item| pumpkin_item.must_survive())
-    }
-
-    pub fn on_placed_as_block(&self, stack: &mut ItemStack, player: &Player) {
-        if let Some(behaviour) = self.get_pumpkin_item(stack.item.id) {
-            behaviour.on_placed_as_block(stack, player);
-        } else {
-            stack.decrement_unless_creative(player.gamemode.load(), 1);
-        }
     }
 
     #[must_use]

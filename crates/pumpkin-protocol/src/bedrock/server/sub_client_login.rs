@@ -70,6 +70,7 @@ mod tests {
 
     #[test]
     fn rejects_token_exceeding_connection_request_budget() {
+        // Declared outer length is 8 bytes, but inner tokens require 4 + 1 + 4 + 1 = 10 bytes.
         let mut input = Vec::new();
         VarUInt(8).write(&mut input).expect("write outer length");
         1u32.write(&mut input).expect("write jwt len");

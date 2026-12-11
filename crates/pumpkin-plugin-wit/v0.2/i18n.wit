@@ -1,4 +1,3 @@
-/// @since 0.1.0
 interface i18n {
     use common.{locale};
 

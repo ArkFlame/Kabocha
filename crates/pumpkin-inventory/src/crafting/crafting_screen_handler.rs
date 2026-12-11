@@ -1146,9 +1146,6 @@ impl Slot for ResultSlot {
                 }
             }
         }
-        // Throw-all keeps taking until the slot's stack changes, so the result must
-        // follow the inputs now rather than on the next content update.
-        self.refill_output();
         self.mark_dirty();
     }
     fn can_insert(&self, _stack: &ItemStack) -> bool {
@@ -1576,28 +1573,6 @@ mod tests {
     }
 
     #[test]
-    fn throwing_all_from_the_result_slot_stops_when_the_inputs_run_out() {
-        let (mut handler, _, player) = test_handler();
-        set_slot(&handler, 1, ItemStack::new(2, &Item::OAK_LOG));
-        refresh_result(&handler);
-        assert_eq!(grid_stack(&handler, 0).item.id, Item::OAK_PLANKS.id);
-
-        handler.on_slot_click(0, 1, SlotActionType::Throw, &player);
-
-        let drops = player
-            .drops
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dropped: usize = drops
-            .iter()
-            .map(|stack| usize::from(stack.item_count))
-            .sum();
-        assert_eq!(dropped, 8);
-        assert!(grid_stack(&handler, 1).is_empty());
-        assert!(!handler.get_behaviour().slots[0].has_stack());
-    }
-
-    #[test]
     fn shift_clicking_the_result_returns_remainders() {
         let (mut handler, _, player) = test_handler();
         place_cake(&handler);
@@ -1864,5 +1839,29 @@ mod tests {
         assert_eq!(repaired.get_damage(), max_dmg - expected_rem);
         assert_eq!(repaired.get_enchantment_level(sharpness), 0);
         assert_eq!(repaired.get_enchantment_level(binding_curse), 1);
+    }
+
+    #[test]
+    fn quick_move_partial_fit_writes_remainder_back() {
+        let (mut handler, player_inventory, player) = test_handler();
+
+        // The grid has room for one cobblestone and the hotbar (slots 37..46) is full.
+        set_slot(&handler, 1, ItemStack::new(63, &Item::COBBLESTONE));
+        for slot in 2..=9 {
+            set_slot(&handler, slot, ItemStack::new(64, &Item::DIRT));
+        }
+        for i in 0..9 {
+            player_inventory.set_stack(i, ItemStack::new(64, &Item::DIRT));
+        }
+        // Handler slot 10 is player inventory index 9, the first main inventory slot.
+        player_inventory.set_stack(9, ItemStack::new(64, &Item::COBBLESTONE));
+
+        handler.quick_move(&player, 10);
+
+        let grid = grid_stack(&handler, 1).item_count;
+        let source = player_inventory.get_stack(9).item_count;
+        assert_eq!(grid, 64);
+        assert_eq!(source, 63);
+        assert_eq!(grid + source, 63 + 64);
     }
 }

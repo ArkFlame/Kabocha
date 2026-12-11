@@ -1,13 +1,18 @@
 use crate::world::World;
-use pumpkin_macros::Event;
-use pumpkin_world::level::SyncChunk;
+use pumpkin_macros::{Event, cancellable};
+use pumpkin_world::chunk::ChunkData;
 use std::sync::Arc;
+use tokio::sync::RwLock;
 
-/// A notification that a chunk became available in a world.
+/// An event that occurs when a chunk is loaded in a world.
 ///
-/// Delivered on the world tick after publication. This event cannot be cancelled.
+/// This event contains information about the world and the chunk being loaded.
+#[cancellable]
 #[derive(Event, Clone)]
 pub struct ChunkLoad {
+    /// The world in which the chunk is being loaded.
     pub world: Arc<World>,
-    pub chunk: SyncChunk,
+
+    /// The chunk data being loaded, wrapped in a read-write lock for safe concurrent access.
+    pub chunk: Arc<RwLock<ChunkData>>,
 }

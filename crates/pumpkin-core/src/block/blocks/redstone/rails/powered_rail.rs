@@ -32,7 +32,7 @@ impl BlockBehaviour for PoweredRailBlock {
         let mut rail_props = RailProperties::default(args.block);
         let player_facing = args.player.get_entity().get_horizontal_facing();
 
-        rail_props.set_waterlogged(args.replacing.is_water());
+        rail_props.set_waterlogged(args.replacing.water_source());
         rail_props.set_straight_shape(compute_placed_rail_shape(
             args.world,
             args.position,
@@ -55,7 +55,7 @@ impl BlockBehaviour for PoweredRailBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

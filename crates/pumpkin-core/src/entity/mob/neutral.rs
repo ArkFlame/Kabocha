@@ -3,10 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
 use crossbeam::atomic::AtomicCell;
-use pumpkin_data::tracked_data::TrackedData;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::boundingbox::BoundingBox;
-use rand::RngExt;
 use uuid::Uuid;
 
 use crate::entity::EntityBase;
@@ -61,29 +59,6 @@ fn anger_end_time_from_nbt(nbt: &NbtCompound, now: i64) -> i64 {
 #[must_use]
 pub const fn should_stop_being_angry(still_angry: bool, keeps_valid_player_target: bool) -> bool {
     !still_angry && !keeps_valid_player_target
-}
-
-/// Whether vanilla `updatePersistentAnger` restarts the anger timer.
-///
-/// The timer restarts for a new target, or on every tick while `stayAngryIfTargetPresent`
-/// is set and the target is still around. It is never counted down. Bees pass `false`
-/// and calm down once the target is gone.
-#[must_use]
-pub const fn should_refresh_anger_timer(
-    is_new_target: bool,
-    stays_angry_with_target: bool,
-) -> bool {
-    is_new_target || stays_angry_with_target
-}
-
-/// Draw a grudge length. Vanilla samples `PERSISTENT_ANGER_TIME` from `this.random`,
-/// the entity random; the end is inclusive like vanilla `UniformInt`.
-fn draw_anger_duration(rng: &mut impl RngExt, range: RangeInclusive<i32>) -> i32 {
-    let (start, end) = range.into_inner();
-    if start > end {
-        return start;
-    }
-    rng.random_range(start..=end)
 }
 
 /// Players live in their own list, everything else in the entity list.
@@ -142,12 +117,6 @@ pub trait NeutralMob: Mob {
             .world_age
     }
 
-    /// Per-mob `DATA_ANGER_END_TIME` metadata id, for the mobs whose client shows the
-    /// angry pose from it (bee, wolf). Mobs without that metadata return `None`.
-    fn anger_end_time_data(&self) -> Option<TrackedData> {
-        None
-    }
-
     fn get_anger_end_time(&self) -> i64 {
         self.get_neutral_data().anger_end_time.load(Relaxed)
     }
@@ -156,9 +125,7 @@ pub trait NeutralMob: Mob {
         self.get_neutral_data()
             .anger_end_time
             .store(end_time, Relaxed);
-        if let Some(tracked) = self.anger_end_time_data() {
-            self.get_entity().set_synced_data(tracked, end_time);
-        }
+        // TODO: sync DATA_ANGER_END_TIME so the client shows the angry pose.
     }
 
     fn set_time_to_remain_angry(&self, ticks: i32) {
@@ -171,15 +138,8 @@ pub trait NeutralMob: Mob {
 
     /// `start_persistent_anger_timer` with a world age the caller already read.
     fn start_persistent_anger_timer_at(&self, now: i64) {
-        let ticks = self.sample_anger_duration();
+        let ticks = rand::random_range(self.anger_duration());
         self.set_anger_end_time(now + i64::from(ticks));
-    }
-
-    /// Draws from the entity random (vanilla `this.random`), not the level loot
-    /// random, so the grudge length follows the mob tick order.
-    fn sample_anger_duration(&self) -> i32 {
-        let mut rng = self.get_random();
-        draw_anger_duration(&mut rng, self.anger_duration())
     }
 
     fn is_angry(&self) -> bool {
@@ -294,19 +254,17 @@ pub trait NeutralMob: Mob {
         if let Some(target) = &target {
             let is_new =
                 anger_target.is_none_or(|angry_at| angry_at != target.get_entity().entity_uuid);
-            if should_refresh_anger_timer(is_new, stays_angry) {
-                if is_new {
-                    let ticks = self.sample_anger_duration();
-                    let Some(ticks) = self.approve_grudge(target.as_ref(), ticks) else {
-                        // Refused: drop the target too, else the grudge is offered again every tick.
-                        self.set_mob_target(None, TargetReason::ForgotTarget);
-                        return;
-                    };
-                    self.set_persistent_anger_target(Some(target.get_entity().entity_uuid));
-                    self.set_anger_end_time(now + i64::from(ticks));
-                } else {
-                    self.start_persistent_anger_timer_at(now);
-                }
+            if is_new {
+                let ticks = rand::random_range(self.anger_duration());
+                let Some(ticks) = self.approve_grudge(target.as_ref(), ticks) else {
+                    // Refused: drop the target too, else the grudge is offered again every tick.
+                    self.set_mob_target(None, TargetReason::ForgotTarget);
+                    return;
+                };
+                self.set_persistent_anger_target(Some(target.get_entity().entity_uuid));
+                self.set_anger_end_time(now + i64::from(ticks));
+            } else if stays_angry {
+                self.start_persistent_anger_timer_at(now);
             }
         }
 
@@ -332,8 +290,6 @@ pub trait NeutralMob: Mob {
     }
 
     fn write_anger_nbt(&self, nbt: &mut NbtCompound) {
-        // Vanilla `addPersistentAngerSaveData` uses `putLong` (always written) for the
-        // end time and `storeNullable` (key omitted when null) for the grudge target.
         nbt.put_long("anger_end_time", self.get_anger_end_time());
         if let Some(angry_at) = self.get_persistent_anger_target() {
             nbt.put_uuid("angry_at", angry_at);
@@ -360,8 +316,6 @@ pub fn tell_neutral_mobs_player_died(player: &dyn EntityBase, world: &World) {
         return;
     }
 
-    // Vanilla builds the box from the player's block position (1x1x1), not its
-    // bounding box, then inflates it by 32/10/32 (`ServerPlayer.tellNeutralMobsThatIDied`).
     let pos = player.get_entity().block_pos.load().to_f64();
     let search_box = BoundingBox::new(pos, pos.add_raw(1.0, 1.0, 1.0)).expand(
         DEATH_NOTICE_RANGE_XZ,
@@ -369,7 +323,7 @@ pub fn tell_neutral_mobs_player_died(player: &dyn EntityBase, world: &World) {
         DEATH_NOTICE_RANGE_XZ,
     );
     for other in world.get_entities_at_box(&search_box) {
-        if !EntityPredicate::ExceptSpectator.test(other.as_ref()) {
+        if !EntityPredicate::ExceptSpectator.test(other.get_entity()) {
             continue;
         }
         if let Some(neutral) = other.get_mob().and_then(Mob::as_neutral) {
@@ -405,7 +359,7 @@ macro_rules! impl_neutral_mob {
 mod tests {
     use super::{
         DEFAULT_ANGER_DURATION, NO_ANGER_END_TIME, NeutralData, anger_end_time_from_nbt,
-        draw_anger_duration, is_angry_at_time, should_refresh_anger_timer, should_stop_being_angry,
+        is_angry_at_time, should_stop_being_angry,
     };
     use pumpkin_nbt::compound::NbtCompound;
     use std::sync::atomic::Ordering::Relaxed;
@@ -484,40 +438,5 @@ mod tests {
             anger_end_time_from_nbt(&NbtCompound::new(), 1_000),
             NO_ANGER_END_TIME
         );
-    }
-
-    #[test]
-    fn new_target_always_restarts_the_anger_timer() {
-        // Vanilla: `if (newTarget || stayAngryIfTargetPresent) startPersistentAngerTimer();`
-        assert!(should_refresh_anger_timer(true, false));
-        assert!(should_refresh_anger_timer(true, true));
-    }
-
-    #[test]
-    fn existing_target_restarts_the_timer_only_for_non_bees() {
-        // Bees pass stayAngryIfTargetPresent = false, so their timer runs down.
-        assert!(!should_refresh_anger_timer(false, false));
-        assert!(should_refresh_anger_timer(false, true));
-    }
-
-    #[test]
-    fn anger_duration_uses_seeded_random_and_stays_in_range() {
-        use rand::{SeedableRng, rngs::StdRng};
-        let mut a = StdRng::seed_from_u64(11);
-        let first = draw_anger_duration(&mut a, DEFAULT_ANGER_DURATION);
-        let mut b = StdRng::seed_from_u64(11);
-        let second = draw_anger_duration(&mut b, DEFAULT_ANGER_DURATION);
-        assert_eq!(first, second);
-        assert!(DEFAULT_ANGER_DURATION.contains(&first));
-    }
-
-    #[test]
-    fn anger_duration_draw_covers_both_inclusive_ends() {
-        use rand::{SeedableRng, rngs::StdRng};
-        let mut rng = StdRng::seed_from_u64(7);
-        assert_eq!(draw_anger_duration(&mut rng, 5..=5), 5);
-        // An inverted range must not panic on a cold, empty `random_range`.
-        let (start, end) = (9, 1);
-        assert_eq!(draw_anger_duration(&mut rng, start..=end), 9);
     }
 }

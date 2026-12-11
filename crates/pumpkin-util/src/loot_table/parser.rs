@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use serde_json::Value;
 
 use super::{
@@ -60,25 +58,6 @@ fn many(value: &Value) -> &[Value] {
         .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
 }
 
-/// Reads an optional component filter, distinguishing an omitted list from an empty one.
-#[expect(
-    clippy::option_option,
-    reason = "the outer Option is a parse failure, the inner one is an omitted filter"
-)]
-fn component_filter(
-    function: &Value,
-    key: &str,
-) -> Option<Option<Cow<'static, [Cow<'static, str>]>>> {
-    match function.get(key) {
-        None | Some(Value::Null) => Some(None),
-        Some(value) => many(value)
-            .iter()
-            .map(|name| name.as_str().map(|name| Cow::Owned(name.to_owned())))
-            .collect::<Option<Vec<_>>>()
-            .map(|names| Some(Cow::Owned(names))),
-    }
-}
-
 fn stew_effects(function: &Value) -> Option<Vec<LootStewEffect>> {
     function
         .get("effects")
@@ -91,19 +70,6 @@ fn stew_effects(function: &Value) -> Option<Vec<LootStewEffect>> {
             })
         })
         .collect()
-}
-
-fn level_based_chance(value: &Value) -> Option<(f32, f32)> {
-    if let Some(value) = value.as_f64() {
-        return Some((value as f32, 0.0));
-    }
-    if kind(value) == "linear" {
-        return Some((
-            value.get("base")?.as_f64()? as f32,
-            value.get("per_level_above_first")?.as_f64()? as f32,
-        ));
-    }
-    None
 }
 
 fn all(conditions: Vec<Condition>) -> Condition {
@@ -122,6 +88,19 @@ fn scalar(value: &Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.get("value").and_then(Value::as_f64))
+}
+
+fn level_based_chance(value: &Value) -> Option<(f32, f32)> {
+    if let Some(value) = value.as_f64() {
+        return Some((value as f32, 0.0));
+    }
+    if kind(value) == "linear" {
+        return Some((
+            value.get("base")?.as_f64()? as f32,
+            value.get("per_level_above_first")?.as_f64()? as f32,
+        ));
+    }
+    None
 }
 
 fn provider(value: &Value) -> Option<LootNumberProvider> {
@@ -271,6 +250,7 @@ impl<R: Fn(&str) -> Option<Value>> Parser<'_, R> {
                         per_level_above_first,
                     }
                 }
+                // Other number providers can't be rolled here, so the condition is rejected.
                 Some(chance) => Condition::RandomChance {
                     chance: scalar(chance)? as f32,
                 },
@@ -497,10 +477,6 @@ impl<R: Fn(&str) -> Option<Value>> Parser<'_, R> {
         all(conditions)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one flat dispatch over the vanilla function types"
-    )]
     fn functions(&self, value: &Value) -> Vec<Function> {
         let Some(functions) = value.get("modifier").or_else(|| value.get("functions")) else {
             return Vec::new();
@@ -576,16 +552,6 @@ impl<R: Fn(&str) -> Option<Value>> Parser<'_, R> {
                         LootFunctionKind::LimitCount { min, max }
                     }
                     "explosion_decay" => LootFunctionKind::ExplosionDecay,
-                    "copy_components" => {
-                        let source = function.get("source").and_then(Value::as_str)?;
-                        if source.trim_start_matches("minecraft:") != "block_entity" {
-                            return None;
-                        }
-                        LootFunctionKind::CopyComponents {
-                            include: component_filter(function, "include")?,
-                            exclude: component_filter(function, "exclude")?,
-                        }
-                    }
                     "set_stew_effect" => {
                         LootFunctionKind::SetStewEffect(stew_effects(function)?.into())
                     }
@@ -609,33 +575,5 @@ impl<R: Fn(&str) -> Option<Value>> Parser<'_, R> {
                 })
             })
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn enchantment_level_chance_is_not_a_constant() {
-        let condition = parse_condition(&json!({
-            "condition": "minecraft:random_chance",
-            "chance": {
-                "type": "minecraft:enchantment_level",
-                "amount": {
-                    "type": "minecraft:linear",
-                    "base": 0.25,
-                    "per_level_above_first": 0.1
-                }
-            }
-        }));
-        assert!(matches!(
-            condition,
-            Some(Condition::RandomChanceWithEnchantmentLevel {
-                base,
-                per_level_above_first,
-            }) if base == 0.25f32 && per_level_above_first == 0.1f32
-        ));
     }
 }

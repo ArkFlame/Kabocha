@@ -90,6 +90,8 @@ const TOTAL_UNHAPPY_TIME: i32 = 32;
 const UNHAPPY_SOUND_TICKS: [i32; 2] = [29, 14];
 /// Vanilla turns the panda to its target by up to this many degrees per axis while it sulks.
 const UNHAPPY_LOOK_ANGLE: f32 = 90.0;
+/// Vanilla `isThundering` needs the thunder level above this.
+const THUNDERING_LEVEL: f32 = 0.9;
 
 /// A sitting panda that holds an item starts to eat with a chance of 1 in this many per tick.
 const EATING_START_ODDS: i32 = 80;
@@ -174,6 +176,12 @@ fn as_panda(mob: &dyn Mob) -> Option<&PandaEntity> {
 /// Whether a worried panda may flee: vanilla `PandaAvoidGoal.canUse` before the avoid check.
 fn is_worried_and_can_perform_action(mob: &dyn Mob) -> bool {
     as_panda(mob).is_some_and(|panda| panda.is_worried() && panda.can_perform_action())
+}
+
+/// Vanilla `Level.isThundering`, without the check that the dimension has weather.
+fn is_thundering(world: &World) -> bool {
+    let weather = world.weather.lock().unwrap_or_else(PoisonError::into_inner);
+    weather.thunder_level * weather.rain_level > THUNDERING_LEVEL
 }
 
 pub struct PandaEntity {
@@ -515,9 +523,7 @@ impl PandaEntity {
             stack.item_count,
         );
         if let Some(server) = entity.world.load().server.upgrade() {
-            server
-                .plugin_manager
-                .fire_blocking(&server, &mut drop_event);
+            drop_event = server.plugin_manager.fire_blocking(&server, drop_event);
         }
         !drop_event.cancelled
     }
@@ -587,7 +593,7 @@ impl PandaEntity {
     /// Vanilla `isScared`: a worried panda during a thunderstorm.
     #[must_use]
     pub fn is_scared(&self) -> bool {
-        self.is_worried() && self.get_entity().world.load().is_thundering()
+        self.is_worried() && is_thundering(&self.get_entity().world.load())
     }
 
     /// The last branch of vanilla `Panda.mobInteract` for food: it drops what the panda held (unless the
@@ -952,7 +958,7 @@ mod test_support {
 mod tests {
     use super::test_support::{TestResult, scripted, set_tick, spawn_panda, stone_floor};
     use super::*;
-    use crate::entity::ai::goal::Goal;
+    use crate::entity::ai::goal::{Goal, goal_selector::GoalSelector};
     use crate::entity::ai::test_support::world;
     use pumpkin_data::Block;
     use pumpkin_data::item::Item;
@@ -1169,13 +1175,9 @@ mod tests {
         stone_floor(&world);
         let hit = spawn_panda(&world, 0.5, 0.5);
         let pricked = spawn_panda(&world, 6.5, 0.5);
-        // The panic goal picks a random escape target through the entity RNG. Seed it so
-        // the route length, and whether navigation is idle after sitting, is stable.
-        for panda in [&hit, &pricked] {
-            if let Ok(mut rng) = panda.get_entity().rng.lock() {
-                *rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1);
-            }
-        }
+        let pricked_goals = &pricked.mob_entity.goals_selector;
+        // Wandering can start a new route in the same selector pass that stops panic.
+        pricked_goals.remove_goal::<WanderAroundGoal>(pricked.as_ref());
         hit.damage(hit.as_ref(), 1.0, DamageType::MOB_ATTACK);
         pricked.damage(pricked.as_ref(), 1.0, DamageType::CACTUS);
 
@@ -1189,12 +1191,12 @@ mod tests {
         };
         let panicked = (1..=PANIC_START_ATTEMPTS).any(|tick| {
             step(tick);
-            pricked
-                .mob_entity
-                .goals_selector
-                .is_running::<EscapeDangerGoal>()
+            pricked_goals.is_running::<EscapeDangerGoal>() && !pricked.is_navigator_idle()
         });
-        assert!(panicked, "a panda pricked by a cactus did not panic");
+        assert!(
+            panicked,
+            "a panda pricked by a cactus did not start fleeing"
+        );
         assert!(
             EntityBase::is_panicking(pricked.as_ref()),
             "the shared check did not see the panda panic"
@@ -1211,9 +1213,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .world_age += 41;
         pricked.set_sitting(true);
-        for tick in 1..=4 {
-            step(PANIC_START_ATTEMPTS + tick);
-        }
+        GoalSelector::tick(pricked_goals, pricked.as_ref());
         assert!(!EntityBase::is_panicking(pricked.as_ref()));
         assert!(
             pricked.is_navigator_idle(),
@@ -1296,26 +1296,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_panda_with_an_item_sits_and_eats_through_the_real_tick() -> TestResult {
+    async fn a_panda_sits_to_eat_and_sits_again_on_its_goal_tick_after_damage() -> TestResult {
         let folder = tempfile::tempdir()?;
         let world = world(&folder);
         stone_floor(&world);
         let panda = spawn_panda(&world, 0.5, 0.5);
         hold(&panda, &Item::BAMBOO);
-        // The sit goal ends on a random roll each goal tick; a fixed seed keeps the test stable.
-        if let Ok(mut rng) = panda.get_entity().rng.lock() {
-            *rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1);
-        }
-        let steps = |from: i32, to: i32| {
-            for tick in from..to {
-                set_tick(&panda, tick);
-                panda
-                    .mob_entity
-                    .server_ai_step(panda.as_ref(), panda.as_ref());
-            }
-        };
 
-        steps(1, 11);
+        assert!(!panda.is_sitting());
+        set_tick(&panda, 1);
+        panda
+            .mob_entity
+            .server_ai_step(panda.as_ref(), panda.as_ref());
         assert!(panda.mob_entity.goals_selector.is_running::<PandaSitGoal>());
         assert!(panda.is_sitting(), "the panda did not sit down");
 
@@ -1323,12 +1315,16 @@ mod tests {
         panda.post_tick();
         assert_eq!(panda.get_eat_counter(), 2);
 
-        // A hit stands the panda up at once, and the sit goal that is still running sits it
-        // down again with its item.
         panda.damage(panda.as_ref(), 1.0, DamageType::MOB_ATTACK);
         assert!(!panda.is_sitting(), "the panda kept sitting when hurt");
-        steps(11, 15);
-        assert!(panda.is_sitting());
+        assert!(
+            panda.mob_entity.goals_selector.is_running::<PandaSitGoal>(),
+            "damage stopped the sit goal"
+        );
+
+        // A full selector pass can end the sit goal before its recovery tick.
+        GoalSelector::tick_goals(&panda.mob_entity.goals_selector, panda.as_ref(), true);
+        assert!(panda.is_sitting(), "the running sit goal did not sit again");
         world.level.shutdown().await;
         Ok(())
     }

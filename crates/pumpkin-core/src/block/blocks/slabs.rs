@@ -24,7 +24,7 @@ impl BlockBehaviour for SlabBlock {
         }
 
         let mut slab_props = SlabProperties::default(args.block);
-        slab_props.waterlogged = args.replacing.is_water();
+        slab_props.waterlogged = args.replacing.water_source();
         slab_props.r#type = match args.direction {
             BlockDirection::Up => SlabType::Top,
             BlockDirection::Down => SlabType::Bottom,
@@ -46,7 +46,7 @@ impl BlockBehaviour for SlabBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -56,10 +56,8 @@ impl BlockBehaviour for SlabBlock {
     fn can_update_at(&self, args: CanUpdateAtArgs<'_>) -> bool {
         let slab_props = SlabProperties::from_state_id(args.state_id);
 
-        // args.direction points from the new block toward its support, the opposite of
-        // vanilla getClickedFace; flip it so the slab face test uses the raw clicked face.
         slab_props.r#type
-            == match args.direction.opposite() {
+            == match args.direction {
                 BlockDirection::Up => SlabType::Bottom,
                 BlockDirection::Down => SlabType::Top,
                 _ => match args.use_item_on.cursor_pos.y {

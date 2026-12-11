@@ -180,28 +180,18 @@ impl AttributeModifiersImpl {
         };
         let mut modifiers = Vec::with_capacity(list.len());
         for entry in list {
-            // Vanilla skips entries it cannot decode instead of failing the whole component.
-            let Some(comp) = entry.extract_compound() else {
-                continue;
-            };
-            let Some(r#type) = comp.get_string("type").and_then(attribute_from_name) else {
-                continue;
-            };
-            let Some(id) = comp.get_string("id") else {
-                continue;
-            };
-            let Some(amount) = comp.get("amount").and_then(NbtTag::as_numeric_double) else {
-                continue;
-            };
-            let Some(operation) = comp.get_string("operation").and_then(Operation::from_name)
-            else {
-                continue;
-            };
+            let comp = entry.extract_compound()?;
+            let type_name = comp.get_string("type")?;
+            let r#type = attribute_from_name(type_name)?;
+            let id = Cow::Owned(comp.get_string("id")?.to_string());
+            let amount = comp
+                .get_double("amount")
+                .or_else(|| comp.get_float("amount").map(f64::from))?;
+            let operation = Operation::from_name(comp.get_string("operation")?)?;
             let slot = comp
                 .get_string("slot")
-                .map_or(crate::AttributeModifierSlot::Any, |name| {
-                    slot_from_name(name).unwrap_or(crate::AttributeModifierSlot::Any)
-                });
+                .and_then(slot_from_name)
+                .unwrap_or(crate::AttributeModifierSlot::Any);
             let display = if let Some(disp_comp) = comp.get_compound("display") {
                 match disp_comp.get_string("type") {
                     Some("hidden") => ModifierDisplay::Hidden,
@@ -221,7 +211,7 @@ impl AttributeModifiersImpl {
             };
             modifiers.push(Modifier {
                 r#type,
-                id: Cow::Owned(id.to_string()),
+                id,
                 amount,
                 operation,
                 slot,
@@ -690,17 +680,6 @@ pub struct EquippableImpl {
     pub shearing_sound: IdOr<SoundEvent>,
 }
 impl EquippableImpl {
-    /// Vanilla `Equippable.canBeEquippedBy`.
-    #[must_use]
-    pub fn can_be_equipped_by(&self, entity_type: &EntityType) -> bool {
-        self.allowed_entities
-            .as_ref()
-            .is_none_or(|allowed| match allowed {
-                IDSet::Tag(tag) => entity_type.is_tagged_with(tag).unwrap_or(false),
-                IDSet::IDs(ids) => ids.iter().any(|id| id.id == entity_type.id),
-            })
-    }
-
     pub fn read_data(data: &NbtTag) -> Option<Self> {
         let compound = data.extract_compound()?;
         let slot = EquipmentSlot::get_from_name(compound.get_string("slot")?)?;
@@ -717,10 +696,10 @@ impl EquippableImpl {
         let can_be_sheared = compound.get_bool("can_be_sheared").unwrap_or(false);
         let equip_sound = get_idor(compound, "equip_sound", Sound::ItemArmorEquipGeneric);
         let shearing_sound = get_idor(compound, "shearing_sound", Sound::ItemShearsSnip);
-        // A present but malformed restriction rejects the component instead of lifting it.
-        let allowed_entities = match compound.get("allowed_entities") {
-            Some(nbt) => Some(IDSet::<EntityType>::read(nbt)?),
-            None => None,
+        let allowed_entities = if let Some(nbt) = compound.get("allowed_entities") {
+            IDSet::<EntityType>::read(nbt)
+        } else {
+            None
         };
         Some(Self {
             slot,

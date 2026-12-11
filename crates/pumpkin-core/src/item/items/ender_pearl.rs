@@ -11,7 +11,6 @@ use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::statistic::StatisticCategory;
-use pumpkin_util::math::vector3::Vector3;
 
 pub struct EnderPearlItem;
 
@@ -26,20 +25,13 @@ const POWER: f32 = 1.5;
 const DIVERGENCE: f32 = 1.0;
 const THROW_SOUND_VOLUME: f32 = 0.5;
 
-/// Vanilla `ThrowableItemProjectile` spawns thrown items at `shooter.getEyeY() - 0.1`.
-const THROW_SPAWN_Y_OFFSET: f64 = 0.1;
-
-fn throw_spawn_pos(feet: Vector3<f64>, eye_y: f64) -> Vector3<f64> {
-    Vector3::new(feet.x, eye_y - THROW_SPAWN_Y_OFFSET, feet.z)
-}
-
 impl ItemBehaviour for EnderPearlItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: pumpkin_util::Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, pumpkin_util::Hand::Right);
     }
 
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         _item: &Item,
         player: &Player,
@@ -65,12 +57,11 @@ impl ItemBehaviour for EnderPearlItem {
             0.4 / (rng().random::<f32>() * 0.4 + 0.8),
         );
 
-        let spawn_pos = throw_spawn_pos(position, player.get_entity().get_eye_y());
-        let entity = Entity::new(world.clone(), spawn_pos, &EntityType::ENDER_PEARL);
+        let entity = Entity::new(world.clone(), position, &EntityType::ENDER_PEARL);
         let pearl = EnderPearlEntity::new_shot(entity, player.get_entity());
         pearl
             .thrown
-            .shoot_from_rotation(player.get_entity(), pitch, yaw, ROLL, POWER, DIVERGENCE);
+            .set_velocity_from(pitch, yaw, ROLL, POWER, DIVERGENCE);
         world.spawn_entity(Arc::new(pearl));
 
         let item_id = stack.item.id;

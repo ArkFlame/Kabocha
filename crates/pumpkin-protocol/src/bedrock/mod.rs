@@ -30,7 +30,7 @@ pub enum SubClient {
 }
 
 impl SubClient {
-    /// Converts a 2-bit game-packet header field (`0..=3`) into a `SubClient`.
+    /// Converts a 2-bit game-packet header field (`0..=3`) into a [`SubClient`].
     #[must_use]
     pub const fn from_u8(value: u8) -> Option<Self> {
         match value {

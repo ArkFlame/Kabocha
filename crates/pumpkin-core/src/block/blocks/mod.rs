@@ -1,6 +1,3 @@
-// Blocks that plugins register at runtime
-pub mod dynamic;
-
 // Portals & dimension blocks
 pub mod end_gateway;
 pub mod end_portal;
@@ -63,7 +60,6 @@ pub mod conduit;
 pub mod flower_pots;
 pub mod jukebox;
 pub mod lectern;
-pub mod lodestone;
 pub mod shelf;
 pub mod signs;
 pub mod skull_block;

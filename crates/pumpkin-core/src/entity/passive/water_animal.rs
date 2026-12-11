@@ -1,5 +1,6 @@
 use pumpkin_data::damage::DamageType;
 
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     EntityBase,
     breath::{DROWNING_DAMAGE, MAX_AIR},
@@ -8,12 +9,10 @@ use crate::entity::{
 };
 
 pub const AMBIENT_SOUND_INTERVAL: i32 = 120;
-/// Vanilla `WaterAnimal` refills air to `Entity.TOTAL_AIR_SUPPLY` (300 ticks).
-pub const WATER_ANIMAL_MAX_AIR_SUPPLY: i32 = MAX_AIR;
 
 pub trait WaterAnimal: Mob {
-    fn water_animal_spawn_obstruction(&self, world: &crate::world::World) -> bool {
-        check_spawn_obstruction(self, world)
+    fn water_animal_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
+        check_spawn_obstruction(self, level)
     }
 
     fn handle_air_supply(&self, pre_tick_air_supply: i32, caller: &dyn EntityBase) {
@@ -35,9 +34,9 @@ pub trait WaterAnimal: Mob {
 
 pub(super) fn check_spawn_obstruction<M: Mob + ?Sized>(
     mob: &M,
-    world: &crate::world::World,
+    level: &dyn SpawnRuleLevel,
 ) -> bool {
-    world.is_unobstructed(mob.get_entity())
+    level.world().is_unobstructed(mob.get_entity())
 }
 
 pub(super) fn handle_air_supply<M: Mob + ?Sized>(

@@ -1,14 +1,14 @@
-use pumpkin_data::Block;
 use pumpkin_data::HorizontalFacingExt;
 use pumpkin_data::block_properties::WhiteBedLikeProperties;
 use pumpkin_data::entity::EntityPose;
 use pumpkin_data::tag::{Block as BlockTag, Taggable};
 use pumpkin_data::tracked_data;
+use pumpkin_data::{Block, BlockState};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::math::wrap_degrees;
 
-use crate::block::blocks::bed::{BedBlock, player_sleep_height, sleep_height};
+use crate::block::blocks::bed::BedBlock;
 use crate::entity::EntityBase;
 use crate::entity::ai::brain::memory::types;
 
@@ -20,7 +20,10 @@ const STAND_UP_HEIGHT: f64 = 0.1;
 impl VillagerEntity {
     #[must_use]
     pub fn is_sleeping(&self) -> bool {
-        self.get_entity().pose.load() == EntityPose::Sleeping
+        self.sleeping_pos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     pub fn start_sleeping(&self, bed_pos: BlockPos) -> bool {
@@ -29,16 +32,12 @@ impl VillagerEntity {
         if !block.has_tag(&BlockTag::MINECRAFT_BEDS) {
             return false;
         }
-        if sleep_height(state).is_none() {
+        let Some(height) = get_sleep_height(state) else {
             return false;
-        }
-        let sleep_height = player_sleep_height(&world, bed_pos, state);
+        };
 
-        self.get_entity().set_pos(
-            bed_pos
-                .to_f64()
-                .add_raw(0.0, sleep_height + ADJUST_HEIGHT, 0.0),
-        );
+        self.get_entity()
+            .set_pos(bed_pos.to_f64().add_raw(0.0, height + ADJUST_HEIGHT, 0.0));
         BedBlock::set_occupied(true, &world, block, &bed_pos, state.id);
         self.get_entity().set_pose(EntityPose::Sleeping);
         self.get_entity()
@@ -64,13 +63,6 @@ impl VillagerEntity {
             let block = Block::from_state_id(state_id);
             if block.has_tag(&BlockTag::MINECRAFT_BEDS) {
                 BedBlock::set_occupied(false, &world, block, &bed_pos, state_id);
-                // AbstractBedBlock#onStopSleeping destroys beds whose rule has
-                // destroyOnLeave, straw beds included.
-                if block == &Block::STRAW_BED {
-                    crate::block::blocks::straw_bed::StrawBedBlock::destroy_after_use(
-                        &world, bed_pos,
-                    );
-                }
 
                 let facing = WhiteBedLikeProperties::from_state_id(state_id)
                     .facing
@@ -127,6 +119,13 @@ impl VillagerEntity {
         };
         let world = self.get_entity().world.load();
         let (block, state) = world.get_block_and_state(&bed_pos);
-        block.has_tag(&BlockTag::MINECRAFT_BEDS) && sleep_height(state).is_some()
+        block.has_tag(&BlockTag::MINECRAFT_BEDS) && get_sleep_height(state).is_some()
     }
+}
+
+fn get_sleep_height(state: &BlockState) -> Option<f64> {
+    state
+        .get_block_collision_shapes()
+        .map(|shape| shape.max.y)
+        .reduce(f64::max)
 }

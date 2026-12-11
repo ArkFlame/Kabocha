@@ -24,13 +24,11 @@ use pumpkin_protocol::bedrock::{
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::CMerchantOffers;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
 
 use crate::entity::ageable::{AgeableData, AgeableMob};
 use crate::entity::ai::brain::Brain;
 use crate::entity::ai::brain::memory::PackedMemories;
-use crate::entity::ai::brain::memory::types;
 use crate::entity::mob::conversion::{ConversionParams, convert_to};
 use crate::entity::mob::spawn::EntitySpawnReason;
 use crate::entity::player::Player;
@@ -38,9 +36,6 @@ use crate::entity::{
     Entity, EntityBase,
     experience_orb::ExperienceOrbEntity,
     mob::{Mob, MobEntity},
-};
-use crate::plugin::api::events::entity::{
-    VillagerAcquireTradeEvent, VillagerCareerChangeEvent, VillagerReplenishTradeEvent,
 };
 use crate::world::World;
 use rand::RngExt;
@@ -650,8 +645,6 @@ impl VillagerEntity {
             let mut rng = StdRng::from_rng(&mut rand::rng());
             let mut remaining_trades = trade_set.trades.clone();
             let mut added = 0;
-            let entity_id = self.get_entity().entity_id;
-            let server = self.get_entity().world.load().server.upgrade();
             while added < trade_set.amount && !remaining_trades.is_empty() {
                 let index = rng.random_range(0..remaining_trades.len());
                 let trade = remaining_trades.remove(index);
@@ -709,17 +702,6 @@ impl VillagerEntity {
                         apply_stew_effect(&mut rng, &mut output, effects);
                     }
                     DynamicTradeModifier::Potion(potion) => apply_potion(&mut output, potion),
-                }
-                if let Some(server) = &server {
-                    let mut event = VillagerAcquireTradeEvent {
-                        entity_id,
-                        recipe_index: new_offers.len() as i32,
-                        cancelled: false,
-                    };
-                    server.plugin_manager.fire_blocking(server, &mut event);
-                    if event.cancelled {
-                        continue;
-                    }
                 }
                 new_offers.push(pumpkin_protocol::java::client::play::MerchantOffer {
                     base_cost_a: ItemStackSerializer(Cow::Owned(base_cost_a)),
@@ -834,11 +816,6 @@ impl VillagerEntity {
             (offer.xp, offer.reward_exp)
         };
 
-        // Vanilla `notifyTrade` resets the ambient-sound timer after every trade.
-        self.mob_entity
-            .ambient_sound_time
-            .store(-self.get_ambient_sound_interval(), Ordering::Relaxed);
-
         let mut pop_xp = 3 + self.get_random().random_range(0..4);
         let current_xp = self.xp.fetch_add(xp_gain, Ordering::Relaxed) + xp_gain;
         let villager_data = *self
@@ -860,17 +837,6 @@ impl VillagerEntity {
         {
             self.increase_profession_level_on_update
                 .store(true, Ordering::Relaxed);
-            // Vanilla grants level-up regeneration inside `rewardTradeXp` immediately,
-            // not on the following `aiStep`.
-            self.mob_entity.living_entity.add_effect(Effect {
-                effect_type: &StatusEffect::REGENERATION,
-                duration: 200,
-                amplifier: 0,
-                ambient: false,
-                show_particles: true,
-                show_icon: true,
-                blend: false,
-            });
             pop_xp += 5;
         }
 
@@ -883,7 +849,6 @@ impl VillagerEntity {
         }
 
         if let Some(player) = world.get_player_by_uuid(player_uuid) {
-            trigger_trade_advancement(&player);
             self.resend_offers_to_player(&player);
         }
     }
@@ -960,6 +925,23 @@ impl VillagerEntity {
         self.send_trade_offers(&player, sync_id, &offers, villager_data);
     }
 
+    fn notify_trading_player_offers_updated(&self) {
+        if self
+            .trading_player
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+            && let Some(villager) = self
+                .self_weak
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(Weak::upgrade)
+        {
+            villager.resend_offers_to_trading_player();
+        }
+    }
+
     pub fn should_restock(&self, game_time: i64, day: i64) -> bool {
         let half_day_passed_time = self.last_restock_time.load(Ordering::Relaxed) + 12_000;
         let mut is_new_day = game_time > half_day_passed_time;
@@ -972,45 +954,18 @@ impl VillagerEntity {
         self.allowed_to_restock(game_time) && self.needs_to_restock()
     }
 
-    /// Fires `VillagerReplenishTradeEvent` per offer and resets uses unless a plugin cancelled it.
-    fn replenish_offers(&self) {
-        let server = self.get_entity().world.load().server.upgrade();
-        let entity_id = self.get_entity().entity_id;
-        let restock_quantities: Vec<i32> = self
-            .offers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|offer| offer.max_uses)
-            .collect();
-        let mut reset = vec![true; restock_quantities.len()];
-        if let Some(server) = &server {
-            for (quantity, do_reset) in restock_quantities.iter().zip(reset.iter_mut()) {
-                let mut event = VillagerReplenishTradeEvent {
-                    entity_id,
-                    restock_quantity: *quantity,
-                    cancelled: false,
-                };
-                server.plugin_manager.fire_blocking(server, &mut event);
-                *do_reset = !event.cancelled;
-            }
-        }
-        let mut offers = self
-            .offers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (offer, do_reset) in offers.iter_mut().zip(reset) {
-            if do_reset {
+    pub fn restock(&self, game_time: i64) {
+        self.update_demand();
+        {
+            let mut offers = self
+                .offers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for offer in offers.iter_mut() {
                 offer.reset_uses();
             }
         }
-    }
-
-    pub fn restock(&self, game_time: i64) {
-        self.update_demand();
-        self.replenish_offers();
-        // Vanilla `restock` recomputes special prices for the trading player after resetting uses.
-        self.refresh_trading_player_prices(None);
+        self.notify_trading_player_offers_updated();
         self.last_restock_time.store(game_time, Ordering::Relaxed);
         self.restocks_today.fetch_add(1, Ordering::Relaxed);
     }
@@ -1063,13 +1018,18 @@ impl VillagerEntity {
     fn catch_up_demand(&self) {
         let missed_updates = 2 - self.restocks_today.load(Ordering::Relaxed);
         if missed_updates > 0 {
-            self.replenish_offers();
+            let mut offers = self
+                .offers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for offer in offers.iter_mut() {
+                offer.reset_uses();
+            }
         }
         for _ in 0..missed_updates {
             self.update_demand();
         }
-        // Vanilla `catchUpDemand` always recomputes special prices for the trading player.
-        self.refresh_trading_player_prices(None);
+        self.notify_trading_player_offers_updated();
     }
 
     fn update_demand(&self) {
@@ -1102,22 +1062,9 @@ impl VillagerEntity {
             .villager_data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let profession = data.profession_enum();
-        if let Some(server) = self.get_entity().world.load().server.upgrade() {
-            let mut event = VillagerCareerChangeEvent {
-                entity_id: self.get_entity().entity_id,
-                profession: profession.to_name().to_string(),
-                reason: "LEVEL_UP".to_string(),
-                cancelled: false,
-            };
-            server.plugin_manager.fire_blocking(&server, &mut event);
-            if event.cancelled {
-                return;
-            }
-        }
         self.set_villager_data(VillagerData::new(
             data.type_enum(),
-            profession,
+            data.profession_enum(),
             data.level.0 + 1,
         ));
         self.update_trades();
@@ -1140,8 +1087,6 @@ impl VillagerEntity {
     }
 
     pub fn open_trading_screen(&self, player: &Arc<Player>) {
-        // Vanilla `startTrading` recomputes special prices for the opening player before the screen.
-        self.update_special_prices(player);
         // Open the merchant screen and then send the current offers packet
         if let Some(sync_id) = player.open_handled_screen(self, None) {
             let offers = self
@@ -1424,19 +1369,20 @@ impl VillagerEntity {
     fn villager_ai_step(&self) {
         let world = self.get_entity().world.load();
 
-        if self.is_sleeping() {
-            // Vanilla sleeping villagers stay in bed: drop the walk target the brain
-            // may have re-issued and any momentum the move controller added.
-            self.mob_entity
-                .with_brain(self, |brain| brain.erase(types::WALK_TARGET.id()));
-            self.get_entity().set_velocity(Vector3::default());
-        }
-
         if self
             .increase_profession_level_on_update
             .swap(false, Ordering::Relaxed)
         {
             self.increase_merchant_career();
+            self.mob_entity.living_entity.add_effect(Effect {
+                effect_type: &StatusEffect::REGENERATION,
+                duration: 200,
+                amplifier: 0,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+                blend: false,
+            });
         }
 
         let last_traded_player = self
@@ -1504,13 +1450,16 @@ impl AgeableMob for VillagerEntity {
     }
 
     fn age_boundary_reached(&self) {
-        self.age_boundary_reached_super();
         self.mob_entity.request_refresh_brain();
     }
 }
 
 impl Mob for VillagerEntity {
     fn can_be_leashed(&self) -> bool {
+        false
+    }
+
+    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
         false
     }
 
@@ -1616,6 +1565,11 @@ impl Mob for VillagerEntity {
             "LastGossipDecay",
             self.last_gossip_decay_time.load(Ordering::Relaxed),
         );
+
+        let last_gossip_share = self.last_gossip_share_time.load(Ordering::Relaxed);
+        if last_gossip_share > 0 {
+            nbt.put_long("LastGossipShare", last_gossip_share);
+        }
 
         let offers = self
             .offers
@@ -1986,7 +1940,6 @@ impl Mob for VillagerEntity {
             || self.mob_entity.living_entity.is_dead_or_dying()
             || self.is_trading.load(Ordering::Relaxed)
             || self.is_sleeping()
-            || player.get_entity().is_sneaking()
         {
             return false;
         }

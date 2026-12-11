@@ -2,6 +2,7 @@ use pumpkin_util::{Hand, PermissionLvl};
 use rsa::pkcs1v15::{Signature as RsaPkcs1v15Signature, VerifyingKey};
 use rsa::signature::Verifier;
 use sha1::Sha1;
+use std::num::NonZero;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +21,7 @@ use crate::log_at_level;
 use crate::net::PlayerConfig;
 use crate::net::java::JavaClient;
 use crate::plugin::player::changed_main_hand::PlayerChangedMainHandEvent;
+use crate::plugin::player::fish::{PlayerFishEvent, PlayerFishState};
 use crate::plugin::player::item_held::PlayerItemHeldEvent;
 use crate::plugin::player::player_chat::PlayerChatEvent;
 use crate::plugin::player::player_command_preprocess::PlayerCommandPreprocessEvent;
@@ -99,9 +101,8 @@ impl PumpkinError for BlockPlacingError {
 
     fn severity(&self) -> Level {
         match self {
-            Self::BlockOutOfReach => Level::DEBUG,
             Self::BlockOutOfWorld | Self::InvalidGamemode => Level::TRACE,
-            Self::InvalidBlockFace | Self::InvalidHand => Level::WARN,
+            Self::BlockOutOfReach | Self::InvalidBlockFace | Self::InvalidHand => Level::WARN,
         }
     }
 

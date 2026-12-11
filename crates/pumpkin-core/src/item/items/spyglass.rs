@@ -4,6 +4,7 @@ use crate::entity::player::Player;
 use crate::item::{ItemBehaviour, ItemMetadata};
 use pumpkin_data::item::Item;
 use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::statistic::StatisticCategory;
 use pumpkin_util::Hand;
 
 pub struct SpyglassItem;
@@ -15,13 +16,13 @@ impl ItemMetadata for SpyglassItem {
 }
 
 impl ItemBehaviour for SpyglassItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: Hand) {
-        self.normal_use_with_rotation(item, player, 0.0, 0.0, hand);
+    fn normal_use(&self, item: &Item, player: &Player) {
+        self.normal_use_with_hand(item, player, 0.0, 0.0, Hand::Right);
     }
 
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
-        _item: &Item,
+        item: &Item,
         player: &Player,
         _yaw: f32,
         _pitch: f32,
@@ -34,6 +35,7 @@ impl ItemBehaviour for SpyglassItem {
             1.0,
             1.0,
         );
+        player.increment_stat(StatisticCategory::Used, i32::from(item.id), 1);
         let looking_at = player
             .get_target_entity(&player.world(), 128.0)
             .map(|e| format!("minecraft:{}", e.get_entity().entity_type.resource_name));
@@ -47,11 +49,6 @@ impl ItemBehaviour for SpyglassItem {
         player
             .living_entity
             .set_active_hand(hand, stack, Self::USE_DURATION);
-        player.increment_stat(
-            pumpkin_data::statistic::StatisticCategory::Used,
-            i32::from(Item::SPYGLASS.id),
-            1,
-        );
     }
 
     fn on_stopped_using(&self, _stack: &pumpkin_data::item_stack::ItemStack, player: &Player) {
@@ -64,7 +61,7 @@ impl ItemBehaviour for SpyglassItem {
         );
     }
 
-    fn get_use_duration(&self, _stack: &pumpkin_data::item_stack::ItemStack) -> i32 {
+    fn get_use_duration(&self) -> i32 {
         Self::USE_DURATION
     }
 

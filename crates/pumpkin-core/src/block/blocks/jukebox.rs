@@ -65,6 +65,14 @@ impl JukeboxBlock {
         }
     }
 
+    /// Stops the music and updates block state
+    fn stop_playing(block: &Block, position: &BlockPos, world: &Arc<World>) {
+        Self::set_record_state(false, block, position, world);
+        world.emit_game_event(GameEvent::BlockChange.name(), position.to_centered_f64());
+        world.sync_world_event(WorldEvent::SoundStopJukeboxSong, *position, 0);
+        world.update_neighbors(position, None);
+    }
+
     /// Starts playing music
     fn start_playing(position: &BlockPos, world: &Arc<World>, song_id: u32) {
         world.sync_world_event(WorldEvent::SoundPlayJukeboxSong, *position, song_id as i32);
@@ -94,23 +102,11 @@ impl BlockBehaviour for JukeboxBlock {
         let state_id = args.world.get_block_state(args.position).id;
 
         // Vanilla: if (state.get(HAS_RECORD) && world.getBlockEntity(pos) instanceof JukeboxBlockEntity lv)
-        if Self::has_record_state(args.block, state_id)
-            && args
-                .world
-                .get_block_entity(args.position)
-                .is_some_and(|entity| entity.as_any().is::<JukeboxBlockEntity>())
-        {
-            // Drop the record. clear_record runs stop_playing, which already sends the
-            // single vanilla stop game event + 1011 sound and updates neighbours while a song
-            // is playing.
+        if Self::has_record_state(args.block, state_id) {
+            // Drop the record
             Self::drop_record(args.position, args.world);
-            // Update block state and emit BLOCK_CHANGE like vanilla eject path.
-            Self::set_record_state(false, args.block, args.position, args.world);
-            args.world.emit_game_event(
-                GameEvent::BlockChange.name(),
-                args.position.to_centered_f64(),
-            );
-            args.world.update_neighbors(args.position, None);
+            // Stop the music and update block state
+            Self::stop_playing(args.block, args.position, args.world);
             return BlockActionResult::Success;
         }
 
@@ -128,15 +124,6 @@ impl BlockBehaviour for JukeboxBlock {
             return BlockActionResult::PassToDefaultBlockAction;
         }
 
-        // Vanilla: `JukeboxPlayableComponent.tryPlayStack` does nothing without the block entity,
-        // so the disc must not be consumed either.
-        let Some(block_entity) = world.get_block_entity(args.position) else {
-            return BlockActionResult::PassToDefaultBlockAction;
-        };
-        let Some(jukebox_entity) = block_entity.as_any().downcast_ref::<JukeboxBlockEntity>()
-        else {
-            return BlockActionResult::PassToDefaultBlockAction;
-        };
         let item_stack = &mut *args.item_stack;
 
         // Vanilla: JukeboxPlayableComponent lv = stack.get(DataComponentTypes.JUKEBOX_PLAYABLE)
@@ -162,11 +149,15 @@ impl BlockBehaviour for JukeboxBlock {
         let record = item_stack.split_unless_creative(args.player.gamemode.load(), 1);
 
         // Vanilla: lv4.setStack(lv3)
-        jukebox_entity.set_world(Arc::downgrade(world));
-        jukebox_entity.set_record(record);
-        jukebox_entity.start_playing(
-            jukebox_song.length_in_ticks() + JukeboxBlockEntity::SONG_END_PADDING_TICKS,
-        );
+        if let Some(block_entity) = world.get_block_entity(args.position)
+            && let Some(jukebox_entity) = block_entity.as_any().downcast_ref::<JukeboxBlockEntity>()
+        {
+            jukebox_entity.set_world(Arc::downgrade(world));
+            jukebox_entity.set_record(record);
+            jukebox_entity.start_playing(
+                jukebox_song.length_in_ticks() + JukeboxBlockEntity::SONG_END_PADDING_TICKS,
+            );
+        }
 
         // Update block state to has_record = true
         Self::set_record_state(true, args.block, args.position, world);

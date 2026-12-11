@@ -150,7 +150,7 @@ impl TridentItem {
 }
 
 impl ItemBehaviour for TridentItem {
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         _item: &Item,
         player: &Player,
@@ -226,7 +226,7 @@ impl ItemBehaviour for TridentItem {
                     item_name: "trident".to_string(),
                     cancelled: false,
                 };
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 player.living_entity.clear_active_hand();
                 return;
@@ -259,7 +259,7 @@ impl ItemBehaviour for TridentItem {
         player.gamemode.load() != GameMode::Creative
     }
 
-    fn get_use_duration(&self, _stack: &ItemStack) -> i32 {
+    fn get_use_duration(&self) -> i32 {
         Self::USE_DURATION
     }
 

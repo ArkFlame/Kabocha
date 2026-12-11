@@ -1,6 +1,5 @@
 [package]
 name = "pumpkin-world"
-
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -61,10 +60,6 @@ name = "chunk"
 harness = false
 
 [[bench]]
-name = "palette_packing"
-harness = false
-
-[[bench]]
 name = "chunk_io"
 harness = false
 
@@ -74,14 +69,6 @@ harness = false
 
 [[bench]]
 name = "chunk_gen_concurrent"
-harness = false
-
-[[bench]]
-name = "lighting"
-harness = false
-
-[[bench]]
-name = "chunk_memory"
 harness = false
 
 [[bench]]
@@ -97,18 +84,5 @@ name = "template_pool"
 harness = false
 
 
-[target.'cfg(all(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu")), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-pumpkin-profiler = { workspace = true, optional = true }
-
-[features]
-memory-profiler = ["dep:pumpkin-profiler"]
-
 [lints]
 workspace = true
-
-[package.metadata.cargo-machete]
-ignored = ["serde_json"]
-
-[[bench]]
-name = "bedrock_palette"
-harness = false

@@ -3,8 +3,8 @@ use std::sync::Mutex;
 
 use crate::block::blocks::redstone::block_receives_redstone_power;
 use crate::block::{
-    GetComparatorOutputArgs, GetScreenHandlerFactoryArgs, OnEntityCollisionArgs,
-    OnNeighborUpdateArgs, OnPlaceArgs, PathComputationType, PlacedArgs,
+    GetComparatorOutputArgs, GetScreenHandlerFactoryArgs, OnNeighborUpdateArgs, OnPlaceArgs,
+    PathComputationType, PlacedArgs,
 };
 use crate::block::{
     registry::BlockActionResult,
@@ -54,27 +54,9 @@ pub struct HopperBlock;
 
 type HopperLikeProperties = pumpkin_data::block_properties::HopperLikeProperties;
 
+// TODO vanilla `HopperBlock.entityInside`: an item entity touching `SUCK_AABB` is pulled in right away
+// (through `tryMoveItems`, so the cooldown still applies), not only on the hopper's own transfer tick.
 impl BlockBehaviour for HopperBlock {
-    fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
-        // Vanilla `HopperBlock.entityInside`: only item entities reach the hopper block entity.
-        let Some(item_entity) = args.entity.get_item_entity() else {
-            return;
-        };
-        let Some(block_entity) = args.world.get_block_entity(args.position) else {
-            return;
-        };
-        let Some(hopper) = block_entity.as_any().downcast_ref::<HopperBlockEntity>() else {
-            return;
-        };
-        let entity_box = args.entity.get_entity().bounding_box.load();
-        hopper.entity_inside(
-            args.world,
-            HopperLikeProperties::from_state_id(args.state.id),
-            item_entity,
-            &entity_box,
-        );
-    }
-
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
         if let Some(factory) = self.get_screen_handler_factory(GetScreenHandlerFactoryArgs {
             server: args.server,
@@ -149,10 +131,28 @@ impl BlockBehaviour for HopperBlock {
 }
 
 fn check_powered_state(world: &Arc<World>, pos: &BlockPos, state_id: BlockStateId, block: &Block) {
-    let signal = !block_receives_redstone_power(world, pos);
+    let powered = block_receives_redstone_power(world, pos);
     let mut state = HopperLikeProperties::from_state_id(state_id);
-    if signal != state.enabled {
-        state.enabled = signal;
-        world.set_block_state(pos, state.to_state_id(block), BlockFlags::NOTIFY_LISTENERS);
+    let was_powered = !state.enabled;
+    if powered != was_powered {
+        let Some(powered) = crate::block::blocks::redstone::fire_block_redstone_event(
+            world,
+            *pos,
+            state_id,
+            was_powered,
+            powered,
+        ) else {
+            return;
+        };
+        let signal = !powered;
+        if signal != state.enabled {
+            state.enabled = signal;
+            world.set_block_state_if(
+                pos,
+                state.to_state_id(block),
+                BlockFlags::NOTIFY_LISTENERS,
+                |current| current == state_id,
+            );
+        }
     }
 }

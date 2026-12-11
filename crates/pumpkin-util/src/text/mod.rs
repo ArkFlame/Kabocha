@@ -906,20 +906,12 @@ impl TextComponentBase {
     }
 }
 
-/// Converts text-component NBT to JSON, interpreting decoration bytes as booleans.
-/// Numeric fields outside those decorations retain their numeric values.
 fn nbt_compound_to_json(compound: &pumpkin_nbt::NbtCompound) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for (k, v) in &compound.child_tags {
-        let value = match (k.as_ref(), v) {
-            (
-                "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated",
-                pumpkin_nbt::tag::NbtTag::Byte(value),
-            ) => serde_json::Value::Bool(*value != 0),
-            _ => nbt_tag_to_json(v),
-        };
-        map.insert(k.to_string(), value);
-    }
+    let map = compound
+        .child_tags
+        .iter()
+        .map(|(k, v)| (k.to_string(), nbt_tag_to_json(v)))
+        .collect();
     serde_json::Value::Object(map)
 }
 
@@ -1058,7 +1050,6 @@ impl TextComponentBase {
                 translate,
                 bedrock_translate,
                 with: _,
-                bedrock_with: _,
             } => {
                 let key = bedrock_translate.as_deref().unwrap_or(translate.as_ref());
                 let _ = write!(text, "%{key}");
@@ -1146,11 +1137,9 @@ impl TextComponentBase {
                 translate,
                 bedrock_translate,
                 with,
-                bedrock_with,
             } => {
                 let key = bedrock_translate.as_ref().unwrap_or(translate);
-                let args = bedrock_with.as_ref().unwrap_or(with);
-                text.push_str(&get_translation_text(key.to_string(), locale, args.clone()));
+                text.push_str(&get_translation_text(key.to_string(), locale, with.clone()));
             }
             TextContent::EntityNames { selector, .. } => text.push_str(selector),
             TextContent::Keybind { keybind } => text.push_str(keybind),
@@ -1190,7 +1179,6 @@ impl TextComponentBase {
                 translate,
                 bedrock_translate,
                 with,
-                bedrock_with: _,
             } => {
                 let key = bedrock_translate.as_ref().unwrap_or(&translate);
                 get_translation_text(format!("minecraft:{key}"), locale, with)
@@ -1273,20 +1261,16 @@ impl TextComponentBase {
                 translate,
                 bedrock_translate,
                 with,
-                bedrock_with,
             } => {
                 let mut translated_with = vec![];
                 for w in with {
                     translated_with.push(w.to_translated());
                 }
-                let translated_bedrock_with =
-                    bedrock_with.map(|args| args.into_iter().map(Self::to_translated).collect());
                 Self {
                     content: Box::new(TextContent::Translate {
                         translate,
                         bedrock_translate,
                         with: translated_with,
-                        bedrock_with: translated_bedrock_with,
                     }),
                     style: self.style,
                     extra: self.extra,
@@ -1374,16 +1358,6 @@ impl TextComponent {
     /// Parses a text component from its NBT representation
     #[must_use]
     pub fn from_nbt(tag: &pumpkin_nbt::tag::NbtTag) -> Self {
-        // Datapacks made for 1.21.4 and older store components as JSON strings.
-        // Decode those instead of showing the raw JSON as literal text.
-        if let pumpkin_nbt::tag::NbtTag::String(value) = tag {
-            let trimmed = value.trim_start();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(component) = serde_json::from_str::<Self>(value)
-            {
-                return component;
-            }
-        }
         Self::deserialize(nbt_de::TagDeserializer(tag)).unwrap_or_else(|_| Self::empty())
     }
 
@@ -1422,7 +1396,6 @@ impl TextComponent {
                 translate: key.into(),
                 bedrock_translate: None,
                 with: with.into().into_iter().map(|x| x.0).collect(),
-                bedrock_with: None,
             }),
             style: Box::new(Style::default()),
             extra: vec![],
@@ -1457,35 +1430,6 @@ impl TextComponent {
                 translate: java_key.into(),
                 bedrock_translate: Some(bedrock_key.into()),
                 with: with.into().into_iter().map(|x| x.0).collect(),
-                bedrock_with: None,
-            }),
-            style: Box::new(Style::default()),
-            extra: vec![],
-        })
-    }
-
-    /// Creates a translation with separate Java and Bedrock substitution lists.
-    ///
-    /// Some command feedback lines order their arguments differently on the two
-    /// editions, so a single shared list cannot satisfy both clients.
-    #[must_use]
-    pub fn translate_cross_with<
-        K1: Into<Cow<'static, str>>,
-        K2: Into<Cow<'static, str>>,
-        W1: Into<Vec<Self>>,
-        W2: Into<Vec<Self>>,
-    >(
-        java_key: K1,
-        bedrock_key: K2,
-        with: W1,
-        bedrock_with: W2,
-    ) -> Self {
-        Self(TextComponentBase {
-            content: Box::new(TextContent::Translate {
-                translate: java_key.into(),
-                bedrock_translate: Some(bedrock_key.into()),
-                with: with.into().into_iter().map(|x| x.0).collect(),
-                bedrock_with: Some(bedrock_with.into().into_iter().map(|x| x.0).collect()),
             }),
             style: Box::new(Style::default()),
             extra: vec![],
@@ -1712,12 +1656,6 @@ impl TextComponent {
             .clone()
             .to_translated()
             .to_nbt_compound_for_version(version)
-    }
-
-    /// Converts this component to an `NbtTag` for the latest Minecraft version.
-    #[must_use]
-    pub fn to_nbt_tag(&self) -> pumpkin_nbt::tag::NbtTag {
-        self.to_nbt_tag_for_version(&JavaMinecraftVersion::V_26_3)
     }
 
     /// Converts this component to an `NbtTag` for a specific Minecraft version.
@@ -2223,12 +2161,6 @@ pub enum TextContent {
             deserialize_with = "short_form::arguments"
         )]
         with: Vec<TextComponentBase>,
-        /// Substitution parameters used only for Bedrock translation packets.
-        ///
-        /// The two editions order the arguments of some lines differently, so
-        /// one shared list cannot satisfy both. None means reuse with.
-        #[serde(skip, default)]
-        bedrock_with: Option<Vec<TextComponentBase>>,
     },
     /// Displays the name of one or more entities found by a selector.
     EntityNames {
@@ -2295,27 +2227,6 @@ mod test {
     };
     use crate::version::JavaMinecraftVersion;
     use std::borrow::Cow;
-
-    #[test]
-    fn bedrock_translation_uses_its_own_arguments() {
-        use crate::text::TextContent;
-        use crate::translation::Locale;
-        let key = "commands.scoreboard.players.get.success";
-        let shared = TextComponent::from_content(TextContent::Translate {
-            translate: key.into(),
-            bedrock_translate: None,
-            with: vec![TextComponent::text("1").0],
-            bedrock_with: None,
-        });
-        let split = TextComponent::translate_cross_with(
-            key,
-            key,
-            [TextComponent::text("1")],
-            [TextComponent::text("7")],
-        );
-        assert_eq!(shared.0.to_bedrock_legacy(Locale::EnUs), "1");
-        assert_eq!(split.0.to_bedrock_legacy(Locale::EnUs), "7");
-    }
 
     #[test]
     fn serialize_text_component() {
@@ -2440,7 +2351,6 @@ mod test {
         assert!(click.get_string("value").is_none());
     }
 
-    /// Checks that true and false NBT decoration bytes preserve the component's text and colour.
     #[test]
     fn sign_click_actions_round_trip_through_json_and_nbt() {
         let show = TextComponent::text("dialog").click_event(ClickEvent::ShowDialog {
@@ -2482,18 +2392,8 @@ mod test {
         let mut styled = pumpkin_nbt::compound::NbtCompound::new();
         styled.put_string("text", "hi".to_string());
         styled.put_string("color", "red".to_string());
-        styled.put_byte("bold", 1);
-        styled.put_byte("italic", 0);
-        styled.put_byte("underlined", 1);
-        styled.put_byte("strikethrough", 0);
-        styled.put_byte("obfuscated", 1);
         let component = TextComponent::from_nbt(&pumpkin_nbt::tag::NbtTag::Compound(styled));
         assert_eq!(component.0.style.color, Some(Color::Named(NamedColor::Red)));
-        assert_eq!(component.0.style.bold, Some(true));
-        assert_eq!(component.0.style.italic, Some(false));
-        assert_eq!(component.0.style.underlined, Some(true));
-        assert_eq!(component.0.style.strikethrough, Some(false));
-        assert_eq!(component.0.style.obfuscated, Some(true));
         assert_eq!(component.get_text(), "hi");
     }
 
@@ -2625,7 +2525,7 @@ mod test {
 
 #[cfg(test)]
 mod custom_name_nbt_tests {
-    use super::{ARGBColor, HoverEvent, TextComponent};
+    use super::TextComponent;
     use pumpkin_nbt::tag::NbtTag;
 
     #[test]
@@ -2712,25 +2612,6 @@ mod custom_name_nbt_tests {
         let style = serde_json::from_str::<TextComponent>(json).unwrap().0.style;
         assert_eq!(style.bold, None);
         assert_eq!(style.italic, Some(true));
-    }
-
-    #[test]
-    fn vanilla_shadow_color_and_single_hover_component() {
-        let component: TextComponent =
-            serde_json::from_str(r#"{"text":"x","shadow_color":-16777216}"#).unwrap();
-        assert_eq!(
-            component.0.style.shadow_color,
-            Some(ARGBColor::from_argb_int(-16777216))
-        );
-
-        let component: TextComponent = serde_json::from_str(
-            r#"{"text":"x","hover_event":{"action":"show_text","value":{"text":"h"}}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            component.0.style.hover_event,
-            Some(HoverEvent::ShowText { value }) if value.len() == 1
-        ));
     }
 
     #[test]
@@ -2857,14 +2738,6 @@ mod custom_name_nbt_tests {
         name.put("extra", NbtTag::List(vec![NbtTag::Compound(inner)]));
         let component = TextComponent::from_nbt(&NbtTag::Compound(name));
         assert_eq!(component.get_text(), "Navigator");
-    }
-
-    #[test]
-    fn legacy_json_string_tag_is_decoded() {
-        let tag = NbtTag::String(r#"{"text":"Car","color":"blue","italic":false}"#.into());
-        let component = TextComponent::from_nbt(&tag);
-        assert!(component.0.style.color.is_some());
-        assert_eq!(component.get_text(), "Car");
     }
 
     #[test]

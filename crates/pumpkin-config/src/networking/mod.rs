@@ -7,7 +7,6 @@ use crate::LANBroadcastConfig;
 use bedrock::BedrockConfig;
 use java::JavaConfig;
 
-pub(crate) mod address;
 /// Authentication configuration.
 pub mod auth;
 /// Bedrock protocol networking configuration.
@@ -54,7 +53,7 @@ pub struct NetworkingConfig {
     #[toml(default = Self::default().lan_broadcast)]
     pub lan_broadcast: LANBroadcastConfig,
     /// Java Edition configuration settings.
-    #[toml(default = Self::default().java)]
+    #[toml(default = Self::default().java, with = java)]
     pub java: JavaConfig,
     /// Bedrock Edition configuration settings.
     #[toml(default = Self::default().bedrock)]

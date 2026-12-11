@@ -39,9 +39,7 @@ use pumpkin_data::data_component_impl::BucketEntityDataImpl;
 use pumpkin_data::environment_attribute::Activity;
 
 const TICKS_TO_BE_FROG: i32 = 24000;
-// Vanilla `Tadpole#ageUp` passes 0.15F to `playSound` for the grow-up sound only.
-// Tadpole does not override `getSoundVolume`, so flop, hurt and death play at 1.0.
-const SOUND_VOLUME: f32 = 0.15;
+const GROW_UP_SOUND_VOLUME: f32 = 0.15;
 const MAX_TURN_X: i32 = 85;
 const MAX_TURN_Y: i32 = 10;
 const IN_WATER_SPEED_MODIFIER: f32 = 0.02;
@@ -127,11 +125,10 @@ impl TadpoleEntity {
             .get_entity_by_id(entity.entity_id)
             .is_none()
         {
-            self.set_age(0);
             return;
         }
         let dimensions = entity.get_dimensions(entity.pose.load());
-        let converted = convert_to(
+        convert_to(
             self,
             &EntityType::FROG,
             ConversionParams::single(false, false),
@@ -143,13 +140,9 @@ impl TadpoleEntity {
                     .store(true, Relaxed);
                 frog.get_entity()
                     .fudge_position_after_size_change_of(frog, dimensions);
-                self.play_entity_sound(Sound::EntityTadpoleGrowUp, SOUND_VOLUME, 1.0);
+                self.play_entity_sound(Sound::EntityTadpoleGrowUp, GROW_UP_SOUND_VOLUME, 1.0);
             },
         );
-        if converted.is_none() {
-            // Vanilla resets the age after a failed or canceled conversion so it does not retry every tick.
-            self.set_age(0);
-        }
     }
 
     fn is_food(item_stack: &ItemStack) -> bool {
@@ -224,8 +217,7 @@ impl Mob for TadpoleEntity {
             );
             return true;
         }
-        self.get_mob_entity()
-            .mob_interact(player, item_stack, self.can_be_leashed())
+        false
     }
 }
 
@@ -260,8 +252,6 @@ impl crate::entity::custom_sound::CustomSound for TadpoleEntity {
 }
 
 impl Bucketable for TadpoleEntity {
-    // Vanilla Tadpole overrides fromBucket to always return true and makes
-    // setFromBucket a no-op, unlike other AbstractFish.
     fn is_from_bucket(&self) -> bool {
         true
     }
@@ -293,68 +283,5 @@ impl Bucketable for TadpoleEntity {
             self.set_age(age);
         }
         self.set_age_locked(nbt.get_bool("AgeLocked").unwrap_or(false));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::entity::ai::test_support::world;
-    use crate::entity::custom_sound::CustomSound;
-    use pumpkin_util::math::vector3::Vector3;
-
-    #[tokio::test]
-    async fn tadpole_is_always_from_bucket() -> Result<(), Box<dyn std::error::Error>> {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let tadpole = TadpoleEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(0.0, 64.0, 0.0),
-            &EntityType::TADPOLE,
-        ));
-        let bucketable = tadpole.as_bucketable().ok_or("missing Bucketable")?;
-        // Vanilla Tadpole fromBucket returns true regardless of any stored bucket flag.
-        assert!(bucketable.is_from_bucket());
-        bucketable.set_from_bucket(false);
-        assert!(bucketable.is_from_bucket());
-        let mut nbt = NbtCompound::new();
-        nbt.put_bool("FromBucket", false);
-        tadpole.fish_read_nbt(&nbt);
-        assert!(bucketable.is_from_bucket());
-        world.level.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn tadpole_resets_age_when_frog_conversion_fails()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        // Not added to the world, so the conversion cannot run and must reset the age.
-        let tadpole = TadpoleEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(0.0, 64.0, 0.0),
-            &EntityType::TADPOLE,
-        ));
-        tadpole.set_age(TICKS_TO_BE_FROG);
-        assert_eq!(tadpole.age.load(Relaxed), 0);
-        world.level.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn tadpole_sound_volume_matches_vanilla() -> Result<(), Box<dyn std::error::Error>> {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let tadpole = TadpoleEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(0.0, 64.0, 0.0),
-            &EntityType::TADPOLE,
-        ));
-        // Vanilla Tadpole does not override getSoundVolume; only the grow-up sound is 0.15.
-        let sound = tadpole.as_custom_sound().ok_or("missing CustomSound")?;
-        assert!((CustomSound::sound_volume(sound) - 1.0).abs() < f32::EPSILON);
-        world.level.shutdown().await;
-        Ok(())
     }
 }

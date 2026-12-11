@@ -16,32 +16,25 @@ pub fn stroll(speed_modifier: f32) -> OneShot {
     stroll_with_water(speed_modifier, true)
 }
 
-/// [`stroll`] that, unless `may_stroll_from_water`, only starts out of water.
 #[must_use]
-pub fn stroll_with_water(speed_modifier: f32, may_stroll_from_water: bool) -> OneShot {
-    land_stroll(
-        speed_modifier,
-        MAX_XZ_DIST,
-        MAX_Y_DIST,
-        may_stroll_from_water,
+pub fn stroll_with_distance(speed_modifier: f32, max_xz_dist: i32, max_y_dist: i32) -> OneShot {
+    OneShot::new(
+        "RandomStroll",
+        vec![(types::WALK_TARGET.id(), MemoryStatus::ValueAbsent)],
+        move |tick| {
+            let target = land_random_pos::get_pos(tick.mob, max_xz_dist, max_y_dist);
+            tick.state.set_optional(
+                types::WALK_TARGET,
+                target.map(|pos| WalkTarget::from_vec(pos, speed_modifier, 0)),
+            );
+            true
+        },
     )
 }
 
+/// [`stroll`] that, unless `may_stroll_from_water`, only starts out of water.
 #[must_use]
-pub fn stroll_with_distance(
-    speed_modifier: f32,
-    horizontal_distance: i32,
-    vertical_distance: i32,
-) -> OneShot {
-    land_stroll(speed_modifier, horizontal_distance, vertical_distance, true)
-}
-
-fn land_stroll(
-    speed_modifier: f32,
-    horizontal_distance: i32,
-    vertical_distance: i32,
-    may_stroll_from_water: bool,
-) -> OneShot {
+pub fn stroll_with_water(speed_modifier: f32, may_stroll_from_water: bool) -> OneShot {
     OneShot::new(
         "RandomStroll",
         vec![(types::WALK_TARGET.id(), MemoryStatus::ValueAbsent)],
@@ -49,7 +42,7 @@ fn land_stroll(
             if !may_stroll_from_water && tick.mob.get_entity().is_in_water() {
                 return false;
             }
-            let target = land_random_pos::get_pos(tick.mob, horizontal_distance, vertical_distance);
+            let target = land_random_pos::get_pos(tick.mob, MAX_XZ_DIST, MAX_Y_DIST);
             tick.state.set_optional(
                 types::WALK_TARGET,
                 target.map(|pos| WalkTarget::from_vec(pos, speed_modifier, 0)),
@@ -146,61 +139,4 @@ fn get_target_fly_pos(
         wander_direction.z,
         f64::from(std::f32::consts::FRAC_PI_2),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::Ordering;
-
-    use pumpkin_data::entity::EntityType;
-    use pumpkin_util::math::vector3::Vector3;
-
-    use super::*;
-    use crate::entity::ai::brain::BrainTick;
-    use crate::entity::ai::brain::behavior::BehaviorControl;
-    use crate::entity::ai::test_support::world;
-    use crate::entity::passive::cow::CowEntity;
-    use crate::entity::{Entity, EntityBase};
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    fn starts(mut behavior: OneShot, in_water: bool) -> Result<bool, Box<dyn std::error::Error>> {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let cow = CowEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(0.5, 64.0, 0.5),
-            &EntityType::COW,
-        ));
-        cow.get_entity()
-            .touching_water
-            .store(in_water, Ordering::Relaxed);
-        let mut state = crate::entity::ai::brain::BrainState::default();
-        for id in behavior.required_memories() {
-            state.register_memory(*id);
-        }
-        let started = behavior.try_start(&mut BrainTick {
-            state: &mut state,
-            world: &world,
-            mob: &*cow,
-            time: 0,
-        });
-        Ok(started)
-    }
-
-    #[tokio::test]
-    async fn a_stroll_that_may_not_start_in_water_waits_for_dry_land() -> TestResult {
-        let not_from_water = stroll_with_water(0.15, false);
-        let from_water = stroll_with_water(0.15, true);
-        let default = stroll(0.15);
-        let results = (
-            starts(not_from_water, true)?,
-            starts(stroll_with_water(0.15, false), false)?,
-            starts(from_water, true)?,
-            starts(default, true)?,
-        );
-
-        assert_eq!(results, (false, true, true, true));
-        Ok(())
-    }
 }

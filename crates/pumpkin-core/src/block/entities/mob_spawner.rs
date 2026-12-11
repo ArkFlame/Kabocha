@@ -4,18 +4,16 @@ use std::sync::{
 };
 
 use crossbeam::atomic::AtomicCell;
-use pumpkin_data::{
-    entity::{EntityStatus, EntityType},
-    world::WorldEvent,
-};
+use pumpkin_data::{entity::EntityType, world::WorldEvent};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 
 use crate::{
     block::entities::BlockEntity, entity::EntityBase, entity::mob::spawn::finalize_spawn,
     world::World,
 };
+
+const DELAY_TAG: &str = "Delay";
 
 #[derive(Clone, Copy)]
 pub(crate) struct SpawnerParams {
@@ -30,7 +28,7 @@ pub(crate) struct SpawnerParams {
 }
 
 pub(crate) fn write_spawner_params_nbt(params: &SpawnerParams, nbt: &mut NbtCompound) {
-    nbt.put_short("Delay", params.delay as i16);
+    nbt.put_short(DELAY_TAG, params.delay as i16);
     nbt.put_short("MinSpawnDelay", params.min_delay as i16);
     nbt.put_short("MaxSpawnDelay", params.max_delay as i16);
     nbt.put_short("SpawnCount", params.spawn_count as i16);
@@ -55,7 +53,7 @@ pub(crate) fn parse_spawner_nbt(nbt: &NbtCompound) -> SpawnerParams {
             .or_else(|| nbt.get_byte(name).map(i32::from))
     };
 
-    let delay = get_num("Delay").unwrap_or(MobSpawnerBlockEntity::DEFAULT_DELAY);
+    let delay = get_num(DELAY_TAG).unwrap_or(MobSpawnerBlockEntity::DEFAULT_DELAY);
     let min_delay =
         get_num("MinSpawnDelay").unwrap_or(MobSpawnerBlockEntity::DEFAULT_MIN_SPAWN_DELAY);
     let max_delay =
@@ -125,10 +123,16 @@ fn reset_spawner_delay<F: FnOnce()>(
     on_reset();
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "mirrors vanilla BaseSpawner.serverTick as one routine"
-)]
+fn is_near_player(world: &World, position: BlockPos, required_player_range: i32) -> bool {
+    let center = position.to_centered_f64();
+    let max_player_dist_sq = f64::from(required_player_range).powi(2);
+    world.players.load().iter().any(|p| {
+        p.gamemode.load() != pumpkin_util::GameMode::Spectator
+            && p.living_entity.health.load() > 0.0
+            && p.get_entity().pos.load().squared_distance_to_vec(&center) < max_player_dist_sq
+    })
+}
+
 pub(crate) fn tick_spawner<F: FnOnce()>(
     world: &Arc<World>,
     position: BlockPos,
@@ -140,14 +144,9 @@ pub(crate) fn tick_spawner<F: FnOnce()>(
         return;
     };
 
-    let center = position.to_centered_f64();
-    let max_player_dist_sq = f64::from(params.required_player_range).powi(2);
-    let player_nearby =
-        world.players.load().iter().any(|p| {
-            p.get_entity().pos.load().squared_distance_to_vec(&center) <= max_player_dist_sq
-        });
-
-    if !player_nearby {
+    if !world.level_info.load().game_rules.spawner_blocks_work
+        || !is_near_player(world, position, params.required_player_range)
+    {
         return;
     }
 
@@ -160,37 +159,38 @@ pub(crate) fn tick_spawner<F: FnOnce()>(
         return;
     }
 
-    // Vanilla BaseSpawner bounds the nearby count with new AABB(pos).inflate(spawnRange),
-    // i.e. spawnRange + 0.5 from the block centre on every axis.
-    let search_radius = f64::from(params.spawn_range) + 0.5;
-    let count_nearby = || {
-        world
-            .entities
-            .load()
-            .iter()
-            .filter(|e| {
-                let ent = e.get_entity();
-                if ent.entity_type.id != entity_type.id {
-                    return false;
-                }
-                let pos = ent.pos.load();
-                (pos.x - center.x).abs() <= search_radius
-                    && (pos.z - center.z).abs() <= search_radius
-                    && (pos.y - center.y).abs() <= search_radius
-            })
-            .count()
-    };
+    let inflate = f64::from(params.spawn_range);
+    let search_box = pumpkin_util::math::boundingbox::BoundingBox::new(
+        Vector3::new(
+            f64::from(position.0.x) - inflate,
+            f64::from(position.0.y) - inflate,
+            f64::from(position.0.z) - inflate,
+        ),
+        Vector3::new(
+            f64::from(position.0.x + 1) + inflate,
+            f64::from(position.0.y + 1) + inflate,
+            f64::from(position.0.z + 1) + inflate,
+        ),
+    );
+    let nearby_count = world
+        .entities
+        .load()
+        .iter()
+        .filter(|e| {
+            let ent = e.get_entity();
+            ent.entity_type.id == entity_type.id && ent.bounding_box.load().intersects(&search_box)
+        })
+        .count();
+
+    if nearby_count as i32 >= params.max_nearby_entities {
+        reset_spawner_delay(delay, params.min_delay, params.max_delay, on_reset);
+        return;
+    }
 
     let spawn_range = params.spawn_range;
     let mut spawned_any = false;
     let mut cancelled_any = false;
-    let mut at_capacity = false;
     for _ in 0..params.spawn_count {
-        // Vanilla BaseSpawner re-counts per attempt, so mobs spawned earlier this tick count too.
-        if count_nearby() as i32 >= params.max_nearby_entities {
-            at_capacity = true;
-            break;
-        }
         let pos = position.0;
 
         let spawn_pos = Vector3::new(
@@ -208,7 +208,7 @@ pub(crate) fn tick_spawner<F: FnOnce()>(
             spawn_pos.z,
         )) || !crate::entity::r#type::check_spawn_rules(
             entity_type,
-            world,
+            world.as_ref(),
             &BlockPos::floored_v(spawn_pos),
             world.is_thundering(),
             crate::entity::mob::spawn::EntitySpawnReason::Spawner,
@@ -225,19 +225,10 @@ pub(crate) fn tick_spawner<F: FnOnce()>(
             position,
         );
         if let Some(server) = world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
         }
         if event.cancelled {
             cancelled_any = true;
-            continue;
-        }
-
-        // Vanilla BaseSpawner checks `mob.checkSpawnRules(level, SPAWNER)` before
-        // finalizeSpawn; for a PathfinderMob that is `getWalkTargetValue(pos) >= 0.0`.
-        if entity
-            .get_mob()
-            .is_some_and(|mob| mob.get_walk_target_value(&mob.get_entity().block_pos.load()) < 0.0)
-        {
             continue;
         }
 
@@ -248,17 +239,11 @@ pub(crate) fn tick_spawner<F: FnOnce()>(
             crate::entity::mob::spawn::EntitySpawnReason::Spawner,
             None,
         );
-        world.spawn_entity(entity.clone());
-        // Vanilla `Mob.spawnAnim` broadcasts entity event 20 (the poof) on spawner spawns.
-        world.send_entity_status(
-            entity.get_entity(),
-            EntityStatus::SilverfishMergeAnim,
-            ActorEventID::None,
-        );
+        world.spawn_entity(entity);
         world.sync_world_event(WorldEvent::ParticlesMobblockSpawn, position, 0);
         spawned_any = true;
     }
-    if spawned_any || cancelled_any || at_capacity {
+    if spawned_any || cancelled_any {
         reset_spawner_delay(delay, params.min_delay, params.max_delay, on_reset);
     }
 }
@@ -284,6 +269,13 @@ impl MobSpawnerBlockEntity {
     pub const DEFAULT_SPAWN_RANGE: i32 = 4;
     pub const DEFAULT_MAX_NEARBY_ENTITIES: i32 = 6;
     pub const DEFAULT_REQUIRED_PLAYER_RANGE: i32 = 16;
+
+    pub(crate) fn delay_changed(&self, saved: &NbtCompound) -> bool {
+        i32::from(self.delay.load(Ordering::Relaxed) as i16)
+            != saved
+                .get_numeric_int(DELAY_TAG)
+                .unwrap_or(Self::DEFAULT_DELAY)
+    }
 
     #[must_use]
     pub const fn new(position: BlockPos, entity_type: Option<&'static EntityType>) -> Self {

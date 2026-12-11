@@ -39,7 +39,14 @@ impl<'a> EnvironmentAttributes<'a> {
 
                 // Weather modifier (WeatherAttributes.RAIN and THUNDER)
                 if self.world.dimension.has_skylight {
-                    let (rain_level, thunder_level) = self.world.weather_levels();
+                    let (rain_level, thunder_level) = {
+                        let weather = self
+                            .world
+                            .weather
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (weather.rain_level, weather.thunder_level)
+                    };
                     level = Self::apply_weather_sky_light(level, rain_level, thunder_level);
                 }
                 level.clamp(0.0, 15.0)
@@ -66,22 +73,15 @@ impl<'a> EnvironmentAttributes<'a> {
                     0.0
                 }
             }
-            EnvironmentAttribute::VisualSunAngle | EnvironmentAttribute::VisualStarAngle => {
-                Self::celestial_angle_degrees(self.world.get_time_of_day())
+            EnvironmentAttribute::VisualSunAngle => {
+                super::calculate_celestial_angle(self.world.get_time_of_day()) * 360.0
             }
             EnvironmentAttribute::VisualMoonAngle => {
-                (Self::celestial_angle_degrees(self.world.get_time_of_day()) + 180.0)
+                (super::calculate_celestial_angle(self.world.get_time_of_day()) * 360.0 + 180.0)
                     .rem_euclid(360.0)
             }
             _ => 0.0,
         }
-    }
-
-    /// Vanilla `in_overworld` day timeline drives `visual/sun_angle` and
-    /// `visual/star_angle` with the same cubic-bezier keyframes, so the stars
-    /// share the sun rotation.
-    fn celestial_angle_degrees(time_of_day: i64) -> f32 {
-        super::calculate_celestial_angle(time_of_day) * 360.0
     }
 
     fn apply_weather_sky_light(mut level: f32, rain_level: f32, thunder_level: f32) -> f32 {
@@ -117,12 +117,14 @@ impl<'a> EnvironmentAttributes<'a> {
                 self.world.dimension.nether_portal_spawns_piglin
             }
             EnvironmentAttribute::GameplayCanPillagerPatrolSpawn => {
-                self.world.dimension.has_skylight
-                    && !self.world.dimension.has_fixed_time
-                    && sample_unbounded_bool_track(
+                if self.world.dimension.has_skylight && !self.world.dimension.has_fixed_time {
+                    sample_unbounded_bool_track(
                         EarlyGameTimeline::CAN_PILLAGER_PATROL_SPAWN_KEYFRAMES,
                         self.world.get_time_of_day(),
                     )
+                } else {
+                    false
+                }
             }
             EnvironmentAttribute::GameplayMonstersBurn => {
                 self.world.dimension.has_skylight
@@ -134,7 +136,15 @@ impl<'a> EnvironmentAttributes<'a> {
                     )
             }
             EnvironmentAttribute::GameplayBeesStayInHive => {
-                self.world.is_raining()
+                let raining = {
+                    let weather = self
+                        .world
+                        .weather
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    weather.raining
+                };
+                raining
                     || !self.world.dimension.has_skylight
                     || sample_bool_track(
                         DayTimeline::BEES_STAY_IN_HIVE_KEYFRAMES,
@@ -207,6 +217,7 @@ impl<'a> EnvironmentAttributes<'a> {
     }
 
     /// Evaluates a boolean environment attribute at a position.
+    // TODO: biome attribute layer (EnvironmentAttributeSystem), positional values use the dimension only
     #[must_use]
     pub fn get_value_bool(&self, attribute: EnvironmentAttribute, pos: &BlockPos) -> bool {
         self.world

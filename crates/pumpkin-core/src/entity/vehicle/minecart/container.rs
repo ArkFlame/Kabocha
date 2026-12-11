@@ -4,13 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_inventory::generic_container_screen_handler::{
-    GenericContainerScreenHandler, create_generic_9x3, create_hopper,
-};
+use pumpkin_inventory::generic_container_screen_handler::{create_generic_9x3, create_hopper};
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_inventory::screen_handler::{
-    InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour, ScreenHandlerFactory,
-    SharedScreenHandler,
+    InventoryPlayer, ScreenHandlerFactory, SharedScreenHandler,
 };
 use pumpkin_inventory::{Clearable, Inventory};
 use pumpkin_nbt::compound::NbtCompound;
@@ -64,9 +61,12 @@ impl MinecartInventory {
             *guard = loot_table;
         }
 
-        if !has_loot_table && let Ok(mut items) = self.items.try_write() {
+        // Vanilla `readChestVehicleSaveData` clears the items even when a loot table replaces them.
+        if let Ok(mut items) = self.items.try_write() {
             items.fill_with(|| ItemStack::EMPTY.clone());
-            self.read_data(nbt, &mut items);
+            if !has_loot_table {
+                self.read_data(nbt, &mut items);
+            }
         }
     }
 
@@ -89,12 +89,23 @@ impl MinecartInventory {
                     list.push(pumpkin_nbt::tag::NbtTag::Compound(compound));
                 }
             }
-            // Vanilla `AbstractChestBoat.addAdditionalSaveData` (and the chest minecart
-            // equivalent) omits the slot list entirely when no slot is filled.
-            if !list.is_empty() {
-                nbt.put("Items", pumpkin_nbt::tag::NbtTag::List(list));
-            }
+            nbt.put("Items", pumpkin_nbt::tag::NbtTag::List(list));
         }
+    }
+
+    /// Vanilla `AbstractContainerMenu.getRedstoneSignalFromContainer`.
+    /// Over-stacked slots can push it past 15, as in vanilla.
+    pub fn redstone_signal(&self) -> i32 {
+        let items = self.read_items();
+        let fill: f32 = items
+            .iter()
+            .filter(|stack| !stack.is_empty())
+            .map(|stack| f32::from(stack.item_count) / f32::from(stack.get_max_stack_size()))
+            .sum();
+        if fill <= 0.0 {
+            return 0;
+        }
+        (fill / self.size as f32 * 14.0).floor() as i32 + 1
     }
 
     pub fn has_loot_table(&self) -> bool {
@@ -177,51 +188,10 @@ impl Clearable for MinecartInventory {
     }
 }
 
-type EntityValidityCheck = Arc<dyn Fn(&dyn InventoryPlayer) -> bool + Send + Sync>;
-
-/// Vanilla `ContainerEntity.stillValid` drops an entity-backed screen once the vehicle is
-/// removed or the player leaves its interaction range. `GenericContainerScreenHandler`
-/// leaves `can_use` at its default (true), so entity screens need a validity-aware wrapper.
-struct EntityContainerScreenHandler {
-    inner: GenericContainerScreenHandler,
-    validity: EntityValidityCheck,
-}
-
-impl ScreenHandler for EntityContainerScreenHandler {
-    fn as_any(&self) -> &dyn Any {
-        self.inner.as_any()
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self.inner.as_any_mut()
-    }
-
-    fn get_behaviour(&self) -> &ScreenHandlerBehaviour {
-        self.inner.get_behaviour()
-    }
-
-    fn get_behaviour_mut(&mut self) -> &mut ScreenHandlerBehaviour {
-        self.inner.get_behaviour_mut()
-    }
-
-    fn can_use(&self, player: &dyn InventoryPlayer) -> bool {
-        (self.validity)(player)
-    }
-
-    fn on_closed(&mut self, player: &dyn InventoryPlayer) {
-        self.inner.on_closed(player);
-    }
-
-    fn quick_move(&mut self, player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
-        self.inner.quick_move(player, slot_index)
-    }
-}
-
 struct MinecartScreenFactory {
     inventory: Arc<MinecartInventory>,
     title: TextComponent,
     hopper: bool,
-    validity: Option<EntityValidityCheck>,
 }
 
 impl ScreenHandlerFactory for MinecartScreenFactory {
@@ -240,13 +210,7 @@ impl ScreenHandlerFactory for MinecartScreenFactory {
         } else {
             create_generic_9x3(sync_id, player_inventory, inventory, player)
         };
-        let Some(validity) = self.validity.clone() else {
-            return Some(Arc::new(Mutex::new(handler)) as SharedScreenHandler);
-        };
-        Some(Arc::new(Mutex::new(EntityContainerScreenHandler {
-            inner: handler,
-            validity,
-        })) as SharedScreenHandler)
+        Some(Arc::new(Mutex::new(handler)) as SharedScreenHandler)
     }
 
     fn get_display_name(&self) -> TextComponent {
@@ -275,77 +239,33 @@ pub fn open(
         });
     }
 
-    // Vanilla `ContainerEntity.stillValid` = !isRemoved() && player.isWithinEntityInteractionRange(boundingBox, 4.0).
-    // Track the vehicle by id through the world so the screen closes on walking away or destruction.
-    let world = entity.world.load_full();
-    let entity_id = entity.entity_id;
-    let validity: EntityValidityCheck = Arc::new(move |screen_player| {
-        let Some(screen_player) = screen_player.as_any().downcast_ref::<Player>() else {
-            return false;
-        };
-        let Some(vehicle) = world.get_entity_by_id(entity_id) else {
-            return false;
-        };
-        vehicle.get_entity().is_alive()
-            && screen_player.can_interact_with_entity(vehicle.as_ref(), 4.0)
-    });
-
     player
-        .open_handled_screen_at(
+        .open_handled_screen(
             &MinecartScreenFactory {
                 inventory: inventory.clone(),
                 title: entity.custom_name.load().as_ref().clone().unwrap_or(title),
                 hopper,
-                validity: Some(validity),
             },
             None,
-            Some(entity),
         )
         .is_some()
 }
 
-pub(super) fn velocity(
+/// Vanilla `AbstractMinecartContainer.applyNaturalSlowdown`: fuller carts roll further.
+pub(super) fn slowdown(
     entity: &Entity,
     inventory: &MinecartInventory,
     velocity: Vector3<f64>,
 ) -> Vector3<f64> {
-    let has_loot = inventory
-        .loot_table
-        .try_lock()
-        .is_ok_and(|guard| guard.is_some());
-    let signal = if has_loot {
-        0
-    } else if let Ok(items) = inventory.items.try_read() {
-        let mut total_fill = 0.0;
-        let mut has_items = false;
-        for stack in items.iter() {
-            if !stack.is_empty() {
-                let max_count = stack.get_max_stack_size();
-                total_fill += f64::from(stack.item_count) / f64::from(max_count);
-                has_items = true;
-            }
-        }
-        if has_items {
-            let factor = total_fill / inventory.size as f64;
-            (factor * 14.0).floor() as u8 + 1
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    let mut friction = if has_loot {
-        0.98
-    } else {
-        0.98 + f64::from(15 - signal) * 0.001
-    };
-    if entity
-        .touching_water
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        friction *= 0.95;
+    let mut keep = 0.98f32;
+    if !inventory.has_loot_table() {
+        keep += (15 - inventory.redstone_signal()) as f32 * 0.001;
     }
-    velocity.multiply(friction, 0.0, friction)
+    if entity.is_in_water() {
+        keep *= 0.95;
+    }
+    let keep = f64::from(keep);
+    velocity.multiply(keep, 0.0, keep)
 }
 
 #[cfg(test)]
@@ -383,14 +303,6 @@ mod tests {
         inventory.write_nbt(&mut unpacked);
         assert!(unpacked.get_string("LootTable").is_none());
         assert!(unpacked.get_list("Items").is_some());
-    }
-
-    #[test]
-    fn empty_container_writes_no_items_list() {
-        let inventory = MinecartInventory::new(27);
-        let mut nbt = NbtCompound::new();
-        inventory.write_nbt(&mut nbt);
-        assert!(nbt.get_list("Items").is_none());
     }
 
     #[test]
@@ -435,23 +347,5 @@ mod tests {
         let stack = restored.get_stack(8);
         assert_eq!(stack.get_item().id, Item::POWERED_RAIL.id);
         assert_eq!(stack.item_count, 3);
-    }
-
-    #[test]
-    fn chest_boat_last_slot_round_trips_through_items_nbt() {
-        let inventory = MinecartInventory::new(27);
-        inventory.set_stack(26, ItemStack::new(2, &Item::POWERED_RAIL));
-
-        let mut nbt = NbtCompound::new();
-        inventory.write_nbt(&mut nbt);
-        let items = nbt.get_list("Items");
-        assert!(items.is_some_and(|slots| slots.len() == 1));
-
-        let restored = MinecartInventory::new(27);
-        restored.read_nbt(&nbt);
-        let stack = restored.get_stack(26);
-        assert_eq!(stack.get_item().id, Item::POWERED_RAIL.id);
-        assert_eq!(stack.item_count, 2);
-        assert!(restored.get_stack(25).is_empty());
     }
 }

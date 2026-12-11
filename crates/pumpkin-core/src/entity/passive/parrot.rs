@@ -33,13 +33,6 @@ const AMBIENT_IMITATION_INTERVAL: i32 = 1000;
 const NEARBY_IMITATION_INTERVAL: i32 = 400;
 const IMITATION_VOLUME: f32 = 0.7;
 
-/// Vanilla `Parrot.isFood`: the `parrot_food` tag. Cookies are poisonous food, not food.
-fn is_parrot_food(item_stack: &ItemStack) -> bool {
-    item_stack
-        .get_item()
-        .has_tag(&tag::Item::MINECRAFT_PARROT_FOOD)
-}
-
 /// Represents a Parrot, a passive flying mob that can mimic nearby mob sounds.
 ///
 /// Wiki: <https://minecraft.wiki/w/Parrot>
@@ -98,23 +91,12 @@ impl ParrotEntity {
         (rng.random::<f32>() - rng.random::<f32>()) * 0.2 + 1.0
     }
 
-    /// Imitation sounds `getAmbient` may pick. Vanilla `Parrot.getAmbient` selects a
-    /// random key from the whole `MOB_SOUND_MAP`, including the happy ghast's
-    /// deliberately silent `EMPTY` entry, so every imitation is a candidate.
-    fn ambient_candidates() -> impl Iterator<Item = Sound> {
-        IMITATIONS.iter().map(|(_, sound)| *sound)
-    }
-
     pub(crate) fn ambient(world: &crate::world::World) -> Sound {
         let mut rng = rand::rng();
         if world.level_info.load().difficulty != pumpkin_util::Difficulty::Peaceful
             && rng.random_range(0..AMBIENT_IMITATION_INTERVAL) == 0
         {
-            let count = Self::ambient_candidates().count();
-            let index = rng.random_range(0..count);
-            Self::ambient_candidates()
-                .nth(index)
-                .unwrap_or(Sound::EntityParrotAmbient)
+            IMITATIONS[rng.random_range(0..IMITATIONS.len())].1
         } else {
             Sound::EntityParrotAmbient
         }
@@ -216,8 +198,8 @@ impl ParrotEntity {
 }
 
 impl super::animal::Animal for ParrotEntity {
-    fn is_food(&self, stack: &ItemStack) -> bool {
-        is_parrot_food(stack)
+    fn is_food(&self, _stack: &ItemStack) -> bool {
+        false
     }
     fn can_mate(&self, _partner: &dyn EntityBase) -> bool {
         false
@@ -401,7 +383,7 @@ impl Mob for ParrotEntity {
 
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
         use super::tamable::TamableAnimal;
-        if !self.is_tame() && is_parrot_food(item_stack) {
+        if !self.is_tame() && item_stack.item.has_tag(&tag::Item::MINECRAFT_PARROT_FOOD) {
             item_stack.decrement_unless_creative(player.gamemode.load(), 1);
             let pitch =
                 1.0 + (self.get_random().random::<f32>() - self.get_random().random::<f32>()) * 0.2;
@@ -432,15 +414,11 @@ impl Mob for ParrotEntity {
             if self.get_entity().on_ground.load(Ordering::Relaxed)
                 && self.is_tame()
                 && self.is_owned_by(&player.gameprofile.id)
-                // Vanilla only toggles sitting when the held item is not parrot food.
-                && !is_parrot_food(item_stack)
             {
                 self.order_to_sit(!self.is_ordered_to_sit());
                 return true;
             }
-            return self
-                .mob_entity
-                .mob_interact(player, item_stack, self.can_be_leashed());
+            return false;
         }
 
         self.eat_cookie(player, item_stack);
@@ -549,21 +527,6 @@ mod tests {
     fn parrot_food_is_not_poisonous() {
         assert!(!Item::WHEAT_SEEDS.has_tag(&tag::Item::MINECRAFT_PARROT_POISONOUS_FOOD));
         assert!(!Item::COOKED_CHICKEN.has_tag(&tag::Item::MINECRAFT_PARROT_POISONOUS_FOOD));
-    }
-
-    #[test]
-    fn seeds_are_parrot_food_and_cookies_are_not() {
-        assert!(is_parrot_food(&ItemStack::new(1, &Item::WHEAT_SEEDS)));
-        assert!(!is_parrot_food(&ItemStack::new(1, &Item::COOKIE)));
-    }
-
-    /// Vanilla `Parrot.getAmbient` selects from every map key, including the happy
-    /// ghast's silent imitation, so ambient can occasionally return the empty sound.
-    #[test]
-    fn ambient_imitation_includes_the_happy_ghast_silent_entry() {
-        let sounds: Vec<Sound> = ParrotEntity::ambient_candidates().collect();
-        assert_eq!(sounds.len(), IMITATIONS.len());
-        assert!(sounds.contains(&Sound::IntentionallyEmpty));
     }
 
     #[test]

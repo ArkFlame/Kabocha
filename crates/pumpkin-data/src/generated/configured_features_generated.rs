@@ -3,10 +3,7 @@
     clippy::all,
     unused_imports,
     dead_code,
-    unknown_lints,
-    renamed_and_removed_lints,
     clippy::large_stack_frames,
-    clippy::large_unopt_stack_frames,
     clippy::too_many_lines
 )]
 fn build_configured_features()
@@ -166,16 +163,8 @@ fn build_configured_features()
                     max_inclusive: 6i32,
                 },
             )),
-            distribution_points: IntProvider::Object(NormalIntProvider::Uniform(
-                UniformIntProvider {
-                    min_inclusive: 3i32,
-                    max_inclusive: 4i32,
-                },
-            )),
-            point_offset: IntProvider::Object(NormalIntProvider::Uniform(UniformIntProvider {
-                min_inclusive: 1i32,
-                max_inclusive: 2i32,
-            })),
+            distribution_points: IntProvider::Constant(0),
+            point_offset: IntProvider::Constant(0),
             min_gen_offset: -16i32,
             max_gen_offset: 16i32,
             noise_multiplier: 0.05f64,
@@ -3781,31 +3770,11 @@ fn build_configured_features()
     );
     map.insert(
         pumpkin_data::configured_feature::ConfiguredFeature::SculkPatchAncientCity,
-        ConfiguredFeature::SculkPatch(
-            crate::generation::feature::features::sculk_patch::SculkPatchFeature {
-                charge_count: 10i32,
-                amount_per_charge: 32i32,
-                spread_attempts: 64i32,
-                growth_rounds: 0i32,
-                spread_rounds: 1i32,
-                extra_rare_growths: IntProvider::Constant(1),
-                catalyst_chance: 0.5f32,
-            },
-        ),
+        ConfiguredFeature::NoOp,
     );
     map.insert(
         pumpkin_data::configured_feature::ConfiguredFeature::SculkPatchDeepDark,
-        ConfiguredFeature::SculkPatch(
-            crate::generation::feature::features::sculk_patch::SculkPatchFeature {
-                charge_count: 10i32,
-                amount_per_charge: 32i32,
-                spread_attempts: 64i32,
-                growth_rounds: 0i32,
-                spread_rounds: 1i32,
-                extra_rare_growths: IntProvider::Constant(1),
-                catalyst_chance: 0.5f32,
-            },
-        ),
+        ConfiguredFeature::NoOp,
     );
     map.insert(
         pumpkin_data::configured_feature::ConfiguredFeature::SculkVein,

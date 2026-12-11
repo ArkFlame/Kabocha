@@ -77,8 +77,6 @@ impl BlockBehaviour for StructureBlock {
             structure_block.set_powered(true);
             match structure_block.mode() {
                 StructureblockMode::Save => {
-                    // Vanilla redstone SAVE calls saveStructure(false): it fills the in-memory
-                    // template but, unlike the GUI save, does not persist it to disk.
                     structure_block.save_structure(args.world, false);
                 }
                 StructureblockMode::Load => {

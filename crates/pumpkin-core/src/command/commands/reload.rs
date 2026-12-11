@@ -27,14 +27,7 @@ impl CommandExecutor for ReloadExecutor {
         );
 
         let server = context.server().clone();
-        if server.reload_datapacks().is_err() {
-            // Vanilla's reloadPacks sends commands.reload.failure when reloadResources fails.
-            context.source.send_error(TextComponent::translate_cross(
-                translation::java::COMMANDS_RELOAD_FAILURE,
-                translation::java::COMMANDS_RELOAD_FAILURE,
-                [],
-            ));
-        }
+        server.reload_datapacks(&server);
 
         Ok(0)
     }

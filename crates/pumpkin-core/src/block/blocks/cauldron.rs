@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::block::blocks::dripstone::{CauldronDripFluid, cauldron_drip_fluid};
 use crate::block::registry::BlockActionResult;
@@ -56,10 +55,12 @@ fn fire_cauldron_change(
     reason: CauldronChangeReason,
     entity: Option<Arc<dyn EntityBase>>,
 ) -> bool {
-    let block = world.get_block(&pos);
     let mut event =
         CauldronLevelChangeEvent::new(pos, world.clone(), old_level, new_level, reason, entity);
-    world.fire_block_event(&pos, block, &mut event)
+    if let Some(server) = world.server.upgrade() {
+        event = server.plugin_manager.fire_blocking(&server, event);
+    }
+    !event.cancelled
 }
 
 fn cauldron_level(block_id: BlockId, state_id: BlockStateId) -> i32 {
@@ -101,7 +102,6 @@ fn lower_fill_level(world: &Arc<World>, pos: &BlockPos, block: &Block, current_l
     world.emit_game_event(GameEvent::BlockChange.name(), pos.to_centered_f64());
 }
 
-/// The content column inside a cauldron; an entity touching it is affected by the contents.
 fn content_collision_box(block_id: BlockId, state_id: BlockStateId) -> BoundingBox {
     let max_y = match block_id {
         BlockId::WATER_CAULDRON | BlockId::POWDER_SNOW_CAULDRON => {
@@ -527,14 +527,6 @@ impl CauldronBlock {
 }
 
 impl BlockBehaviour for CauldronBlock {
-    fn get_inside_collision_shape(&self, args: GetInsideCollisionShapeArgs<'_>) -> BoundingBox {
-        // Vanilla `AbstractCauldronBlock`/`LayeredCauldronBlock`/
-        // `LavaCauldronBlock.getEntityInsideCollisionShape` return the cauldron's
-        // filled content shape (outer shell OR content column); Pumpkin approximates
-        // it with the content column, which is the part that drives suffocation.
-        content_collision_box(args.block.id, args.state.id)
-    }
-
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         let item_id = args.item_stack.item.id;
         let block_id = args.block.id;
@@ -616,6 +608,10 @@ impl BlockBehaviour for CauldronBlock {
         BlockActionResult::PassToDefaultBlockAction
     }
 
+    fn get_inside_collision_shape(&self, args: GetInsideCollisionShapeArgs<'_>) -> BoundingBox {
+        content_collision_box(args.block.id, args.state.id)
+    }
+
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
         let content_box =
             content_collision_box(args.block.id, args.state.id).at_pos(*args.position);
@@ -626,7 +622,7 @@ impl BlockBehaviour for CauldronBlock {
 
         match args.block.id {
             BlockId::WATER_CAULDRON | BlockId::POWDER_SNOW_CAULDRON => {
-                if base_entity.fire_ticks.load(Ordering::Relaxed) > 0 {
+                if args.entity.is_on_fire() {
                     let may_interact = args.entity.get_player().is_some()
                         || args.world.level_info.load().game_rules.mob_griefing;
                     if may_interact {

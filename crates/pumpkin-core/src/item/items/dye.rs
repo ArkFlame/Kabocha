@@ -27,9 +27,9 @@ impl ItemBehaviour for DyeItem {
         item: &mut ItemStack,
         player: &Player,
         entity: Arc<dyn EntityBase>,
-    ) -> BlockActionResult {
+    ) -> bool {
         let Some(color) = item.get_data_component::<DyeImpl>().map(|d| d.color.id()) else {
-            return BlockActionResult::Pass;
+            return false;
         };
         if let Some(sheep) = entity
             .cast_any()
@@ -47,9 +47,9 @@ impl ItemBehaviour for DyeItem {
             );
             sheep.set_color(color);
             item.decrement_unless_creative(player.gamemode.load(), 1);
-            return BlockActionResult::SuccessServer;
+            return true;
         }
-        BlockActionResult::Pass
+        false
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

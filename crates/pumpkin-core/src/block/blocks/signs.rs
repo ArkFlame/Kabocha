@@ -200,7 +200,7 @@ impl SignBlock {
             facing,
             rotation,
             attached,
-            waterlogged: args.replacing.is_water(),
+            waterlogged: args.replacing.water_source(),
         })
     }
 
@@ -305,44 +305,20 @@ impl SignBlock {
 
     /// Applies placement properties to a block.
     fn apply_placement_properties(block: &Block, placement: &SignPlacement) -> BlockStateId {
-        let mut props = block
-            .properties(block.default_state.id)
-            .map(|p| p.to_props())
-            .unwrap_or_default();
-
-        if let Some(facing) = placement.facing
-            && let Some(prop) = props.iter_mut().find_map(|p| match p {
-                pumpkin_data::Property::Facing(f) => Some(f),
-                _ => None,
-            })
-        {
-            *prop = facing;
-        }
-
-        if let Some(rotation) = placement.rotation
-            && let Some(prop) = props.iter_mut().find_map(|p| match p {
-                pumpkin_data::Property::Rotation(r) => Some(r),
-                _ => None,
-            })
-        {
-            *prop = rotation.min(15);
-        }
-
-        if let Some(prop) = props.iter_mut().find_map(|p| match p {
-            pumpkin_data::Property::Attached(a) => Some(a),
-            _ => None,
-        }) {
-            *prop = placement.attached;
-        }
-
-        if let Some(prop) = props.iter_mut().find_map(|p| match p {
-            pumpkin_data::Property::Waterlogged(w) => Some(w),
-            _ => None,
-        }) {
-            *prop = placement.waterlogged;
-        }
-
-        block.from_properties(&props).to_state_id(block)
+        use pumpkin_data::Property;
+        [
+            placement.facing.map(Property::Facing),
+            placement
+                .rotation
+                .map(|rotation| Property::Rotation(rotation.min(15))),
+            Some(Property::Attached(placement.attached)),
+            Some(Property::Waterlogged(placement.waterlogged)),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(block.default_state.id, |id, value| {
+            block.with_property(id, value).unwrap_or(id)
+        })
     }
 }
 
@@ -490,7 +466,7 @@ impl BlockBehaviour for SignBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -782,13 +758,13 @@ fn fire_custom_click_action(
     payload: Option<&ClickPayload>,
 ) {
     let payload = payload.map(click_payload_bytes);
-    let mut event =
+    let event =
         crate::plugin::api::events::dialog::dialog_click_action::DialogClickActionEvent::new(
             player.clone(),
             id.to_string(),
             payload,
         );
-    server.plugin_manager.fire_blocking(server, &mut event);
+    server.plugin_manager.fire_blocking(server, event);
 }
 
 /// Executes any click events defined in the sign's text messages.
@@ -882,15 +858,17 @@ fn get_wall_support_direction(block: &Block, state_id: BlockStateId) -> Option<B
 /// Helper to convert a regular sign to its wall variant.
 /// Returns the block ID of the wall variant, or the base block's ID if not found.
 fn get_sign_variant(base: &Block, is_hanging: bool) -> BlockId {
-    let Some(wood_type) = base.wood_type else {
-        return base.id;
-    };
+    let base_name = base.name;
+    let wood_type = base_name
+        .strip_suffix("_hanging_sign")
+        .or_else(|| base_name.strip_suffix("_sign"))
+        .unwrap_or("oak");
 
     let target_name = if is_hanging {
         // This is the variant that provides the "horizontal wooden post"
-        format!("{}_wall_hanging_sign", wood_type.name)
+        format!("{wood_type}_wall_hanging_sign")
     } else {
-        format!("{}_wall_sign", wood_type.name)
+        format!("{wood_type}_wall_sign")
     };
 
     pumpkin_data::Block::from_name(&target_name).map_or(base.id, |b| b.id)
@@ -976,46 +954,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn sign_sound_types_match_the_extracted_wood_type() {
-        for (block, expected) in [
-            (&Block::OAK_SIGN, "WOOD"),
-            (&Block::OAK_HANGING_SIGN, "HANGING_SIGN"),
-            (&Block::CHERRY_SIGN, "CHERRY_WOOD"),
-            (&Block::CHERRY_HANGING_SIGN, "CHERRY_WOOD_HANGING_SIGN"),
-        ] {
-            assert_eq!(
-                block.default_state.get_sound_type().name,
-                expected,
-                "{} block sound",
-                block.name
-            );
-            let wood_sound = block.wood_type.map(|wood_type| {
-                if block.name.contains("hanging") {
-                    wood_type.hanging_sign_sound_type
-                } else {
-                    wood_type.sound_type
-                }
-            });
-            assert_eq!(wood_sound, Some(expected), "{} wood type", block.name);
-        }
-    }
-
-    #[test]
-    fn wall_variant_uses_the_extracted_wood_type() {
-        assert_eq!(
-            get_sign_variant(&Block::OAK_SIGN, false),
-            Block::OAK_WALL_SIGN.id
-        );
-        assert_eq!(
-            get_sign_variant(&Block::BAMBOO_SIGN, false),
-            Block::BAMBOO_WALL_SIGN.id
-        );
-        assert_eq!(
-            get_sign_variant(&Block::CHERRY_HANGING_SIGN, true),
-            Block::CHERRY_WALL_HANGING_SIGN.id
-        );
     }
 }

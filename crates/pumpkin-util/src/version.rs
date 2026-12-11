@@ -84,11 +84,6 @@ pub enum JavaMinecraftVersion {
     Unknown,
 }
 
-/// The last data pack major format that still uses the legacy `pack_format` field.
-///
-/// Vanilla: `PackFormat.lastPreMinorVersion(PackType.SERVER_DATA)`.
-pub const LAST_PRE_MINOR_DATA_PACK_FORMAT: u32 = 81;
-
 impl JavaMinecraftVersion {
     /// Returns the network protocol number for this version.
     ///
@@ -231,18 +226,6 @@ impl JavaMinecraftVersion {
     pub const fn has_registries(&self) -> bool {
         self.protocol_version() >= Self::V_1_16.protocol_version()
     }
-
-    /// The data pack format written to `pack.mcmeta` (vanilla `PackFormat` major).
-    ///
-    /// Pumpkin admits only the current version at runtime; unsupported versions
-    /// report `0` because no data pack format is defined for them here.
-    #[must_use]
-    pub const fn data_pack_format(&self) -> u32 {
-        match self {
-            Self::V_26_3 => 121,
-            _ => 0,
-        }
-    }
 }
 
 impl std::fmt::Display for JavaMinecraftVersion {
@@ -315,6 +298,8 @@ pub enum BedrockMinecraftVersion {
     V_1_26_51,
     /// 1.26.60. Shares its protocol version with 1.26.61 through 1.26.63.
     V_1_26_60,
+    /// 1.26.70.
+    V_1_26_70,
     /// Fallback for unrecognized protocol versions.
     Unknown,
 }
@@ -329,6 +314,7 @@ impl BedrockMinecraftVersion {
             Self::V_1_21 => 671,
             Self::V_1_26_51 => 2193,
             Self::V_1_26_60 => 2225,
+            Self::V_1_26_70 => 2259,
             Self::Unknown => -1,
         }
     }
@@ -342,6 +328,7 @@ impl BedrockMinecraftVersion {
             671 => Self::V_1_21,
             2193 => Self::V_1_26_51,
             2225 => Self::V_1_26_60,
+            2259 => Self::V_1_26_70,
             _ => Self::Unknown,
         }
     }
@@ -353,6 +340,7 @@ impl std::fmt::Display for BedrockMinecraftVersion {
             Self::V_1_21 => write!(f, "1.21"),
             Self::V_1_26_51 => write!(f, "1.26.51"),
             Self::V_1_26_60 => write!(f, "1.26.60"),
+            Self::V_1_26_70 => write!(f, "1.26.70"),
             Self::Unknown => write!(f, "unknown"),
         }
     }
@@ -360,13 +348,15 @@ impl std::fmt::Display for BedrockMinecraftVersion {
 
 #[cfg(test)]
 mod tests {
-    use super::{BedrockMinecraftVersion, JavaMinecraftVersion, LAST_PRE_MINOR_DATA_PACK_FORMAT};
+    use super::BedrockMinecraftVersion;
 
     #[test]
-    fn data_pack_format_uses_vanilla_current_version() {
-        let format = JavaMinecraftVersion::V_26_3.data_pack_format();
-        assert_eq!(format, 121);
-        assert!(format > LAST_PRE_MINOR_DATA_PACK_FORMAT);
+    fn resolves_bedrock_26_70_protocol() {
+        let version = BedrockMinecraftVersion::from_protocol(2259);
+
+        assert_eq!(version, BedrockMinecraftVersion::V_1_26_70);
+        assert_eq!(version.protocol_version(), 2259);
+        assert_eq!(version.to_string(), "1.26.70");
     }
 
     #[test]

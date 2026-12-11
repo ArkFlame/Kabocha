@@ -46,6 +46,7 @@ pub(crate) enum CauldronDripFluid {
     Lava,
 }
 
+// TODO: randomTick, maybeTransferFluid (mud to clay, cauldron fill) and growth
 #[pumpkin_block_from_tag("minecraft:speleothems")]
 pub struct DripstoneBlock;
 
@@ -62,7 +63,7 @@ impl BlockBehaviour for DripstoneBlock {
 
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut dripstone_props = PointedDripstoneLikeProperties::default(args.block);
-        dripstone_props.waterlogged = args.replacing.is_water();
+        dripstone_props.waterlogged = args.replacing.water_source();
         let Some(support_block_ver_dir) = get_support_block_vertical_direction(
             args.world,
             args.block,
@@ -126,7 +127,7 @@ impl BlockBehaviour for DripstoneBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -164,15 +165,13 @@ impl BlockBehaviour for DripstoneBlock {
             if props.vertical_direction == VerticalDirection::Up
                 && props.thickness == SpeleothemThickness::Tip
             {
-                if let Some(living) = args.entity.get_living_entity() {
-                    living.handle_fall_damage(args.entity, args.fall_distance + 2.5, 2.0);
-                }
+                args.entity
+                    .cause_fall_damage(args.entity, args.fall_distance + 2.5, 2.0);
                 return;
             }
         }
-        if let Some(living) = args.entity.get_living_entity() {
-            living.handle_fall_damage(args.entity, args.fall_distance, 1.0);
-        }
+        args.entity
+            .cause_fall_damage(args.entity, args.fall_distance, 1.0);
     }
 
     fn on_projectile_hit(&self, args: OnProjectileHitArgs<'_>) {
@@ -284,7 +283,7 @@ pub(crate) fn maybe_transfer_fluid(
     {
         world.sync_world_event(WorldEvent::DripstoneDrip, tip_pos, 0);
         let fall_distance = (tip_pos.0.y - cauldron_pos.0.y).max(0);
-        let delay = (50 + fall_distance).unsigned_abs();
+        let delay = (50 + fall_distance).min(i32::from(u8::MAX)) as u8;
         world.schedule_block_tick(cauldron_block, cauldron_pos, delay, TickPriority::Normal);
     }
 }

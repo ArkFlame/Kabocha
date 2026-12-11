@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use pumpkin_data::{attributes::Attributes, sound::Sound};
-use pumpkin_nbt::compound::NbtCompound;
 
 use crate::entity::{
     Entity, EntityBase,
@@ -16,36 +15,29 @@ pub struct MagmaCubeEntity {
 
 impl MagmaCubeEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let cube = Arc::new(Self {
-            slime: SlimeEntity::new(entity),
-        });
-        cube.apply_base_attributes();
-        cube
-    }
-
-    /// Vanilla `MagmaCube` setSize attribute side effects. Kept separate so a
-    /// size read from NBT reapplies them after the slime reset.
-    fn apply_base_attributes(&self) {
-        let size = self.slime.get_size();
-        let mut attributes = self
-            .slime
-            .get_mob_entity()
-            .living_entity
-            .attributes
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(speed) = attributes.get_mut(&Attributes::MOVEMENT_SPEED.id) {
-            speed.base_value = 0.2 + 0.1 * f64::from(size);
-            speed.dirty.store(true, Ordering::Relaxed);
+        let slime = SlimeEntity::new(entity);
+        let size = slime.get_size();
+        {
+            let mut attributes = slime
+                .get_mob_entity()
+                .living_entity
+                .attributes
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(speed) = attributes.get_mut(&Attributes::MOVEMENT_SPEED.id) {
+                speed.base_value = 0.2;
+                speed.dirty.store(true, Ordering::Relaxed);
+            }
+            if let Some(damage) = attributes.get_mut(&Attributes::ATTACK_DAMAGE.id) {
+                damage.base_value = (size + 2) as f64;
+                damage.dirty.store(true, Ordering::Relaxed);
+            }
+            if let Some(armor) = attributes.get_mut(&Attributes::ARMOR.id) {
+                armor.base_value = (size * 3) as f64;
+                armor.dirty.store(true, Ordering::Relaxed);
+            }
         }
-        if let Some(damage) = attributes.get_mut(&Attributes::ATTACK_DAMAGE.id) {
-            damage.base_value = f64::from(size) + 2.0;
-            damage.dirty.store(true, Ordering::Relaxed);
-        }
-        if let Some(armor) = attributes.get_mut(&Attributes::ARMOR.id) {
-            armor.base_value = f64::from(size) * 3.0;
-            armor.dirty.store(true, Ordering::Relaxed);
-        }
+        Arc::new(Self { slime })
     }
 }
 
@@ -69,6 +61,14 @@ impl CustomSound for MagmaCubeEntity {
 }
 
 impl Mob for MagmaCubeEntity {
+    fn get_light_level_dependent_magic_value(&self) -> f32 {
+        1.0
+    }
+
+    fn is_monster_class(&self) -> bool {
+        false
+    }
+
     fn xp_reward(&self) -> u32 {
         self.slime.xp_reward()
     }
@@ -83,15 +83,6 @@ impl Mob for MagmaCubeEntity {
         index: usize,
     ) -> Option<pumpkin_util::math::vector3::Vector3<f64>> {
         self.slime.mob_passenger_attachment_point(passenger, index)
-    }
-
-    fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
-        self.slime.mob_write_nbt(nbt);
-    }
-
-    fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        self.slime.mob_read_nbt(nbt);
-        self.apply_base_attributes();
     }
 
     fn mob_metadata(&self) -> Option<crate::entity::mob::MobMetadata> {

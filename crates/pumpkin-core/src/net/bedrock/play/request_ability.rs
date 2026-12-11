@@ -16,12 +16,18 @@ impl BedrockClient {
                     requested_flying,
                 ) = packet.value
                 {
-                    let allow_flying = player
-                        .abilities
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .allow_flying;
-                    player.set_flying(allow_flying && requested_flying);
+                    {
+                        let mut abilities = player
+                            .abilities
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if abilities.allow_flying {
+                            abilities.flying = requested_flying;
+                        } else {
+                            abilities.flying = false;
+                        }
+                    }
+                    player.send_abilities_update();
                 }
             }
             _ => {

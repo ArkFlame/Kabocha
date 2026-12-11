@@ -1,6 +1,7 @@
 use piston::PistonBlock;
 use pumpkin_data::Block;
 use pumpkin_data::BlockDirection;
+use pumpkin_data::BlockState;
 use pumpkin_data::block_state::PistonBehavior;
 use pumpkin_util::math::position::BlockPos;
 
@@ -16,19 +17,29 @@ const MAX_MOVABLE_BLOCKS: usize = 12;
 pub struct PistonHandler<'a> {
     world: &'a World,
     pos_from: BlockPos,
-    /// Vanilla `PistonStructureResolver.extending`. True on push, false on pull.
-    extending: bool,
+    retracted: bool,
     pos_to: BlockPos,
     motion_direction: BlockDirection,
     pub moved_blocks: Vec<BlockPos>,
     pub broken_blocks: Vec<BlockPos>,
     piston_direction: BlockDirection,
+    override_block: Option<(BlockPos, &'static Block, &'static BlockState)>,
 }
 
 impl<'a> PistonHandler<'a> {
-    pub fn new(world: &'a World, pos: BlockPos, dir: BlockDirection, extending: bool) -> Self {
+    pub fn new(world: &'a World, pos: BlockPos, dir: BlockDirection, retracted: bool) -> Self {
+        Self::new_with_override(world, pos, dir, retracted, None)
+    }
+
+    pub fn new_with_override(
+        world: &'a World,
+        pos: BlockPos,
+        dir: BlockDirection,
+        retracted: bool,
+        override_block: Option<(BlockPos, &'static Block, &'static BlockState)>,
+    ) -> Self {
         let motion_direction;
-        let pos_to = if extending {
+        let pos_to = if retracted {
             motion_direction = dir;
             pos.offset(dir.to_offset())
         } else {
@@ -39,50 +50,60 @@ impl<'a> PistonHandler<'a> {
             world,
             pos_from: pos,
             piston_direction: dir,
-            extending,
+            retracted,
             motion_direction,
             pos_to,
             moved_blocks: Vec::new(),
             broken_blocks: Vec::new(),
+            override_block,
         }
+    }
+
+    fn get_block_and_state(&self, pos: &BlockPos) -> (&'static Block, &'static BlockState) {
+        if let Some((override_pos, block, state)) = self.override_block
+            && *pos == override_pos
+        {
+            return (block, state);
+        }
+        self.world.get_block_and_state(pos)
+    }
+
+    fn get_block(&self, pos: &BlockPos) -> &'static Block {
+        if let Some((override_pos, block, _)) = self.override_block
+            && *pos == override_pos
+        {
+            return block;
+        }
+        self.world.get_block(pos)
     }
 
     pub fn calculate_push(&mut self) -> bool {
         self.moved_blocks.clear();
         self.broken_blocks.clear();
-        let (block, block_state) = self.world.get_block_and_state(&self.pos_to);
+        let (block, block_state) = self.get_block_and_state(&self.pos_to);
 
         if !PistonBlock::is_movable(
-            self.world,
-            &self.pos_to,
             block,
             block_state,
             self.motion_direction,
             false,
             self.piston_direction,
         ) {
-            // Vanilla `resolve`: destroy the start cell only while extending.
-            if self.extending && block_state.piston_behavior == PistonBehavior::Destroy {
+            if self.retracted && block_state.piston_behavior == PistonBehavior::Destroy {
                 self.broken_blocks.push(self.pos_to);
                 return true;
             }
             return false;
         }
-        if !self.add_block_line(self.pos_to, self.motion_direction) {
+        if !self.try_move(self.pos_to, self.motion_direction) {
             return false;
         }
-        // `while i < len()`, not `for i in 0..len()`: vanilla's `resolve()` uses
-        // `for (i = 0; i < toPush.size(); i++)`, which re-evaluates `size()` every iteration,
-        // so a block appended here (by `add_branching_blocks` stickiness discovery) is
-        // still swept for its own branches. A Rust `0..len()` range is frozen up front.
-        let mut i = 0;
-        while i < self.moved_blocks.len() {
+        for i in 0..self.moved_blocks.len() {
             let block_pos = self.moved_blocks[i];
-            let block = self.world.get_block(&block_pos);
-            if Self::is_block_sticky(block) && !self.add_branching_blocks(block, &block_pos) {
+            let block = self.get_block(&block_pos);
+            if Self::is_block_sticky(block) && !self.try_move_adjacent_block(block, &block_pos) {
                 return false;
             }
-            i += 1;
         }
         true
     }
@@ -101,29 +122,20 @@ impl<'a> PistonHandler<'a> {
         Self::is_block_sticky(state) || Self::is_block_sticky(adjacent_state)
     }
 
-    /// Vanilla `PistonStructureResolver.pistonPos`.
-    fn is_piston_pos(&self, pos: BlockPos) -> bool {
+    fn is_piston_head_or_base(&self, pos: BlockPos) -> bool {
         pos == self.pos_from
+            || (!self.retracted && pos == self.pos_from.offset(self.piston_direction.to_offset()))
     }
 
-    // Vanilla `PistonStructureResolver.addBlockLine`.
-    fn add_block_line(&mut self, pos: BlockPos, dir: BlockDirection) -> bool {
-        let (mut block, block_state) = self.world.get_block_and_state(&pos);
+    fn try_move(&mut self, pos: BlockPos, dir: BlockDirection) -> bool {
+        let (mut block, block_state) = self.get_block_and_state(&pos);
         if block_state.is_air() {
             return true;
         }
-        if !PistonBlock::is_movable(
-            self.world,
-            &pos,
-            block,
-            block_state,
-            self.motion_direction,
-            false,
-            dir,
-        ) {
+        if !PistonBlock::is_movable(block, block_state, self.motion_direction, false, dir) {
             return true;
         }
-        if self.is_piston_pos(pos) {
+        if self.is_piston_head_or_base(pos) {
             return true;
         }
         if self.moved_blocks.contains(&pos) {
@@ -136,19 +148,17 @@ impl<'a> PistonHandler<'a> {
         while Self::is_block_sticky(block) {
             let block_pos = pos.offset_dir(self.motion_direction.opposite().to_offset(), i as i32);
             let block2 = block;
-            let (next_block, next_state) = self.world.get_block_and_state(&block_pos);
+            let (next_block, next_state) = self.get_block_and_state(&block_pos);
             if next_state.is_air()
                 || !Self::is_adjacent_block_stuck(block2, next_block)
                 || !PistonBlock::is_movable(
-                    self.world,
-                    &block_pos,
                     next_block,
                     next_state,
                     self.motion_direction,
                     false,
                     self.motion_direction.opposite(),
                 )
-                || self.is_piston_pos(block_pos)
+                || self.is_piston_head_or_base(block_pos)
             {
                 break;
             }
@@ -171,28 +181,29 @@ impl<'a> PistonHandler<'a> {
                 self.set_moved_blocks(j, l);
                 for m in 0..=(l + j) {
                     let block_pos3 = self.moved_blocks[m];
-                    let block = self.world.get_block(&block_pos3);
+                    let block = self.get_block(&block_pos3);
                     if Self::is_block_sticky(block)
-                        && !self.add_branching_blocks(block, &block_pos3)
+                        && !self.try_move_adjacent_block(block, &block_pos3)
                     {
                         return false;
                     }
                 }
                 return true;
             }
-            let (block, block_state) = self.world.get_block_and_state(&block_pos2);
-            if block_state.is_air() {
+            let (block, block_state) = self.get_block_and_state(&block_pos2);
+            if block_state.is_air()
+                || (!self.retracted
+                    && block_pos2 == self.pos_from.offset(self.piston_direction.to_offset()))
+            {
                 return true;
             }
             if !PistonBlock::is_movable(
-                self.world,
-                &block_pos2,
                 block,
                 block_state,
                 self.motion_direction,
                 true,
                 self.motion_direction,
-            ) || self.is_piston_pos(block_pos2)
+            ) || self.is_piston_head_or_base(block_pos2)
             {
                 return false;
             }
@@ -222,15 +233,15 @@ impl<'a> PistonHandler<'a> {
         self.moved_blocks.extend(list3);
     }
 
-    fn add_branching_blocks(&mut self, block: &Block, pos: &BlockPos) -> bool {
+    fn try_move_adjacent_block(&mut self, block: &Block, pos: &BlockPos) -> bool {
         for direction in BlockDirection::all() {
             if direction.to_axis() == self.motion_direction.to_axis() {
                 continue;
             }
             let block_pos = pos.offset(direction.to_offset());
-            let block_state2 = self.world.get_block(&block_pos);
+            let block_state2 = self.get_block(&block_pos);
             if Self::is_adjacent_block_stuck(block_state2, block)
-                && !self.add_block_line(block_pos, direction)
+                && !self.try_move(block_pos, direction)
             {
                 return false;
             }

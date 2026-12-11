@@ -1,14 +1,13 @@
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use pumpkin_data::entity::EntityType;
 use pumpkin_util::math::boundingbox::BoundingBox;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use uuid::Uuid;
 
 use crate::entity::EntityBase;
 use crate::entity::mob::has_game_event_listener;
 use crate::entity::player::Player;
-use crate::entity::vehicle::boat::BoatEntity;
 use crossbeam::atomic::AtomicCell;
 
 type Registry = Vec<Arc<dyn EntityBase>>;
@@ -74,8 +73,6 @@ struct Index {
     types: Vec<&'static EntityType>,
     /// Mobs with game event listeners, in list order.
     listeners: Vec<usize>,
-    /// Whether any indexed entity is a boat, so boat collision scans can be skipped.
-    has_boats: bool,
     cells: FxHashMap<Cell, Vec<usize>>,
     oversized: Vec<usize>,
 }
@@ -94,10 +91,8 @@ impl Index {
         self.types.clear();
         self.bounds.clear();
         self.listeners.clear();
-        self.has_boats = false;
         for (slot, registered) in registry.iter().enumerate() {
             let entity = registered.get_entity();
-            self.has_boats |= registered.cast_any().is::<BoatEntity>();
             self.slots.insert(entity.entity_id, slot);
             // The first in list order wins, like a linear search.
             self.uuids.entry(entity.entity_uuid).or_insert(slot);
@@ -293,14 +288,50 @@ impl PlayerIndex {
     }
 }
 
+/// Releases a reserved entity UUID when `World::add_entity_silent` finishes or unwinds.
+pub struct PendingUuidGuard<'a> {
+    pending_uuids: &'a Mutex<FxHashSet<Uuid>>,
+    uuid: Uuid,
+}
+
+impl Drop for PendingUuidGuard<'_> {
+    fn drop(&mut self) {
+        self.pending_uuids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.uuid);
+    }
+}
+
 /// Live broad phase for the world's non-player entity queries.
 #[derive(Default)]
 pub struct EntityIndex {
     inner: RwLock<Index>,
     players: RwLock<PlayerIndex>,
+    pending_uuids: Mutex<FxHashSet<Uuid>>,
 }
 
 impl EntityIndex {
+    /// Atomically reserves `uuid` if neither another pending registration nor `is_taken` owns it.
+    pub fn try_claim_entity_uuid(
+        &self,
+        uuid: Uuid,
+        is_taken: impl FnOnce() -> bool,
+    ) -> Option<PendingUuidGuard<'_>> {
+        let mut pending = self
+            .pending_uuids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.contains(&uuid) || is_taken() {
+            return None;
+        }
+        pending.insert(uuid);
+        drop(pending);
+        Some(PendingUuidGuard {
+            pending_uuids: &self.pending_uuids,
+            uuid,
+        })
+    }
     fn with_index<T>(&self, registry: &Arc<Registry>, query: impl FnOnce(&Index) -> T) -> T {
         let index = self
             .inner
@@ -364,34 +395,6 @@ impl EntityIndex {
             slots
         });
         slots.into_iter().map(move |slot| registry[slot].clone())
-    }
-
-    /// Like [`Self::query`], limited to entities whose bounding box overlaps `area` and that
-    /// pass `predicate`.
-    pub fn query_filtered<F>(
-        &self,
-        registry: Arc<Registry>,
-        area: BoundingBox,
-        predicate: F,
-    ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<F>
-    where
-        F: Fn(&dyn EntityBase) -> bool,
-    {
-        let slots = self.with_index(&registry, |index| {
-            let mut slots = index.candidates(&area, |_| true);
-            slots.retain(|&slot| index.intersects(slot, &area));
-            slots
-        });
-        slots
-            .into_iter()
-            .map(move |slot| registry[slot].clone())
-            .filter(move |entity| predicate(entity.as_ref()))
-    }
-
-    /// Whether any indexed entity is a boat.
-    #[must_use]
-    pub fn has_boats(&self, registry: &Arc<Registry>) -> bool {
-        self.with_index(registry, |index| index.has_boats)
     }
 
     pub fn query_players(

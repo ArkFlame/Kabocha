@@ -7,6 +7,7 @@ use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::attributes::Modifier;
 use crate::entity::attributes::ModifierOperation;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use pumpkin_data::{BlockStateId, attributes::Attributes};
 
 use crossbeam::atomic::AtomicCell;
@@ -45,7 +46,10 @@ use crate::entity::{
         neutral::{NeutralData, NeutralMob},
     },
     player::Player,
-    projectile::splash_potion::SplashPotionEntity,
+    projectile::{
+        lingering_potion::LingeringPotionEntity,
+        splash_potion::{SplashPotionEntity, hurts_water_sensitive_entities},
+    },
 };
 use crate::world::World;
 use crate::world::game_event::GameEventContext;
@@ -57,18 +61,14 @@ pub const MAX_TELEPORT_RADIUS: i32 = 32;
 pub const MAX_TELEPORT_DIAMETER: i32 = 64;
 const MIN_DEAGGRESSION_TIME: i32 = 600;
 const TELEPORT_ATTEMPTS: usize = 64;
-/// Ticks between stare screams, matching Enderman.playStareSound.
-const STARE_SOUND_INTERVAL: i32 = 400;
 /// Largest per-axis offset level event 2018 can carry.
 const MAX_PACKED_OFFSET: i32 = 127;
 const STARE_CONE_SIZE: f64 = 0.025;
 const LINE_OF_SIGHT_RANGE: f64 = 128.0;
 
-/// Vanilla gates the projectile dodge on `source.is(DamageTypeTags.IS_PROJECTILE)`, a damage
-/// *type* tag. Check by registry id (`has_tag`); translation keys such as `mob` do not match the
-/// tag's registry names such as `mob_projectile`.
-fn is_projectile_damage(damage_type: DamageType) -> bool {
-    damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_PROJECTILE)
+fn is_projectile_damage(dt: DamageType) -> bool {
+    let (names, _) = pumpkin_data::tag::DamageType::MINECRAFT_IS_PROJECTILE;
+    names.contains(&dt.message_id)
 }
 
 const ENDERMAN_HUNTS: &[Hunt] = &[Hunt::new(
@@ -86,7 +86,6 @@ pub struct EndermanEntity {
     provoked: AtomicBool,
     speed_boosted: AtomicBool,
     target_change_time: AtomicI32,
-    last_stare_sound: AtomicI32,
 }
 
 impl EndermanEntity {
@@ -100,7 +99,6 @@ impl EndermanEntity {
             provoked: AtomicBool::new(false),
             speed_boosted: AtomicBool::new(false),
             target_change_time: AtomicI32::new(0),
-            last_stare_sound: AtomicI32::new(i32::MIN),
         };
         let mob_arc = Arc::new(entity);
         let mob_weak: Weak<dyn Mob> = {
@@ -413,30 +411,6 @@ impl EndermanEntity {
             ))
             .is_miss
     }
-
-    /// Vanilla `Enderman.playStareSound`: loud scream when a player starts staring,
-    /// at most once per `STARE_SOUND_INTERVAL` ticks.
-    pub fn play_stare_sound(&self) {
-        let entity = &self.mob_entity.living_entity.entity;
-        let tick_count = entity.tick_count.load(Ordering::Relaxed);
-        let last = self.last_stare_sound.load(Ordering::Relaxed);
-        if tick_count < last.saturating_add(STARE_SOUND_INTERVAL) {
-            return;
-        }
-        self.last_stare_sound.store(tick_count, Ordering::Relaxed);
-        if entity.is_silent() {
-            return;
-        }
-        let pos = entity.pos.load();
-        let eye_pos = Vector3::new(pos.x, entity.get_eye_y(), pos.z);
-        entity.world.load().play_sound_fine(
-            Sound::EntityEndermanStare,
-            SoundCategory::Hostile,
-            &eye_pos,
-            2.5,
-            1.0,
-        );
-    }
 }
 
 impl NeutralMob for EndermanEntity {
@@ -446,6 +420,14 @@ impl NeutralMob for EndermanEntity {
 }
 
 impl Mob for EndermanEntity {
+    fn get_walk_target_value_in(
+        &self,
+        _pos: &pumpkin_util::math::position::BlockPos,
+        _level: &dyn SpawnRuleLevel,
+    ) -> f32 {
+        0.0
+    }
+
     fn is_sensitive_to_water(&self) -> bool {
         true
     }
@@ -601,9 +583,7 @@ impl Mob for EndermanEntity {
             self.repeatedly_try_to_teleport();
             return false;
         }
-        if let Some(potion) = source.and_then(as_splash_potion)
-            && !potion.hurts_water_sensitive_entities()
-        {
+        if source.and_then(thrown_potion_hurts_water_sensitive) == Some(false) {
             self.repeatedly_try_to_teleport();
             return false;
         }
@@ -617,12 +597,11 @@ impl Mob for EndermanEntity {
         source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) {
-        // A non-hurting splash potion already teleported in `pre_damage_with_context`; only a
-        // water-sensitive hit teleports here, so each hit teleports once like vanilla `hurtServer`.
-        if let Some(potion) = source.and_then(as_splash_potion) {
-            if potion.hurts_water_sensitive_entities() {
-                self.repeatedly_try_to_teleport();
-            }
+        if source
+            .and_then(thrown_potion_hurts_water_sensitive)
+            .is_some()
+        {
+            self.repeatedly_try_to_teleport();
             return;
         }
         if cause
@@ -637,29 +616,15 @@ impl Mob for EndermanEntity {
     }
 }
 
-fn as_splash_potion(entity: &dyn EntityBase) -> Option<&SplashPotionEntity> {
-    entity.cast_any().downcast_ref::<SplashPotionEntity>()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn max_teleport_radius_matches_vanilla() {
-        assert_eq!(MAX_TELEPORT_RADIUS, 32);
-    }
-
-    #[test]
-    fn projectile_damage_uses_damage_type_tag() {
-        // message_id differs from the tag registry name for several projectile types
-        // (mob vs mob_projectile, onFire vs unattributed_fireball, witherSkull vs wither_skull),
-        // so a name-list check misses them; the damage-type tag check must catch them.
-        assert!(is_projectile_damage(DamageType::ARROW));
-        assert!(is_projectile_damage(DamageType::MOB_PROJECTILE));
-        assert!(is_projectile_damage(DamageType::WITHER_SKULL));
-        assert!(is_projectile_damage(DamageType::UNATTRIBUTED_FIREBALL));
-        assert!(is_projectile_damage(DamageType::WIND_CHARGE));
-        assert!(!is_projectile_damage(DamageType::GENERIC));
-    }
+/// `None` unless `entity` is a thrown splash or lingering potion.
+fn thrown_potion_hurts_water_sensitive(entity: &dyn EntityBase) -> Option<bool> {
+    let any = entity.cast_any();
+    let stack = match any.downcast_ref::<SplashPotionEntity>() {
+        Some(potion) => &potion.item_stack,
+        None => &any.downcast_ref::<LingeringPotionEntity>()?.item_stack,
+    };
+    let stack = stack
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(hurts_water_sensitive_entities(&stack))
 }

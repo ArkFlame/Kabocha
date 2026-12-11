@@ -35,12 +35,7 @@ impl BlockEntity for DaylightDetectorBlockEntity {
     }
 
     fn tick(&self, world: &Arc<World>) {
-        // Vanilla DaylightDetectorBlock#getTicker returns no ticker when the dimension has no
-        // skylight, so the detector never recomputes POWER there (Nether/End keep their value).
-        if !world.dimension.has_skylight {
-            return;
-        }
-        if world.get_world_age() % 20 == 0 {
+        if world.get_world_age() % 20 == 0 && world.dimension.has_skylight {
             DaylightDetectorBlock::update_signal_strength(world, &self.position);
         }
     }
@@ -52,5 +47,9 @@ impl DaylightDetectorBlockEntity {
     #[must_use]
     pub const fn new(position: BlockPos) -> Self {
         Self { position }
+    }
+
+    pub fn update_power(world: &Arc<World>, block_pos: &BlockPos) {
+        DaylightDetectorBlock::update_signal_strength(world, block_pos);
     }
 }

@@ -22,7 +22,7 @@ impl ItemMetadata for CrossbowItem {
 }
 
 impl ItemBehaviour for CrossbowItem {
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         _item: &Item,
         player: &Player,
@@ -144,7 +144,7 @@ impl ItemBehaviour for CrossbowItem {
         player.living_entity.clear_active_hand();
     }
 
-    fn get_use_duration(&self, _stack: &ItemStack) -> i32 {
+    fn get_use_duration(&self) -> i32 {
         Self::USE_DURATION
     }
 
@@ -163,6 +163,11 @@ impl CrossbowItem {
         stack
             .get_data_component::<ChargedProjectilesImpl>()
             .is_some_and(|charged| !charged.projectiles.is_empty())
+    }
+
+    #[must_use]
+    pub fn get_charge_duration(stack: &ItemStack) -> i32 {
+        (25 - 5 * Self::quick_charge_level(stack)).max(0)
     }
 
     fn quick_charge_level(stack: &ItemStack) -> i32 {
@@ -248,6 +253,7 @@ impl CrossbowItem {
                     Self::ARROW_POWER
                 };
 
+                let is_creative = player.gamemode.load() == GameMode::Creative;
                 ProjectileWeaponItem::shoot_projectiles(
                     &world,
                     player.get_entity(),
@@ -256,12 +262,12 @@ impl CrossbowItem {
                     power,
                     1.0,
                     true,
+                    is_creative,
                 );
 
                 player.trigger_advancement(
                     crate::entity::player::advancement::trigger::AdvancementTrigger::ShotCrossbow {
                         item_id: held.item.registry_key.to_string(),
-                        count: u32::from(held.item_count),
                     },
                 );
 

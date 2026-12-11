@@ -10,28 +10,6 @@ impl BedrockClient {
         server: &Arc<Server>,
         packet: &SPlayerAction,
     ) {
-        // Bedrock acknowledges a teleport with a player action, not the Java
-        // `ServerboundAcceptTeleportationPacket`. Clear the pending teleport so a client that
-        // stops near (but not exactly on) the target does not loop the 20-input resend in
-        // `await_teleport`. This is the same state transition the proximity fallback applies.
-        if matches!(
-            packet.action,
-            PlayerAction::HandledTeleport | PlayerAction::ChangeDimensionAck
-        ) {
-            let confirmed = {
-                let mut awaiting = player
-                    .awaiting_teleport
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                awaiting.take().is_some()
-            };
-            if confirmed {
-                player.is_changing_dimension.store(false, Ordering::Relaxed);
-                player.set_client_loaded(true);
-            }
-            return;
-        }
-
         if !player.has_client_loaded()
             || ((player.living_entity.dead.load(Ordering::Relaxed)
                 || player.living_entity.health.load() <= 0.0)
@@ -124,6 +102,12 @@ impl BedrockClient {
                             );
                         }
                     } else {
+                        // Bedrock faces use the same order as Java's `Direction`; Continue
+                        // packets carry the current face, like Java's direction change.
+                        player.mining_face.store(
+                            u8::try_from(packet.face.0).unwrap_or_default(),
+                            Ordering::Relaxed,
+                        );
                         let mut mining_pos = player
                             .mining_pos
                             .lock()
@@ -269,8 +253,12 @@ impl BedrockClient {
                 player.get_entity().set_swimming(false);
                 player.update_player_pose();
             }
-            // Vanilla derives SPIN_ATTACK from the server-side riptide state, not a client flag.
-            PlayerAction::StartSpinAttack | PlayerAction::StopSpinAttack => {
+            PlayerAction::StartSpinAttack => {
+                player
+                    .get_entity()
+                    .set_pose(pumpkin_data::entity::EntityPose::SpinAttack);
+            }
+            PlayerAction::StopSpinAttack => {
                 player.update_player_pose();
             }
             PlayerAction::StartSprinting => {
@@ -279,8 +267,14 @@ impl BedrockClient {
             PlayerAction::StopSprinting => {
                 player.apply_sprint_input(server, false);
             }
-            // Bedrock has no crawl pose, so StartCrawling/StopCrawling are ignored.
-            PlayerAction::StartCrawling | PlayerAction::StopCrawling => {}
+            PlayerAction::StartCrawling => {
+                player
+                    .get_entity()
+                    .set_pose(pumpkin_data::entity::EntityPose::Swimming);
+            }
+            PlayerAction::StopCrawling => {
+                player.update_player_pose();
+            }
             PlayerAction::StopSleeping => {
                 player.wake_up();
             }
@@ -293,9 +287,7 @@ impl BedrockClient {
                     player_c.world().respawn_player(&player_c, false).await;
                 });
             }
-            // Sneak / item-use / jump / swing actions are duplicate transports: the auth-input
-            // handler applies their effects every tick (sneak bits, embedded item interaction)
-            // and `animate.rs` broadcasts swings, so acting on them here would double-apply them.
+            // TODO
             _ => {}
         }
     }

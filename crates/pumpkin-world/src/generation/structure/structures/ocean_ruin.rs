@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use crate::generation::structure::template::PaletteEntry;
 use pumpkin_data::{
     Block, BlockState, Mirror, Rotation,
     block_properties::{ChestLikeProperties, HorizontalFacing},
@@ -460,8 +459,8 @@ impl StructurePieceBase for OceanRuinPiece {
 
         let mut suspicious_count = 0;
 
-        for block in self.template.blocks() {
-            let palette_entry = &block.state;
+        for block in &self.template.blocks {
+            let palette_entry = &self.template.palette[block.state as usize];
 
             if palette_entry.name == "minecraft:structure_void"
                 || palette_entry.name == "structure_void"
@@ -531,7 +530,7 @@ impl StructurePieceBase for OceanRuinPiece {
                                 ],
                             );
                             entity_nbt.put_bool("PersistenceRequired", true);
-                            chunk.add_structure_entity(entity_nbt, true);
+                            chunk.add_structure_entity(entity_nbt);
 
                             let replacement = if world_pos.y > chunk.get_sea_level() {
                                 Block::AIR.default_state
@@ -625,7 +624,7 @@ impl StructurePieceBase for OceanRuinPiece {
             };
 
             if chunk.get_block_state(&world_pos).to_block_id() == Block::WATER.id {
-                let mut modified_entry = PaletteEntry::clone(palette_entry);
+                let mut modified_entry = palette_entry.clone();
                 if let Some(waterlogged) =
                     modified_entry.properties.iter_mut().find_map(|p| match p {
                         pumpkin_data::Property::Waterlogged(w) => Some(w),

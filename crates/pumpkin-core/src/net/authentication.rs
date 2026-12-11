@@ -1,7 +1,6 @@
-use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use base64::{Engine, engine::general_purpose};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use pumpkin_config::{AuthenticationConfig, networking::auth::TextureConfig};
 use pumpkin_protocol::Property;
 use reqwest::{StatusCode, Url};
@@ -61,8 +60,7 @@ const MOJANG_PROFILE_BY_UUID_URL: &str =
     "https://sessionserver.mojang.com/session/minecraft/profile/{uuid}?unsigned=false";
 
 /// Creates an HTTP client using the configured authentication timeouts.
-#[must_use]
-pub fn create_client(auth_config: &AuthenticationConfig) -> reqwest::Client {
+fn create_client(auth_config: &AuthenticationConfig) -> reqwest::Client {
     pumpkin_auth::client_builder()
         .connect_timeout(std::time::Duration::from_millis(
             auth_config.connect_timeout as u64,
@@ -74,78 +72,12 @@ pub fn create_client(auth_config: &AuthenticationConfig) -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// Escapes a client supplied value substituted into an authentication URL.
-///
-/// The templates put the username into a query string, and a name may contain
-/// `#`, `&` or `=`. A `#` turns the rest of the template into a fragment, so
-/// `serverId` would never reach the authentication server at all.
-fn escape_url_value(value: &str) -> String {
-    utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
-}
-
 /// Fills the `{username}`, `{server_hash}` and `{ip}` placeholders of an auth URL template.
 fn format_auth_url(url_template: &str, username: &str, server_hash: &str, ip: &IpAddr) -> String {
-    // Only the username needs escaping; the hash and the address are built by
-    // the server and contain nothing a template cares about.
     url_template
-        .replace("{username}", &escape_url_value(username))
+        .replace("{username}", username)
         .replace("{server_hash}", server_hash)
         .replace("{ip}", &ip.to_string())
-}
-
-/// Extra attempts after the first one for a retryable `hasJoined` request.
-const AUTH_RETRIES: usize = 2;
-/// Waits before each retry when the server gives no usable `Retry-After` header.
-const AUTH_RETRY_BACKOFF: [Duration; AUTH_RETRIES] =
-    [Duration::from_millis(250), Duration::from_millis(750)];
-/// Upper bound for a `Retry-After` wait, so one request cannot stall a login for long.
-const AUTH_RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
-
-/// Whether a `hasJoined` response is worth retrying: rate limits and server errors.
-#[must_use]
-pub fn should_retry_status(status: StatusCode) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-}
-
-/// Reads a `Retry-After` value given as a number of seconds.
-#[must_use]
-pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    value.trim().parse::<u64>().ok().map(Duration::from_secs)
-}
-
-/// Picks the wait before retry number `attempt`, where `0` is the first retry.
-#[must_use]
-pub fn retry_delay(attempt: usize, retry_after: Option<&str>) -> Duration {
-    retry_after.and_then(parse_retry_after).map_or_else(
-        || AUTH_RETRY_BACKOFF[attempt.min(AUTH_RETRIES - 1)],
-        |delay| delay.min(AUTH_RETRY_AFTER_CAP),
-    )
-}
-
-/// Sends a GET request, retrying rate limits, server errors and transport errors a bounded number of times.
-async fn get_with_retries(
-    client: &reqwest::Client,
-    address: &str,
-) -> reqwest::Result<reqwest::Response> {
-    let mut attempt = 0;
-    loop {
-        let result = client.get(address).send().await;
-        let (retryable, retry_after) = result.as_ref().map_or((true, None), |response| {
-            (
-                should_retry_status(response.status()),
-                response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned),
-            )
-        });
-        if !retryable || attempt >= AUTH_RETRIES {
-            return result;
-        }
-        tokio::time::sleep(retry_delay(attempt, retry_after.as_deref())).await;
-        attempt += 1;
-    }
 }
 
 /// Sends a GET request to Mojang's (or custom/fallback) authentication servers to verify a client's Minecraft account.
@@ -190,12 +122,11 @@ pub async fn authenticate(
 
     let mut unverified_count = 0;
     let mut last_unknown_status = None;
-    let mut last_rate_limited = false;
 
     for url_template in candidate_urls {
         let address = format_auth_url(url_template, username, server_hash, ip);
 
-        let response = match get_with_retries(&client, &address).await {
+        let response = match client.get(&address).send().await {
             Ok(resp) => resp,
             Err(err) => {
                 tracing::warn!(
@@ -206,11 +137,6 @@ pub async fn authenticate(
         };
 
         let status = response.status();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            tracing::warn!("Authentication server at '{address}' is rate limiting: {status}");
-            last_rate_limited = true;
-            continue;
-        }
         if status.is_server_error() {
             tracing::warn!("Authentication server at '{address}' returned server error: {status}");
             continue;
@@ -234,8 +160,6 @@ pub async fn authenticate(
 
     if unverified_count > 0 {
         Err(AuthError::UnverifiedUsername)
-    } else if last_rate_limited {
-        Err(AuthError::RateLimited)
     } else if let Some(status) = last_unknown_status {
         Err(AuthError::UnknownStatusCode(status))
     } else {
@@ -377,7 +301,7 @@ pub async fn lookup_profile_by_name(
     let mut last_unknown_status = None;
 
     for url_template in candidate_urls {
-        let address = url_template.replace("{username}", &escape_url_value(name));
+        let address = url_template.replace("{username}", name);
 
         let response = match client.get(&address).send().await {
             Ok(resp) => resp,
@@ -518,8 +442,6 @@ pub enum AuthError {
     FailedResponse,
     #[error("Failed to verify username")]
     UnverifiedUsername,
-    #[error("Authentication servers are rate limiting requests")]
-    RateLimited,
     #[error("You are banned from Authentication servers")]
     Banned,
     #[error("You have disallowed actions from Authentication servers")]
@@ -528,8 +450,6 @@ pub enum AuthError {
     FailedParse,
     #[error("Unknown Status Code {0}")]
     UnknownStatusCode(StatusCode),
-    #[error("Failed to generate encryption keys")]
-    KeyGeneration,
 }
 
 /// Reasons a `textures` property is rejected.
@@ -553,44 +473,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Engine, ProfileTextures, Property, StatusCode, TextureConfig, general_purpose,
-        parse_retry_after, retain_valid_textures, retry_delay, should_retry_status,
+        Engine, ProfileTextures, Property, TextureConfig, general_purpose, retain_valid_textures,
     };
     use crate::net::GameProfile;
-    use std::time::Duration;
-
-    #[test]
-    fn retries_rate_limits_and_server_errors_only() {
-        assert!(should_retry_status(StatusCode::TOO_MANY_REQUESTS));
-        assert!(should_retry_status(StatusCode::BAD_GATEWAY));
-        assert!(should_retry_status(StatusCode::SERVICE_UNAVAILABLE));
-        assert!(!should_retry_status(StatusCode::NO_CONTENT));
-        assert!(!should_retry_status(StatusCode::NOT_FOUND));
-        assert!(!should_retry_status(StatusCode::FORBIDDEN));
-        assert!(!should_retry_status(StatusCode::OK));
-    }
-
-    #[test]
-    fn parses_numeric_retry_after_only() {
-        assert_eq!(parse_retry_after(" 3 "), Some(Duration::from_secs(3)));
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
-        assert_eq!(parse_retry_after("-1"), None);
-    }
-
-    #[test]
-    fn retry_delay_uses_backoff_without_a_usable_header() {
-        assert_eq!(retry_delay(0, None), Duration::from_millis(250));
-        assert_eq!(retry_delay(1, None), Duration::from_millis(750));
-        assert_eq!(retry_delay(0, Some("soon")), Duration::from_millis(250));
-        assert_eq!(retry_delay(5, None), Duration::from_millis(750));
-    }
-
-    #[test]
-    fn retry_delay_honours_and_caps_retry_after() {
-        assert_eq!(retry_delay(0, Some("1")), Duration::from_secs(1));
-        assert_eq!(retry_delay(0, Some("0")), Duration::ZERO);
-        assert_eq!(retry_delay(1, Some("120")), Duration::from_secs(2));
-    }
 
     const TEXTURES: &str = r#"{"timestamp":0,"profileId":"069a79f444e94726a5befca90e38aaf5","profileName":"Notch","textures":{"SKIN":{"url":"https://textures.minecraft.net/texture/abc"}}}"#;
 
@@ -680,35 +565,6 @@ mod tests {
         assert_eq!(
             formatted,
             "https://auth.example.com/hasJoined?username=Player1&serverId=hash123&ip=127.0.0.1"
-        );
-    }
-
-    // A `#` in the name used to turn `&serverId=` into a URL fragment, so the
-    // server id never reached the authentication server.
-    #[test]
-    fn format_auth_url_escapes_the_username() {
-        let template =
-            "https://auth.example.com/hasJoined?username={username}&serverId={server_hash}";
-        let formatted = super::format_auth_url(
-            template,
-            "Victim#",
-            "hash123",
-            &"127.0.0.1".parse().unwrap(),
-        );
-        assert_eq!(
-            formatted,
-            "https://auth.example.com/hasJoined?username=Victim%23&serverId=hash123"
-        );
-
-        let injected = super::format_auth_url(
-            template,
-            "V&username=other",
-            "hash123",
-            &"127.0.0.1".parse().unwrap(),
-        );
-        assert_eq!(
-            injected,
-            "https://auth.example.com/hasJoined?username=V%26username%3Dother&serverId=hash123"
         );
     }
 

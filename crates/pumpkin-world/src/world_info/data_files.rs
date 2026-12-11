@@ -1,28 +1,28 @@
 use std::{
     fs::{self, File},
-    io::BufWriter,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
 use pumpkin_data::game_rules::{GameRule, GameRuleRegistry, GameRuleValue};
 use pumpkin_nbt::{compound::NbtCompound, nbt_compress::read_gzip_compound_tag, tag::NbtTag};
+use pumpkin_util::math::vector2::Vector2;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::world_info::{WorldGenSettings, WorldInfoError};
+use crate::world_info::{
+    LevelData, MAXIMUM_SUPPORTED_WORLD_DATA_VERSION, WorldGenSettings, WorldInfoError,
+};
+
+// Vanilla ChunkMap.FORCED_TICKET_LEVEL is the entity-ticking level (31 in 26.3).
+const FORCED_TICKET_LEVEL: i32 = 31;
+const CHUNK_TICKETS_FILE: &str = "chunk_tickets.dat";
+const RAIDS_FILE: &str = "raids.dat";
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct DataFileRoot<T> {
     #[serde(rename = "data")]
     pub data: T,
-}
-
-/// A custom weather phase kept in `weather.dat` (a Pumpkin addition vanilla ignores).
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-pub struct SavedWeatherPhase {
-    pub id: String,
-    pub time: i32,
-    pub active: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -39,12 +39,6 @@ pub struct WeatherData {
     pub clear_weather_time: i32,
     #[serde(rename = "DataVersion", default)]
     pub data_version: i32,
-    #[serde(
-        rename = "pumpkin_phases",
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub custom_phases: Vec<SavedWeatherPhase>,
 }
 
 impl Default for WeatherData {
@@ -56,7 +50,6 @@ impl Default for WeatherData {
             thunder_time: 0,
             clear_weather_time: -1,
             data_version: 0,
-            custom_phases: Vec::new(),
         }
     }
 }
@@ -69,6 +62,12 @@ pub struct WorldGenSettingsData {
     pub data_version: i32,
     #[serde(rename = "bonus_chest", default)]
     pub bonus_chest: bool,
+    #[serde(rename = "generate_structures", default = "default_true")]
+    pub generate_structures: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl WorldGenSettingsData {
@@ -78,21 +77,17 @@ impl WorldGenSettingsData {
             settings,
             data_version,
             bonus_chest: false,
+            generate_structures: true,
         }
     }
 }
 
-/// One world clock's saved state (vanilla `ClockInstance`: total ticks,
-/// partial tick, rate and the paused flag).
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct DimensionClock {
     pub total_ticks: i64,
-    pub partial_tick: f32,
-    pub rate: f32,
-    pub paused: bool,
 }
 
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct WorldClocksData {
     pub clocks: std::collections::HashMap<String, DimensionClock>,
     pub data_version: i32,
@@ -135,38 +130,24 @@ pub fn minecraft_data_dir(level_folder: &Path) -> PathBuf {
     level_folder.join("data").join("minecraft")
 }
 
-/// Paper/Purpur store world data inside the overworld dimension container.
-#[must_use]
-pub fn paper_data_dir(level_folder: &Path) -> PathBuf {
-    level_folder
+/// Finds overworld data, keeping an existing root copy authoritative over Paper's layout.
+pub(super) fn find_overworld_data_file(level_folder: &Path, name: &str) -> Option<PathBuf> {
+    let root = minecraft_data_dir(level_folder).join(name);
+    // An inspection error is not absence; let the reader report it rather than use stale data.
+    match root.try_exists() {
+        Ok(true) | Err(_) => return Some(root),
+        Ok(false) => {}
+    }
+
+    let overworld = level_folder
         .join("dimensions")
         .join("minecraft")
-        .join("overworld")
-        .join("data")
-        .join("minecraft")
-}
-
-/// Checks root first, so existing Pumpkin saves stay authoritative, then falls
-/// back to Paper's overworld dimension container.
-#[must_use]
-pub fn find_data_file(level_folder: &Path, name: &str) -> Option<PathBuf> {
-    let root = minecraft_data_dir(level_folder).join(name);
-    if root.exists() {
-        return Some(root);
+        .join("overworld");
+    let path = minecraft_data_dir(&overworld).join(name);
+    match path.try_exists() {
+        Ok(true) | Err(_) => Some(path),
+        Ok(false) => None,
     }
-    let paper = paper_data_dir(level_folder).join(name);
-    paper.exists().then_some(paper)
-}
-
-/// Write next to the file we read, so a Paper-only world is not shadowed by a root copy.
-fn ensure_data_file_dir(level_folder: &Path, name: &str) -> Result<PathBuf, WorldInfoError> {
-    if let Some(dir) =
-        find_data_file(level_folder, name).and_then(|path| path.parent().map(Path::to_path_buf))
-    {
-        fs::create_dir_all(&dir)?;
-        return Ok(dir);
-    }
-    ensure_minecraft_data_dir(level_folder)
 }
 
 /// Ensures the `<world>/data/minecraft/` directory exists.
@@ -176,60 +157,12 @@ pub fn ensure_minecraft_data_dir(level_folder: &Path) -> Result<PathBuf, WorldIn
     Ok(dir)
 }
 
-/// Reads the `data` compound of a saved data file in `<world>/data/minecraft/`.
-/// Returns `None` when the file is missing or unreadable.
-#[must_use]
-pub fn read_saved_data(level_folder: &Path, file_name: &str) -> Option<NbtCompound> {
-    let path = minecraft_data_dir(level_folder).join(file_name);
-    if !path.exists() {
-        return None;
-    }
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(e) => {
-            warn!("Failed to open {}: {e}", path.display());
-            return None;
-        }
-    };
-    match read_gzip_compound_tag(file) {
-        Ok(mut root) => match root.child_tags.remove("data") {
-            Some(NbtTag::Compound(data)) => Some(data),
-            _ => Some(NbtCompound::new()),
-        },
-        Err(e) => {
-            warn!("Failed to read {}: {e}", path.display());
-            None
-        }
-    }
-}
-
-/// Writes `data` as the `data` compound of a saved data file in `<world>/data/minecraft/`,
-/// replacing the file through a temporary file so a crash mid-write keeps the old copy.
-pub fn write_saved_data(
-    level_folder: &Path,
-    file_name: &str,
-    data_version: i32,
-    data: NbtCompound,
-) -> Result<(), WorldInfoError> {
-    let dir = ensure_minecraft_data_dir(level_folder)?;
-    let path = dir.join(file_name);
-    let tmp_path = dir.join(format!("{file_name}.tmp"));
-
-    let mut root = NbtCompound::new();
-    root.put_int("DataVersion", data_version);
-    root.put_compound("data", data);
-
-    let file = File::create(&tmp_path)?;
-    pumpkin_nbt::nbt_compress::write_gzip_compound_tag(root, &file)
-        .map_err(|e| WorldInfoError::SerializationError(e.to_string()))?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp_path, &path)?;
-    Ok(())
-}
-
+/// Reads weather from the root data directory, falling back to Paper's overworld directory.
+///
+/// Returns defaults if neither file exists or the selected file cannot be opened or decoded.
+/// An unreadable root file remains authoritative; it does not trigger the Paper fallback.
 pub fn read_weather(level_folder: &Path) -> WeatherData {
-    let Some(path) = find_data_file(level_folder, "weather.dat") else {
+    let Some(path) = find_overworld_data_file(level_folder, "weather.dat") else {
         return WeatherData::default();
     };
     match File::open(&path) {
@@ -244,21 +177,6 @@ pub fn read_weather(level_folder: &Path) -> WeatherData {
                     raining: c.get_bool("raining").unwrap_or(false),
                     thundering: c.get_bool("thundering").unwrap_or(false),
                     data_version: c.get_int("DataVersion").unwrap_or(0),
-                    custom_phases: c
-                        .get_list("pumpkin_phases")
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|tag| {
-                            let NbtTag::Compound(phase) = tag else {
-                                return None;
-                            };
-                            Some(SavedWeatherPhase {
-                                id: phase.get_string("id")?.to_owned(),
-                                time: phase.get_int("time").unwrap_or(0),
-                                active: phase.get_bool("active").unwrap_or(false),
-                            })
-                        })
-                        .collect(),
                 }
             }
             Err(e) => {
@@ -274,7 +192,7 @@ pub fn read_weather(level_folder: &Path) -> WeatherData {
 }
 
 pub fn write_weather(level_folder: &Path, data: &WeatherData) -> Result<(), WorldInfoError> {
-    let dir = ensure_data_file_dir(level_folder, "weather.dat")?;
+    let dir = ensure_minecraft_data_dir(level_folder)?;
     let path = dir.join("weather.dat");
     let file = File::create(&path)?;
     let mut data_comp = NbtCompound::new();
@@ -283,25 +201,175 @@ pub fn write_weather(level_folder: &Path, data: &WeatherData) -> Result<(), Worl
     data_comp.put_int("thunder_time", data.thunder_time);
     data_comp.put_bool("raining", data.raining);
     data_comp.put_bool("thundering", data.thundering);
-    if !data.custom_phases.is_empty() {
-        let phases = data
-            .custom_phases
-            .iter()
-            .map(|phase| {
-                let mut tag = NbtCompound::new();
-                tag.put_string("id", phase.id.clone());
-                tag.put_int("time", phase.time);
-                tag.put_bool("active", phase.active);
-                NbtTag::Compound(tag)
-            })
-            .collect();
-        data_comp.put_list("pumpkin_phases", phases);
-    }
     let mut root = NbtCompound::new();
     root.put_int("DataVersion", data.data_version);
     root.put_compound("data", data_comp);
     pumpkin_nbt::nbt_compress::write_gzip_compound_tag(root, BufWriter::new(file))
         .map_err(|e| WorldInfoError::SerializationError(e.to_string()))
+}
+
+/// Reads persistent `/forceload` chunks for one dimension.
+pub fn read_forced_chunks(dimension_folder: &Path) -> Vec<Vector2<i32>> {
+    let path = minecraft_data_dir(dimension_folder).join(CHUNK_TICKETS_FILE);
+    match read_ticket_storage(&path) {
+        Ok(Some(root)) => match root
+            .get_compound("data")
+            .ok_or_else(|| {
+                WorldInfoError::DeserializationError(
+                    "chunk_tickets.dat has no data compound".to_string(),
+                )
+            })
+            .and_then(ticket_list)
+        {
+            Ok(tickets) => tickets
+                .iter()
+                .filter_map(|tag| match tag {
+                    NbtTag::Compound(ticket) if is_forced_ticket(ticket) => {
+                        match ticket.get_int_array("chunk_pos") {
+                            Some([x, z]) => Some(Vector2::new(*x, *z)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .collect(),
+            Err(error) => {
+                warn!(
+                    "Failed to read forced chunks from {}: {error}",
+                    path.display()
+                );
+                Vec::new()
+            }
+        },
+        Ok(None) => match migrate_legacy_forced_chunks(dimension_folder) {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                warn!("Failed to migrate forced chunks: {error}");
+                Vec::new()
+            }
+        },
+        Err(error) => {
+            warn!(
+                "Failed to read forced chunks from {}: {error}",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn read_ticket_storage(path: &Path) -> Result<Option<NbtCompound>, WorldInfoError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    read_gzip_compound_tag(file)
+        .map(Some)
+        .map_err(|error| WorldInfoError::DeserializationError(error.to_string()))
+}
+
+fn ticket_list(data: &NbtCompound) -> Result<&[NbtTag], WorldInfoError> {
+    match data.get("tickets") {
+        None => Ok(&[]),
+        Some(NbtTag::List(tickets))
+            if tickets.iter().all(|tag| matches!(tag, NbtTag::Compound(_))) =>
+        {
+            Ok(tickets)
+        }
+        _ => Err(WorldInfoError::DeserializationError(
+            "chunk_tickets.dat has an invalid tickets list".to_string(),
+        )),
+    }
+}
+
+fn is_forced_ticket(ticket: &NbtCompound) -> bool {
+    matches!(
+        ticket.get_string("type"),
+        Some("minecraft:forced" | "forced")
+    )
+}
+
+fn migrate_legacy_forced_chunks(
+    dimension_folder: &Path,
+) -> Result<Vec<Vector2<i32>>, WorldInfoError> {
+    let path = minecraft_data_dir(dimension_folder).join("forced_chunks.dat");
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let root = read_gzip_compound_tag(file)
+        .map_err(|error| WorldInfoError::DeserializationError(error.to_string()))?;
+    let chunks = root.get_list("chunks").ok_or_else(|| {
+        WorldInfoError::DeserializationError("forced_chunks.dat has no chunks list".to_string())
+    })?;
+    let chunks: Vec<_> = chunks
+        .iter()
+        .map(|tag| match tag {
+            NbtTag::IntArray(coords) if coords.len() == 2 => Ok(Vector2::new(coords[0], coords[1])),
+            _ => Err(WorldInfoError::DeserializationError(
+                "forced_chunks.dat has an invalid chunk position".to_string(),
+            )),
+        })
+        .collect::<Result<_, _>>()?;
+
+    write_forced_chunks(dimension_folder, chunks.iter().copied())?;
+    if let Err(error) = fs::remove_file(&path) {
+        warn!("Failed to remove migrated {}: {error}", path.display());
+    }
+    Ok(chunks)
+}
+
+/// Saves persistent `/forceload` chunks for one dimension.
+pub fn write_forced_chunks(
+    dimension_folder: &Path,
+    chunks: impl IntoIterator<Item = Vector2<i32>>,
+) -> Result<(), WorldInfoError> {
+    let directory = ensure_minecraft_data_dir(dimension_folder)?;
+    let path = directory.join(CHUNK_TICKETS_FILE);
+    let temporary = directory.join("chunk_tickets.dat.tmp");
+    let existing = read_ticket_storage(&path)?;
+    let is_new = existing.is_none();
+    let mut root = existing.unwrap_or_else(|| {
+        let mut root = NbtCompound::new();
+        root.put_int("DataVersion", MAXIMUM_SUPPORTED_WORLD_DATA_VERSION);
+        root
+    });
+    let mut data = match root.get("data") {
+        Some(NbtTag::Compound(data)) => data.clone(),
+        None if is_new => NbtCompound::new(),
+        _ => {
+            return Err(WorldInfoError::DeserializationError(
+                "chunk_tickets.dat has an invalid data compound".to_string(),
+            ));
+        }
+    };
+    let mut tickets = ticket_list(&data)?.to_vec();
+    tickets.retain(|tag| !matches!(tag, NbtTag::Compound(ticket) if is_forced_ticket(ticket)));
+
+    let mut forced_chunks: Vec<_> = chunks.into_iter().collect();
+    forced_chunks.sort_unstable_by_key(|pos| (pos.x, pos.y));
+    forced_chunks.dedup();
+    for pos in forced_chunks {
+        let mut ticket = NbtCompound::new();
+        ticket.put("chunk_pos", NbtTag::IntArray(vec![pos.x, pos.y]));
+        ticket.put_string("type", "minecraft:forced".to_string());
+        ticket.put_int("level", FORCED_TICKET_LEVEL);
+        tickets.push(NbtTag::Compound(ticket));
+    }
+    data.put_list("tickets", tickets);
+    root.put_compound("data", data);
+
+    let file = File::create(&temporary)?;
+    let mut writer = BufWriter::new(file);
+    pumpkin_nbt::nbt_compress::write_gzip_compound_tag(root, &mut writer)
+        .map_err(|e| WorldInfoError::SerializationError(e.to_string()))?;
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    drop(writer);
+    fs::rename(temporary, path)?;
+    Ok(())
 }
 
 #[must_use]
@@ -369,7 +437,13 @@ pub fn read_world_gen_settings(level_folder: &Path) -> Option<WorldGenSettings> 
     // Support world generation settings locations used by vanilla and Paper-derived 26.x worlds.
     let paths = [
         minecraft_data_dir(level_folder).join("world_gen_settings.dat"),
-        paper_data_dir(level_folder).join("world_gen_settings.dat"),
+        level_folder
+            .join("dimensions")
+            .join("minecraft")
+            .join("overworld")
+            .join("data")
+            .join("minecraft")
+            .join("world_gen_settings.dat"),
     ];
 
     for path in paths.iter().filter(|path| path.exists()) {
@@ -449,11 +523,7 @@ fn read_world_gen_settings_file(path: &Path) -> Option<WorldGenSettings> {
                         }
                     }
                 }
-                Some(WorldGenSettings {
-                    seed,
-                    generate_structures: c.get_bool("generate_structures").unwrap_or(true),
-                    dimensions,
-                })
+                Some(WorldGenSettings { seed, dimensions })
             }
             Err(e) => {
                 warn!("Failed to deserialize {}: {e}", path.display());
@@ -490,7 +560,7 @@ pub fn write_world_gen_settings(
     let mut inner = NbtCompound::new();
     inner.put_int("DataVersion", data_version);
     inner.put_long("seed", settings.seed);
-    inner.put_bool("generate_structures", settings.generate_structures);
+    inner.put_bool("generate_structures", true);
     inner.put_bool("bonus_chest", false);
 
     let mut dims_comp = NbtCompound::new();
@@ -539,11 +609,14 @@ pub fn write_world_gen_settings(
 }
 
 #[must_use]
-pub fn game_rules_to_nbt(rules: &GameRuleRegistry, data_version: i32) -> NbtCompound {
+pub fn game_rules_to_nbt(level: &LevelData, data_version: i32) -> NbtCompound {
     let mut inner = NbtCompound::new();
     for rule in GameRule::all() {
+        if !level.is_game_rule_enabled(rule) {
+            continue;
+        }
         let key = format!("minecraft:{rule}");
-        match rules.get(rule) {
+        match level.game_rules.get(rule) {
             GameRuleValue::Bool(b) => inner.put(&key, NbtTag::Byte(i8::from(*b))),
             GameRuleValue::Int(i) => inner.put(&key, NbtTag::Int(*i as i32)),
         }
@@ -572,7 +645,16 @@ pub fn game_rules_from_nbt(root: &NbtCompound) -> GameRuleRegistry {
                 }
             }
             GameRuleValue::Int(i) => {
-                if let Some(v) = inner.get_int(&key) {
+                let Some(v) = inner.get_int(&key) else {
+                    continue;
+                };
+                // Vanilla `Codec.intRange`: an out of range value keeps the default.
+                if rule
+                    .int_bounds()
+                    .is_some_and(|(min, max)| !(min..=max).contains(&v))
+                {
+                    warn!("Game rule {key} value {v} is out of range, using the default");
+                } else {
                     *i = i64::from(v);
                 }
             }
@@ -582,8 +664,12 @@ pub fn game_rules_from_nbt(root: &NbtCompound) -> GameRuleRegistry {
     registry
 }
 
+/// Reads gamerules from the root data directory, falling back to Paper's overworld directory.
+///
+/// Missing or invalid rules retain their defaults. File access or decoding failures also
+/// return defaults rather than falling back from an unreadable root file to a Paper copy.
 pub fn read_game_rules(level_folder: &Path) -> GameRuleRegistry {
-    let Some(path) = find_data_file(level_folder, "game_rules.dat") else {
+    let Some(path) = find_overworld_data_file(level_folder, "game_rules.dat") else {
         return GameRuleRegistry::default();
     };
 
@@ -604,13 +690,13 @@ pub fn read_game_rules(level_folder: &Path) -> GameRuleRegistry {
 
 pub fn write_game_rules(
     level_folder: &Path,
-    rules: &GameRuleRegistry,
+    level: &LevelData,
     data_version: i32,
 ) -> Result<(), WorldInfoError> {
-    let dir = ensure_data_file_dir(level_folder, "game_rules.dat")?;
+    let dir = ensure_minecraft_data_dir(level_folder)?;
     let path = dir.join("game_rules.dat");
 
-    let compound = game_rules_to_nbt(rules, data_version);
+    let compound = game_rules_to_nbt(level, data_version);
     let file = File::create(&path)?;
 
     pumpkin_nbt::nbt_compress::write_gzip_compound_tag(compound, file)
@@ -652,13 +738,10 @@ fn world_clocks_from_nbt(root: &NbtCompound) -> WorldClocksData {
             continue;
         }
         if let NbtTag::Compound(dim_compound) = tag {
-            let clock = DimensionClock {
-                total_ticks: dim_compound.get_long("total_ticks").unwrap_or(0),
-                partial_tick: dim_compound.get_float("partial_tick").unwrap_or(0.0),
-                rate: dim_compound.get_float("rate").unwrap_or(1.0),
-                paused: dim_compound.get_bool("paused").unwrap_or(false),
-            };
-            result.clocks.insert(key.to_string(), clock);
+            let total_ticks = dim_compound.get_long("total_ticks").unwrap_or(0);
+            result
+                .clocks
+                .insert(key.to_string(), DimensionClock { total_ticks });
         }
     }
 
@@ -676,9 +759,6 @@ pub fn write_world_clocks(
     for (dim_name, clock) in &clocks.clocks {
         let mut dim_compound = NbtCompound::new();
         dim_compound.put_long("total_ticks", clock.total_ticks);
-        dim_compound.put_float("partial_tick", clock.partial_tick);
-        dim_compound.put_float("rate", clock.rate);
-        dim_compound.put_bool("paused", clock.paused);
         inner.put_compound(dim_name, dim_compound);
     }
     inner.put_int("DataVersion", clocks.data_version);
@@ -692,8 +772,12 @@ pub fn write_world_clocks(
         .map_err(|e| WorldInfoError::SerializationError(e.to_string()))
 }
 
+/// Reads trader spawn settings, preferring root data over Paper's overworld copy.
+///
+/// Accepts current and legacy field names in wrapped or unwrapped payloads. Missing data
+/// and file access or decoding failures use defaults without bypassing an existing root file.
 pub fn read_wandering_trader(level_folder: &Path) -> WanderingTraderData {
-    let Some(path) = find_data_file(level_folder, "wandering_trader.dat") else {
+    let Some(path) = find_overworld_data_file(level_folder, "wandering_trader.dat") else {
         return WanderingTraderData::default();
     };
     match File::open(&path) {
@@ -733,7 +817,7 @@ pub fn write_wandering_trader(
     level_folder: &Path,
     data: &WanderingTraderData,
 ) -> Result<(), WorldInfoError> {
-    let dir = ensure_data_file_dir(level_folder, "wandering_trader.dat")?;
+    let dir = ensure_minecraft_data_dir(level_folder)?;
     let path = dir.join("wandering_trader.dat");
     let file = File::create(&path)?;
     let mut data_comp = NbtCompound::new();
@@ -765,12 +849,19 @@ pub fn write_custom_boss_events_stub(
         .map_err(|e| WorldInfoError::SerializationError(e.to_string()))
 }
 
+/// Creates an empty root scheduled-events file only when neither supported layout has one.
+///
+/// Preserves imported events without loading or executing them. A path inspection error
+/// also prevents stub creation so potentially existing events are not shadowed.
+///
+/// # Errors
+/// Returns an error if directory creation, file creation, or NBT serialization fails.
 pub fn write_scheduled_events_stub(
     level_folder: &Path,
     data_version: i32,
 ) -> Result<(), WorldInfoError> {
     // Until events can be loaded, do not shadow imported events with an empty root file.
-    if find_data_file(level_folder, "scheduled_events.dat").is_some() {
+    if find_overworld_data_file(level_folder, "scheduled_events.dat").is_some() {
         return Ok(());
     }
     let dir = ensure_minecraft_data_dir(level_folder)?;
@@ -846,94 +937,224 @@ pub fn write_stopwatches_stub(
         .map_err(|e| WorldInfoError::SerializationError(e.to_string()))
 }
 
+#[derive(Clone, PartialEq, Debug)]
+pub struct RaidSaveEntry {
+    pub id: i32,
+    pub started: bool,
+    pub active: bool,
+    pub ticks_active: i64,
+    pub raid_omen_level: i32,
+    pub groups_spawned: i32,
+    pub cooldown_ticks: i32,
+    pub post_raid_ticks: i32,
+    pub total_health: f32,
+    pub group_count: i32,
+    pub status: String,
+    pub center: [i32; 3],
+    pub heroes_of_the_village: Vec<uuid::Uuid>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct RaidsData {
+    pub raids: Vec<RaidSaveEntry>,
+    pub next_id: i32,
+    pub tick: i32,
+}
+
+impl Default for RaidsData {
+    fn default() -> Self {
+        Self {
+            raids: Vec::new(),
+            next_id: 1,
+            tick: 0,
+        }
+    }
+}
+
+const fn uuid_to_int_array(uuid: uuid::Uuid) -> [i32; 4] {
+    let bits = uuid.as_u128();
+    [
+        (bits >> 96) as i32,
+        (bits >> 64) as i32,
+        (bits >> 32) as i32,
+        bits as i32,
+    ]
+}
+
+fn int_array_to_uuid(arr: &[i32]) -> Option<uuid::Uuid> {
+    if arr.len() != 4 {
+        return None;
+    }
+    let bits = (u128::from(arr[0] as u32) << 96)
+        | (u128::from(arr[1] as u32) << 64)
+        | (u128::from(arr[2] as u32) << 32)
+        | u128::from(arr[3] as u32);
+    Some(uuid::Uuid::from_u128(bits))
+}
+
+fn parse_raid_entry(compound: &NbtCompound) -> Option<RaidSaveEntry> {
+    let center = match compound.get_int_array("center") {
+        Some([x, y, z]) => [*x, *y, *z],
+        _ => return None,
+    };
+    let heroes_of_the_village = compound
+        .get_list("heroes_of_the_village")
+        .map(|list| {
+            list.iter()
+                .filter_map(|tag| match tag {
+                    NbtTag::IntArray(arr) => int_array_to_uuid(arr),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(RaidSaveEntry {
+        id: compound.get_int("id")?,
+        started: compound.get_bool("started")?,
+        active: compound.get_bool("active")?,
+        ticks_active: compound.get_long("ticks_active")?,
+        raid_omen_level: compound.get_int("raid_omen_level")?,
+        groups_spawned: compound.get_int("groups_spawned")?,
+        cooldown_ticks: compound.get_int("cooldown_ticks")?,
+        post_raid_ticks: compound.get_int("post_raid_ticks")?,
+        total_health: compound.get_float("total_health")?,
+        group_count: compound.get_int("group_count")?,
+        status: compound.get_string("status")?.to_string(),
+        center,
+        heroes_of_the_village,
+    })
+}
+
+/// Reads persistent raids for one dimension from `data/minecraft/raids.dat` (vanilla `Raids.CODEC`).
+#[must_use]
+pub fn read_raids(dimension_folder: &Path) -> RaidsData {
+    let path = minecraft_data_dir(dimension_folder).join(RAIDS_FILE);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return RaidsData::default(),
+        Err(error) => {
+            warn!("Failed to open {}: {error}", path.display());
+            return RaidsData::default();
+        }
+    };
+    let root = match read_gzip_compound_tag(file) {
+        Ok(root) => root,
+        Err(error) => {
+            warn!("Failed to parse {}: {error}", path.display());
+            return RaidsData::default();
+        }
+    };
+    let Some(data) = root.get_compound("data") else {
+        warn!("{} missing 'data' compound, using defaults", path.display());
+        return RaidsData::default();
+    };
+    let raids = data
+        .get_list("raids")
+        .map(|list| {
+            list.iter()
+                .filter_map(|tag| match tag {
+                    NbtTag::Compound(compound) => parse_raid_entry(compound),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    RaidsData {
+        raids,
+        next_id: data.get_int("next_id").unwrap_or(1),
+        tick: data.get_int("tick").unwrap_or(0),
+    }
+}
+
+/// Saves persistent raids for one dimension to `data/minecraft/raids.dat` (vanilla `Raids.CODEC`).
+pub fn write_raids(dimension_folder: &Path, data: &RaidsData) -> Result<(), WorldInfoError> {
+    let directory = ensure_minecraft_data_dir(dimension_folder)?;
+    let path = directory.join(RAIDS_FILE);
+    let temporary = directory.join(format!("raids.dat.{}.tmp", uuid::Uuid::new_v4()));
+
+    let mut raids_list = Vec::with_capacity(data.raids.len());
+    for entry in &data.raids {
+        let mut compound = NbtCompound::new();
+        compound.put_int("id", entry.id);
+        compound.put_bool("started", entry.started);
+        compound.put_bool("active", entry.active);
+        compound.put_long("ticks_active", entry.ticks_active);
+        compound.put_int("raid_omen_level", entry.raid_omen_level);
+        compound.put_int("groups_spawned", entry.groups_spawned);
+        compound.put_int("cooldown_ticks", entry.cooldown_ticks);
+        compound.put_int("post_raid_ticks", entry.post_raid_ticks);
+        compound.put_float("total_health", entry.total_health);
+        compound.put_int("group_count", entry.group_count);
+        compound.put_string("status", entry.status.clone());
+        compound.put("center", NbtTag::IntArray(entry.center.to_vec()));
+        let heroes: Vec<NbtTag> = entry
+            .heroes_of_the_village
+            .iter()
+            .map(|uuid| NbtTag::IntArray(uuid_to_int_array(*uuid).to_vec()))
+            .collect();
+        compound.put_list("heroes_of_the_village", heroes);
+        raids_list.push(NbtTag::Compound(compound));
+    }
+
+    let mut inner = NbtCompound::new();
+    inner.put_list("raids", raids_list);
+    inner.put_int("next_id", data.next_id);
+    inner.put_int("tick", data.tick);
+
+    let mut root = NbtCompound::new();
+    root.put_int("DataVersion", MAXIMUM_SUPPORTED_WORLD_DATA_VERSION);
+    root.put_compound("data", inner);
+
+    let write_result = (|| -> Result<(), WorldInfoError> {
+        let file = File::create(&temporary)?;
+        let mut writer = BufWriter::new(file);
+        pumpkin_nbt::nbt_compress::write_gzip_compound_tag(root, &mut writer)
+            .map_err(|e| WorldInfoError::SerializationError(e.to_string()))?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn paper_world_data_files_are_found_with_root_precedence() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let paper_file = paper_data_dir(temp.path()).join("game_rules.dat");
-        fs::create_dir_all(paper_file.parent().unwrap()).unwrap();
-        fs::write(&paper_file, b"paper").unwrap();
-        assert_eq!(
-            find_data_file(temp.path(), "game_rules.dat"),
-            Some(paper_file)
-        );
-
-        let root_file = minecraft_data_dir(temp.path()).join("game_rules.dat");
-        fs::create_dir_all(root_file.parent().unwrap()).unwrap();
-        fs::write(&root_file, b"root").unwrap();
-        assert_eq!(
-            find_data_file(temp.path(), "game_rules.dat"),
-            Some(root_file)
-        );
-    }
-
-    #[test]
-    fn scheduled_events_stub_does_not_shadow_paper_file() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let paper_file = paper_data_dir(temp.path()).join("scheduled_events.dat");
-        fs::create_dir_all(paper_file.parent().unwrap()).unwrap();
-        fs::write(&paper_file, b"paper").unwrap();
-
-        write_scheduled_events_stub(temp.path(), 1).unwrap();
-
-        assert!(
-            !minecraft_data_dir(temp.path())
-                .join("scheduled_events.dat")
-                .exists()
-        );
-        assert_eq!(fs::read(&paper_file).unwrap(), b"paper");
-    }
-
-    #[test]
-    fn weather_phases_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut weather = WeatherData::default();
-        weather.custom_phases.push(SavedWeatherPhase {
-            id: "blood_moon".to_owned(),
-            time: 1234,
-            active: true,
-        });
-        write_weather(dir.path(), &weather).unwrap();
-        assert_eq!(
-            read_weather(dir.path()).custom_phases,
-            weather.custom_phases
-        );
-
-        // Without phases the file stays the vanilla layout.
-        write_weather(dir.path(), &WeatherData::default()).unwrap();
-        assert!(read_weather(dir.path()).custom_phases.is_empty());
-    }
-
-    #[test]
-    fn world_clocks_round_trip_keeps_rate_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut clocks = WorldClocksData::default();
-        clocks.clocks.insert(
-            "minecraft:overworld".to_string(),
-            DimensionClock {
-                total_ticks: 42,
-                partial_tick: 0.25,
-                rate: 0.5,
-                paused: true,
-            },
-        );
-        write_world_clocks(dir.path(), &clocks).unwrap();
-        assert_eq!(read_world_clocks(dir.path()), clocks);
-    }
-
-    #[test]
-    fn legacy_combat_rule_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+    fn raids_dat_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let mut rules = GameRuleRegistry::default();
-        if let GameRuleValue::Bool(value) = rules.get_mut(&GameRule::LegacyCombat) {
-            *value = true;
-        }
-        write_game_rules(dir.path(), &rules, 1)?;
-        let loaded = read_game_rules(dir.path());
-        assert!(loaded.legacy_combat);
+        assert_eq!(read_raids(dir.path()), RaidsData::default());
+
+        let hero = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+        let saved = RaidsData {
+            raids: vec![RaidSaveEntry {
+                id: 3,
+                started: true,
+                active: true,
+                ticks_active: 1234,
+                raid_omen_level: 4,
+                groups_spawned: 2,
+                cooldown_ticks: 150,
+                post_raid_ticks: 0,
+                total_health: 96.5,
+                group_count: 7,
+                status: "ongoing".to_string(),
+                center: [120, 65, -44],
+                heroes_of_the_village: vec![hero],
+            }],
+            next_id: 4,
+            tick: 9876,
+        };
+        write_raids(dir.path(), &saved)?;
+        let loaded = read_raids(dir.path());
+        assert_eq!(loaded, saved);
         Ok(())
     }
 }

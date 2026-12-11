@@ -322,7 +322,7 @@ impl BlockBehaviour for ShelfBlock {
 
         properties.facing = args.player.get_entity().get_horizontal_facing().opposite();
         properties.powered = block_receives_redstone_power(args.world, args.position);
-        properties.waterlogged = args.replacing.is_water();
+        properties.waterlogged = args.replacing.water_source();
 
         properties.to_state_id(args.block)
     }
@@ -336,7 +336,7 @@ impl BlockBehaviour for ShelfBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

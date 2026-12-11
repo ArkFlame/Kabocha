@@ -22,7 +22,6 @@ use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::NamedColor;
 
-use crate::block::entities::block_entity_from_nbt;
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::coordinates::block_pos::BlockPosArgumentType;
 use crate::command::argument_types::core::double::DoubleArgumentType;
@@ -105,19 +104,16 @@ pub fn snbt_colorful_display(tag: &NbtTag, _depth: usize) -> TextComponent {
         NbtTag::Long(value) => TextComponent::text(format!("{value}"))
             .color_named(NamedColor::Gold)
             .add_child(TextComponent::text("L").color_named(NamedColor::Red)),
-        NbtTag::Float(value) => TextComponent::text(java_float_to_string(*value))
+        NbtTag::Float(value) => TextComponent::text(format!("{value}"))
             .color_named(NamedColor::Gold)
             .add_child(TextComponent::text("f").color_named(NamedColor::Red)),
-        NbtTag::Double(value) => TextComponent::text(java_double_to_string(*value))
+        NbtTag::Double(value) => TextComponent::text(format!("{value}"))
             .color_named(NamedColor::Gold)
             .add_child(TextComponent::text("d").color_named(NamedColor::Red)),
         NbtTag::ByteArray(value) => {
             let mut content = TextComponent::text("[")
                 .add_child(TextComponent::text("B").color_named(NamedColor::Red))
-                .add_child(TextComponent::text(";"));
-            if !value.is_empty() {
-                content = content.add_child(TextComponent::text(" "));
-            }
+                .add_child(TextComponent::text("; "));
 
             for (index, byte) in value.iter().take(128).enumerate() {
                 content = content
@@ -135,7 +131,8 @@ pub fn snbt_colorful_display(tag: &NbtTag, _depth: usize) -> TextComponent {
             content.add_child(TextComponent::text("]"))
         }
         NbtTag::String(value) => {
-            TextComponent::text(snbt_quote_and_escape(value)).color_named(NamedColor::Green)
+            let escaped = value.replace('"', "\\\"");
+            TextComponent::text(format!("\"{escaped}\"")).color_named(NamedColor::Green)
         }
         NbtTag::List(value) => {
             let mut content = TextComponent::text("[");
@@ -158,8 +155,7 @@ pub fn snbt_colorful_display(tag: &NbtTag, _depth: usize) -> TextComponent {
                 let tag = &value.child_tags[key];
                 content = content
                     .add_child(
-                        TextComponent::text(format!("{}: ", snbt_quote_key(key)))
-                            .color_named(NamedColor::Aqua),
+                        TextComponent::text(format!("{key}: ")).color_named(NamedColor::Aqua),
                     )
                     .add_child(snbt_colorful_display(tag, 0));
                 if index < value.child_tags.len() - 1 {
@@ -174,10 +170,7 @@ pub fn snbt_colorful_display(tag: &NbtTag, _depth: usize) -> TextComponent {
         NbtTag::IntArray(value) => {
             let mut content = TextComponent::text("[")
                 .add_child(TextComponent::text("I").color_named(NamedColor::Red))
-                .add_child(TextComponent::text(";"));
-            if !value.is_empty() {
-                content = content.add_child(TextComponent::text(" "));
-            }
+                .add_child(TextComponent::text("; "));
             for (index, int) in value.iter().take(128).enumerate() {
                 content = content
                     .add_child(TextComponent::text(format!("{int}")).color_named(NamedColor::Gold));
@@ -193,10 +186,7 @@ pub fn snbt_colorful_display(tag: &NbtTag, _depth: usize) -> TextComponent {
         NbtTag::LongArray(value) => {
             let mut content = TextComponent::text("[")
                 .add_child(TextComponent::text("L").color_named(NamedColor::Red))
-                .add_child(TextComponent::text(";"));
-            if !value.is_empty() {
-                content = content.add_child(TextComponent::text(" "));
-            }
+                .add_child(TextComponent::text("; "));
             for (index, long) in value.iter().take(128).enumerate() {
                 content = content
                     .add_child(TextComponent::text(format!("{long}")).color_named(NamedColor::Gold))
@@ -231,22 +221,6 @@ pub trait DataAccessor: Send + Sync {
     fn get_print_scaled_success(&self, path: &NbtPath, scale: f64, value: i32) -> TextComponent;
 }
 
-/// Saves an entity's NBT, adding a player's held item as `SelectedItem`, matching
-/// vanilla's `NbtPredicate.getEntityTagWithSelectedItem` used by `data get entity`
-/// and the `nbt=` selector option.
-#[must_use]
-pub fn entity_nbt_with_selected_item(entity: &dyn EntityBase) -> NbtCompound {
-    let mut nbt = NbtCompound::new();
-    entity.write_nbt(&mut nbt);
-    if let Some(player) = entity.get_player() {
-        let held = player.inventory().held_item();
-        if let Some(item) = held.to_nbt() {
-            nbt.put_compound("SelectedItem", item);
-        }
-    }
-    nbt
-}
-
 pub struct EntityDataAccessor {
     entity: Arc<dyn EntityBase>,
 }
@@ -278,7 +252,9 @@ impl DataAccessor for EntityDataAccessor {
     }
 
     fn get_data(&self) -> Result<NbtCompound, CommandSyntaxError> {
-        Ok(entity_nbt_with_selected_item(self.entity.as_ref()))
+        let mut nbt = NbtCompound::new();
+        self.entity.write_nbt(&mut nbt);
+        Ok(nbt)
     }
 
     fn get_modified_success(&self) -> TextComponent {
@@ -330,28 +306,12 @@ impl BlockDataAccessor {
 
 impl DataAccessor for BlockDataAccessor {
     fn set_data(&self, tag: &NbtCompound) -> Result<(), CommandSyntaxError> {
-        let Some(block_entity) = self.world.get_block_entity(&self.pos) else {
-            return Err(ERROR_BLOCK_INVALID.create_without_context());
-        };
-        // Vanilla loads the tag into the live block entity, which keeps its type and position.
-        // Block entities here are built from NBT, so swap in a new one like `/clone` does, which
-        // also sends it to clients.
-        let mut tag = tag.clone();
-        tag.put_string("id", block_entity.resource_location().to_string());
-        tag.put_int("x", self.pos.0.x);
-        tag.put_int("y", self.pos.0.y);
-        tag.put_int("z", self.pos.0.z);
-        let Some(block_entity) = block_entity_from_nbt(&tag) else {
-            return Err(ERROR_BLOCK_INVALID.create_without_context());
-        };
-        // Open screens hold the old block entity's inventory, and clicks there would no longer
-        // reach the block, so close them.
-        self.world.close_container_screens_at(&self.pos);
-        self.world.add_block_entity(block_entity);
-        // Vanilla `BlockEntity.setChanged`.
-        self.world
-            .update_neighbour_for_output_signal(&self.pos, self.world.get_block(&self.pos));
-        Ok(())
+        if self.world.load_block_entity_nbt(self.pos, tag).is_some() {
+            self.world.flush_block_updates();
+            Ok(())
+        } else {
+            Err(ERROR_BLOCK_INVALID.create_without_context())
+        }
     }
 
     fn get_data(&self) -> Result<NbtCompound, CommandSyntaxError> {
@@ -480,156 +440,29 @@ pub fn get_single_tag(
     match tags.len() {
         0 => Err(ERROR_GET_NON_EXISTENT
             .create_without_context(TextComponent::text(path.as_str().to_string()))),
-        1 => tags.into_iter().next().ok_or_else(|| {
-            ERROR_GET_NON_EXISTENT
-                .create_without_context(TextComponent::text(path.as_str().to_string()))
-        }),
+        1 => Ok(tags.into_iter().next().unwrap()),
         _ => Err(ERROR_MULTIPLE_TAGS.create_without_context()),
     }
 }
 
-/// Shared Java `Double.toString`/`Float.toString` layout for a Rust shortest scientific form.
-fn java_number_from_scientific(sign: &str, scientific: &str) -> String {
-    let Some((mantissa, exponent)) = scientific.split_once('e') else {
-        return format!("{sign}{scientific}");
-    };
-    let exp: i32 = exponent.parse().unwrap_or(0);
-    let digits = mantissa.replace('.', "");
-    if (-3..7).contains(&exp) {
-        if exp >= 0 {
-            let int_len = exp as usize + 1;
-            if digits.len() <= int_len {
-                let zeros = "0".repeat(int_len - digits.len());
-                format!("{sign}{digits}{zeros}.0")
-            } else {
-                format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
-            }
-        } else {
-            let zeros = "0".repeat((-exp - 1) as usize);
-            format!("{sign}0.{zeros}{digits}")
-        }
-    } else {
-        let frac = if digits.len() > 1 { &digits[1..] } else { "0" };
-        format!("{sign}{}.{frac}E{exp}", &digits[..1])
-    }
-}
-
-/// Vanilla `TextComponentTagVisitor.handleEscapePretty`: keys matching `[A-Za-z0-9._+-]+`
-/// stay bare, everything else is quoted and escaped.
-fn snbt_quote_key(key: &str) -> String {
-    let simple = !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
-    if simple {
-        key.to_string()
-    } else {
-        snbt_quote_and_escape(key)
-    }
-}
-
-/// Vanilla `StringTag.quoteAndEscape`: picks the quote character from the first quote found so
-/// that character never needs escaping, escapes backslashes and control characters, and wraps.
-fn snbt_quote_and_escape(input: &str) -> String {
-    let mut quote: Option<char> = None;
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' | '\'' => {
-                let chosen = *quote.get_or_insert(if c == '"' { '\'' } else { '"' });
-                if chosen == c {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
-            '\u{8}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            _ if (c as u32) < 0x20 => {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                out.push_str("\\x");
-                out.push(char::from(HEX[((c as u32) >> 4) as usize]));
-                out.push(char::from(HEX[((c as u32) & 0xF) as usize]));
-            }
-            _ => out.push(c),
-        }
-    }
-    let quote = quote.unwrap_or('"');
-    format!("{quote}{out}{quote}")
-}
-
-/// Java `Double.toString`: plain decimal for `1e-3 <= |v| < 1e7`, otherwise `d.dddE[-]n`,
-/// always with at least one fraction digit. Digits come from Rust's shortest round-trip form.
-fn java_double_to_string(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0.0"
-        } else {
-            "0.0"
-        }
-        .to_string();
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    java_number_from_scientific(sign, &format!("{:e}", value.abs()))
-}
-
-/// Java `Float.toString` for NBT float SNBT, same notation rules at f32 precision.
-pub fn java_float_to_string(value: f32) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0.0"
-        } else {
-            "0.0"
-        }
-        .to_string();
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    java_number_from_scientific(sign, &format!("{:e}", value.abs()))
-}
-
-/// Vanilla `DataCommands.getAsText`: a string yields its raw value, any primitive numeric tag
-/// yields its SNBT (`toString()`, including the `b`/`s`/`L`/`f`/`d` suffix); other tags throw.
 fn get_as_text(tag: &NbtTag) -> Result<String, CommandSyntaxError> {
-    let text = match tag {
-        NbtTag::String(value) => value.to_string(),
-        NbtTag::Byte(value) => format!("{value}b"),
-        NbtTag::Short(value) => format!("{value}s"),
-        NbtTag::Int(value) => value.to_string(),
-        NbtTag::Long(value) => format!("{value}L"),
-        NbtTag::Float(value) => format!("{}f", java_float_to_string(*value)),
-        NbtTag::Double(value) => format!("{}d", java_double_to_string(*value)),
+    match tag {
+        NbtTag::String(s) => Ok(s.to_string()),
+        NbtTag::Byte(b) => Ok(b.to_string()),
+        NbtTag::Short(s) => Ok(s.to_string()),
+        NbtTag::Int(i) => Ok(i.to_string()),
+        NbtTag::Long(l) => Ok(l.to_string()),
+        NbtTag::Float(f) => Ok(f.to_string()),
+        NbtTag::Double(d) => Ok(d.to_string()),
         _ => {
-            return Err(
-                ERROR_EXPECTED_VALUE.create_without_context(TextComponent::text(tag.to_string()))
-            );
+            Err(ERROR_EXPECTED_VALUE
+                .create_without_context(TextComponent::text(format!("{tag:?}"))))
         }
-    };
-    Ok(text)
-}
-
-/// Java `String` lengths and indices, which vanilla NBT paths use, count UTF-16 code units.
-fn utf16_len(value: &str) -> i32 {
-    value.encode_utf16().count() as i32
+    }
 }
 
 fn substring(input: &str, start: i32, end: Option<i32>) -> Result<String, CommandSyntaxError> {
-    let units: Vec<u16> = input.encode_utf16().collect();
-    let len = units.len() as i32;
+    let len = input.chars().count() as i32;
     let abs_start = if start >= 0 { start } else { len + start };
     let abs_end = match end {
         Some(e) => {
@@ -642,14 +475,14 @@ fn substring(input: &str, start: i32, end: Option<i32>) -> Result<String, Comman
         None => len,
     };
     if abs_start >= 0 && abs_end <= len && abs_start <= abs_end {
-        Ok(String::from_utf16_lossy(
-            &units[(abs_start as usize)..(abs_end as usize)],
-        ))
+        let chars: Vec<char> = input.chars().collect();
+        Ok(chars[(abs_start as usize)..(abs_end as usize)]
+            .iter()
+            .collect())
     } else {
-        // Vanilla reports the resolved indices (after negative offsets), not the raw arguments.
         Err(ERROR_INVALID_SUBSTRING.create_without_context(
-            TextComponent::text(abs_start.to_string()),
-            TextComponent::text(abs_end.to_string()),
+            TextComponent::text(start.to_string()),
+            TextComponent::text(end.unwrap_or(len).to_string()),
         ))
     }
 }
@@ -740,7 +573,7 @@ fn execute_get(
         NbtTag::ByteArray(arr) => arr.len() as i32,
         NbtTag::IntArray(arr) => arr.len() as i32,
         NbtTag::LongArray(arr) => arr.len() as i32,
-        NbtTag::String(s) => utf16_len(s),
+        NbtTag::String(s) => s.len() as i32,
         NbtTag::List(list) => list.len() as i32,
         NbtTag::Compound(compound) => compound.child_tags.len() as i32,
         NbtTag::End => {
@@ -832,10 +665,7 @@ fn resolve_source_tags(
             Ok(vec![val])
         }
         SourceMode::From { has_path } => {
-            let Some(source_kind) = source_kind else {
-                return Ok(Vec::new());
-            };
-            let source_accessor = source_kind.access(context, "source")?;
+            let source_accessor = source_kind.unwrap().access(context, "source")?;
             let data = source_accessor.get_data()?;
             if has_path {
                 let source_path = context.get_argument::<NbtPath>("sourcePath")?;
@@ -849,10 +679,7 @@ fn resolve_source_tags(
             has_start,
             has_end,
         } => {
-            let Some(source_kind) = source_kind else {
-                return Ok(Vec::new());
-            };
-            let source_accessor = source_kind.access(context, "source")?;
+            let source_accessor = source_kind.unwrap().access(context, "source")?;
             let data = source_accessor.get_data()?;
             let tags = if has_path {
                 let source_path = context.get_argument::<NbtPath>("sourcePath")?;
@@ -901,22 +728,8 @@ fn execute_modify(
         ModifyMode::Prepend => target_path.insert(0, &mut root, &source_tags)?,
         ModifyMode::Append => target_path.insert(-1, &mut root, &source_tags)?,
         ModifyMode::Set => {
-            let Some(last_tag) = source_tags.last() else {
-                // Vanilla uses `Iterables.getLast(source)`, so an empty source fails before
-                // writing anything rather than inserting an End tag.
-                let path = match source_mode {
-                    SourceMode::From { has_path: true }
-                    | SourceMode::String { has_path: true, .. } => context
-                        .get_argument::<NbtPath>("sourcePath")
-                        .map(|p| p.as_str().to_string())
-                        .unwrap_or_else(|_| target_path.as_str().to_string()),
-                    _ => target_path.as_str().to_string(),
-                };
-                return Err(
-                    ERROR_GET_NON_EXISTENT.create_without_context(TextComponent::text(path))
-                );
-            };
-            target_path.set(&mut root, last_tag.clone())?
+            let last_tag = source_tags.last().cloned().unwrap_or(NbtTag::End);
+            target_path.set(&mut root, last_tag)?
         }
         ModifyMode::Merge => {
             let mut combined = NbtCompound::new();
@@ -930,7 +743,7 @@ fn execute_modify(
                     }
                 } else {
                     return Err(ERROR_EXPECTED_OBJECT
-                        .create_without_context(TextComponent::text(tag.to_string())));
+                        .create_without_context(TextComponent::text(format!("{tag:?}"))));
                 }
             }
 
@@ -1014,7 +827,7 @@ impl CommandExecutor for ModifyExecutor {
 
 // ---------------- REGISTRATION ----------------
 
-pub fn make_target_arg(
+fn make_target_arg(
     kind: TargetKind,
     name: &'static str,
 ) -> crate::command::argument_builder::RequiredArgumentBuilder {
@@ -1025,121 +838,18 @@ pub fn make_target_arg(
     }
 }
 
-const ALL_TARGET_KINDS: [(TargetKind, &str); 3] = [
-    (TargetKind::Entity, "entity"),
-    (TargetKind::Block, "block"),
-    (TargetKind::Storage, "storage"),
-];
-
-/// Attaches the `value`, `from` and `string` source branches to `node`.
-fn with_modify_sources<B: ArgumentBuilder>(
-    node: B,
-    target_kind: TargetKind,
-    mod_mode: ModifyMode,
-) -> B {
-    // value <value>
-    let node = node.then(
-        literal("value").then(
-            argument("value", NbtTagArgumentType).executes(ModifyExecutor {
-                target_kind,
-                modify_mode: mod_mode,
-                source_kind: None,
-                source_mode: SourceMode::Value,
-            }),
-        ),
-    );
-
-    // from & string sources. Each verb literal is built once with every source kind as a
-    // child, because `.then()` with a same-named literal replaces the earlier child.
-    let mut from_node = literal("from");
-    let mut string_node = literal("string");
-    for &(source_kind, source_name) in &ALL_TARGET_KINDS {
-        // from <source> [<sourcePath>]
-        from_node = from_node.then(
-            literal(source_name).then(
-                make_target_arg(source_kind, "source")
-                    .executes(ModifyExecutor {
-                        target_kind,
-                        modify_mode: mod_mode,
-                        source_kind: Some(source_kind),
-                        source_mode: SourceMode::From { has_path: false },
-                    })
-                    .then(
-                        argument("sourcePath", NbtPathArgumentType).executes(ModifyExecutor {
-                            target_kind,
-                            modify_mode: mod_mode,
-                            source_kind: Some(source_kind),
-                            source_mode: SourceMode::From { has_path: true },
-                        }),
-                    ),
-            ),
-        );
-
-        // string <source> [<sourcePath>] [<start>] [<end>]
-        string_node = string_node.then(
-            literal(source_name).then(
-                make_target_arg(source_kind, "source")
-                    .executes(ModifyExecutor {
-                        target_kind,
-                        modify_mode: mod_mode,
-                        source_kind: Some(source_kind),
-                        source_mode: SourceMode::String {
-                            has_path: false,
-                            has_start: false,
-                            has_end: false,
-                        },
-                    })
-                    .then(
-                        argument("sourcePath", NbtPathArgumentType)
-                            .executes(ModifyExecutor {
-                                target_kind,
-                                modify_mode: mod_mode,
-                                source_kind: Some(source_kind),
-                                source_mode: SourceMode::String {
-                                    has_path: true,
-                                    has_start: false,
-                                    has_end: false,
-                                },
-                            })
-                            .then(
-                                argument("start", IntegerArgumentType::any())
-                                    .executes(ModifyExecutor {
-                                        target_kind,
-                                        modify_mode: mod_mode,
-                                        source_kind: Some(source_kind),
-                                        source_mode: SourceMode::String {
-                                            has_path: true,
-                                            has_start: true,
-                                            has_end: false,
-                                        },
-                                    })
-                                    .then(argument("end", IntegerArgumentType::any()).executes(
-                                        ModifyExecutor {
-                                            target_kind,
-                                            modify_mode: mod_mode,
-                                            source_kind: Some(source_kind),
-                                            source_mode: SourceMode::String {
-                                                has_path: true,
-                                                has_start: true,
-                                                has_end: true,
-                                            },
-                                        },
-                                    )),
-                            ),
-                    ),
-            ),
-        );
-    }
-
-    node.then(from_node).then(string_node)
-}
-
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
     registry.register_permission_or_panic(Permission::new(
         PERMISSION,
         DESCRIPTION,
         PermissionDefault::Op(PermissionLvl::Two),
     ));
+
+    let all_target_kinds = [
+        (TargetKind::Entity, "entity"),
+        (TargetKind::Block, "block"),
+        (TargetKind::Storage, "storage"),
+    ];
 
     let mut data_cmd = command("data", DESCRIPTION).requires(PERMISSION);
 
@@ -1150,7 +860,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     let mut merge_node = literal("merge");
     let mut get_node = literal("get");
     let mut remove_node = literal("remove");
-    for &(target_kind, name) in &ALL_TARGET_KINDS {
+    for &(target_kind, name) in &all_target_kinds {
         // data merge <target> <nbt>
         merge_node = merge_node.then(literal(name).then(
             make_target_arg(target_kind, "target").then(
@@ -1204,20 +914,109 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     ];
 
     let mut modify_node = literal("modify");
-    for &(target_kind, target_name) in &ALL_TARGET_KINDS {
+    for &(target_kind, target_name) in &all_target_kinds {
         let mut target_path_arg = argument("targetPath", NbtPathArgumentType);
 
         for &(mod_name, mod_mode) in &modify_modes {
-            // `insert` nests them below its `index` argument, like vanilla's `DataCommands`.
-            let mod_node = if mod_name == "insert" {
-                literal("insert").then(with_modify_sources(
-                    argument("index", IntegerArgumentType::any()),
-                    target_kind,
-                    mod_mode,
-                ))
+            let mut mod_node = if mod_name == "insert" {
+                literal("insert").then(argument("index", IntegerArgumentType::any()))
             } else {
-                with_modify_sources(literal(mod_name), target_kind, mod_mode)
+                literal(mod_name)
             };
+
+            // value <value>
+            mod_node = mod_node.then(literal("value").then(
+                argument("value", NbtTagArgumentType).executes(ModifyExecutor {
+                    target_kind,
+                    modify_mode: mod_mode,
+                    source_kind: None,
+                    source_mode: SourceMode::Value,
+                }),
+            ));
+
+            // from & string sources
+            for &(source_kind, source_name) in &all_target_kinds {
+                // from <source> [<sourcePath>]
+                mod_node = mod_node.then(
+                    literal("from").then(
+                        literal(source_name).then(
+                            make_target_arg(source_kind, "source")
+                                .executes(ModifyExecutor {
+                                    target_kind,
+                                    modify_mode: mod_mode,
+                                    source_kind: Some(source_kind),
+                                    source_mode: SourceMode::From { has_path: false },
+                                })
+                                .then(argument("sourcePath", NbtPathArgumentType).executes(
+                                    ModifyExecutor {
+                                        target_kind,
+                                        modify_mode: mod_mode,
+                                        source_kind: Some(source_kind),
+                                        source_mode: SourceMode::From { has_path: true },
+                                    },
+                                )),
+                        ),
+                    ),
+                );
+
+                // string <source> [<sourcePath>] [<start>] [<end>]
+                mod_node = mod_node.then(
+                    literal("string").then(
+                        literal(source_name).then(
+                            make_target_arg(source_kind, "source")
+                                .executes(ModifyExecutor {
+                                    target_kind,
+                                    modify_mode: mod_mode,
+                                    source_kind: Some(source_kind),
+                                    source_mode: SourceMode::String {
+                                        has_path: false,
+                                        has_start: false,
+                                        has_end: false,
+                                    },
+                                })
+                                .then(
+                                    argument("sourcePath", NbtPathArgumentType)
+                                        .executes(ModifyExecutor {
+                                            target_kind,
+                                            modify_mode: mod_mode,
+                                            source_kind: Some(source_kind),
+                                            source_mode: SourceMode::String {
+                                                has_path: true,
+                                                has_start: false,
+                                                has_end: false,
+                                            },
+                                        })
+                                        .then(
+                                            argument("start", IntegerArgumentType::any())
+                                                .executes(ModifyExecutor {
+                                                    target_kind,
+                                                    modify_mode: mod_mode,
+                                                    source_kind: Some(source_kind),
+                                                    source_mode: SourceMode::String {
+                                                        has_path: true,
+                                                        has_start: true,
+                                                        has_end: false,
+                                                    },
+                                                })
+                                                .then(
+                                                    argument("end", IntegerArgumentType::any())
+                                                        .executes(ModifyExecutor {
+                                                            target_kind,
+                                                            modify_mode: mod_mode,
+                                                            source_kind: Some(source_kind),
+                                                            source_mode: SourceMode::String {
+                                                                has_path: true,
+                                                                has_start: true,
+                                                                has_end: true,
+                                                            },
+                                                        }),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                    ),
+                );
+            }
 
             target_path_arg = target_path_arg.then(mod_node);
         }
@@ -1229,173 +1028,4 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     data_cmd = data_cmd.then(modify_node);
 
     dispatcher.register(data_cmd);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parses_completely(input: &str) -> bool {
-        use crate::command::CommandSource;
-        use std::sync::Arc;
-
-        let mut dispatcher = CommandDispatcher::new();
-        register(&mut dispatcher, &PermissionRegistry::default());
-        let source = Arc::new(CommandSource::dummy());
-        let parsed = dispatcher.parse_input(input, &source);
-        parsed.reader.peek().is_none() && parsed.errors.is_empty()
-    }
-
-    #[test]
-    fn java_double_to_string_matches_java_format() {
-        assert_eq!(java_double_to_string(2.0), "2.0");
-        assert_eq!(java_double_to_string(0.5), "0.5");
-        assert_eq!(java_double_to_string(-1.5), "-1.5");
-        assert_eq!(java_double_to_string(100.0), "100.0");
-        assert_eq!(java_double_to_string(1e-4), "1.0E-4");
-        assert_eq!(java_double_to_string(1e7), "1.0E7");
-        assert_eq!(java_double_to_string(1.5e10), "1.5E10");
-    }
-
-    #[test]
-    fn java_float_to_string_matches_java_format() {
-        assert_eq!(java_float_to_string(1.0), "1.0");
-        assert_eq!(java_float_to_string(0.5), "0.5");
-        assert_eq!(java_float_to_string(1000.0), "1000.0");
-        assert_eq!(java_float_to_string(1e-5), "1.0E-5");
-        assert_eq!(java_float_to_string(1e-4), "1.0E-4");
-    }
-
-    #[test]
-    fn modify_insert_takes_an_index_argument() {
-        let input = "data modify storage foo:bar a insert 1 value 9";
-        assert!(
-            parses_completely(input),
-            "{input} should parse as a complete command"
-        );
-    }
-
-    #[test]
-    fn modify_insert_requires_an_index_argument() {
-        let input = "data modify storage foo:bar a insert value 9";
-        assert!(
-            !parses_completely(input),
-            "{input} must not parse as a complete command"
-        );
-    }
-
-    #[test]
-    fn modify_string_source_stringifies_primitives() {
-        let text = |tag: &NbtTag| get_as_text(tag).ok();
-        assert_eq!(text(&NbtTag::String("x".into())).as_deref(), Some("x"));
-        assert_eq!(text(&NbtTag::Byte(1)).as_deref(), Some("1b"));
-        assert_eq!(text(&NbtTag::Short(1)).as_deref(), Some("1s"));
-        assert_eq!(text(&NbtTag::Int(1)).as_deref(), Some("1"));
-        assert_eq!(text(&NbtTag::Long(1)).as_deref(), Some("1L"));
-        assert_eq!(text(&NbtTag::Float(1.0)).as_deref(), Some("1.0f"));
-        assert_eq!(text(&NbtTag::Double(2.0)).as_deref(), Some("2.0d"));
-        assert!(get_as_text(&NbtTag::Compound(NbtCompound::new())).is_err());
-        assert!(get_as_text(&NbtTag::List(Vec::new())).is_err());
-    }
-
-    #[test]
-    fn modify_insert_accepts_from_and_string_sources() {
-        for input in [
-            "data modify storage foo:bar a insert 0 from storage foo:bar a",
-            "data modify storage foo:bar a insert 2 string storage foo:bar a 0 2",
-        ] {
-            assert!(
-                parses_completely(input),
-                "{input} should parse as a complete command"
-            );
-        }
-    }
-
-    #[test]
-    fn modify_other_modes_keep_their_source_branches() {
-        for input in [
-            "data modify storage foo:bar a set value 9",
-            "data modify storage foo:bar a prepend value 9",
-            "data modify storage foo:bar a append value 9",
-            "data modify storage foo:bar a merge value {}",
-        ] {
-            assert!(
-                parses_completely(input),
-                "{input} should parse as a complete command"
-            );
-        }
-    }
-
-    #[test]
-    fn modify_insert_accepts_negative_index() {
-        let input = "data modify storage foo:bar a insert -1 value 7";
-        assert!(
-            parses_completely(input),
-            "{input} should parse as a complete command"
-        );
-    }
-
-    #[test]
-    fn string_length_and_substring_use_java_utf16_indices() {
-        assert_eq!(utf16_len("abc"), 3);
-        assert_eq!(utf16_len("\u{e9}"), 1);
-        assert_eq!(utf16_len("\u{1f600}"), 2);
-        // "a" + surrogate pair is three UTF-16 units; the whole string is four.
-        assert_eq!(
-            substring("a\u{1f600}b", 0, Some(3)).unwrap_or_default(),
-            "a\u{1f600}"
-        );
-        assert_eq!(
-            substring("a\u{1f600}b", 0, Some(4)).unwrap_or_default(),
-            "a\u{1f600}b"
-        );
-        assert_eq!(substring("a\u{1f600}b", 3, None).unwrap_or_default(), "b");
-        assert!(substring("\u{e9}", 0, Some(2)).is_err());
-    }
-
-    #[test]
-    fn empty_typed_nbt_arrays_render_without_trailing_space() {
-        for (tag, expected) in [
-            (NbtTag::ByteArray(Box::new([])), "[B;]"),
-            (NbtTag::IntArray(Vec::new()), "[I;]"),
-            (NbtTag::LongArray(Vec::new()), "[L;]"),
-        ] {
-            assert_eq!(snbt_colorful_display(&tag, 0).get_text(), expected);
-        }
-    }
-
-    #[test]
-    fn float_and_double_display_use_java_layout() {
-        assert_eq!(
-            snbt_colorful_display(&NbtTag::Double(2.0), 0).get_text(),
-            "2.0d"
-        );
-        assert_eq!(
-            snbt_colorful_display(&NbtTag::Float(0.5), 0).get_text(),
-            "0.5f"
-        );
-    }
-
-    #[test]
-    fn pretty_compound_quotes_unsafe_keys() {
-        let mut compound = NbtCompound::new();
-        compound.put_int("simple.key+1", 1);
-        compound.put_int("with space", 2);
-        assert_eq!(
-            snbt_colorful_display(&NbtTag::Compound(compound), 0).get_text(),
-            r#"{simple.key+1: 1, "with space": 2}"#
-        );
-    }
-
-    #[test]
-    fn string_display_escapes_backslashes_and_picks_the_quote() {
-        let display =
-            |value: &str| snbt_colorful_display(&NbtTag::String(value.into()), 0).get_text();
-        assert_eq!(display("a\\b"), r#""a\\b""#);
-        // The first quote found becomes the delimiter and stays unescaped.
-        assert_eq!(display("a\"b"), r#"'a"b'"#);
-        assert_eq!(display("a'b"), r#""a'b""#);
-        assert_eq!(display("a'b\"c"), r#""a'b\"c""#);
-        assert_eq!(display("a\nb"), r#""a\nb""#);
-    }
 }

@@ -68,8 +68,7 @@ impl BlockBehaviour for SmallDripleafBlock {
         let mut small_dripleaf_props = SmallDripleafLikeProperties::default(args.block);
 
         small_dripleaf_props.facing = facing;
-        // Vanilla copies `LevelReader#isWaterAt`, true for flowing water too.
-        small_dripleaf_props.waterlogged = args.replacing.is_any_water();
+        small_dripleaf_props.waterlogged = args.replacing.water_source();
         small_dripleaf_props.half = DoubleBlockHalf::Lower;
 
         small_dripleaf_props.to_state_id(args.block)
@@ -84,7 +83,7 @@ impl BlockBehaviour for SmallDripleafBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -126,10 +125,7 @@ impl BlockBehaviour for SmallDripleafBlock {
 
         let up_pos = args.position.up();
         upper_small_dripleaf_props.facing = lower_small_dripleaf_props.facing;
-        // Vanilla copies LevelReader#isWaterAt, which accepts flowing water as well.
-        upper_small_dripleaf_props.waterlogged = args
-            .world
-            .fluid_state_has_tag(&up_pos, &tag::Fluid::MINECRAFT_WATER);
+        upper_small_dripleaf_props.waterlogged = is_water_source(args.world.as_ref(), &up_pos);
         upper_small_dripleaf_props.half = DoubleBlockHalf::Upper;
 
         args.world.set_block_state(
@@ -172,11 +168,7 @@ impl BlockBehaviour for SmallDripleafBlock {
         let props = SmallDripleafLikeProperties::from_state_id(args.state_id);
         if props.half == DoubleBlockHalf::Lower {
             let above = args.position.up();
-            // Vanilla restores getFluidState(above).createLegacyBlock(), i.e. any water.
-            let above_state = if args
-                .world
-                .fluid_state_has_tag(&above, &tag::Fluid::MINECRAFT_WATER)
-            {
+            let above_state = if is_water_source(args.world.as_ref(), &above) {
                 Block::WATER.default_state.id
             } else {
                 Block::AIR.default_state.id

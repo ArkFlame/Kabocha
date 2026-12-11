@@ -98,7 +98,7 @@ pub fn bucket_mob_pickup(
                 bucket_item: mob.bucket_item().registry_key.to_string(),
                 cancelled: false,
             };
-        server.plugin_manager.fire_blocking(&server, &mut event);
+        event = server.plugin_manager.fire_blocking(&server, event);
         if event.cancelled {
             return Some(true);
         }
@@ -188,10 +188,9 @@ mod tests {
             1.5
         );
         assert_eq!(restored.get_entity().fire_ticks.load(Relaxed), initial_fire);
-        // Water animals refill to the vanilla WaterAnimal air supply (300).
         assert_eq!(
             restored.get_entity().air_supply.load(Relaxed),
-            crate::entity::passive::water_animal::WATER_ANIMAL_MAX_AIR_SUPPLY
+            crate::entity::breath::MAX_AIR
         );
         assert!(
             restored_bucketable

@@ -6,7 +6,6 @@ use std::sync::{
 use pumpkin_data::BlockState;
 use pumpkin_data::{entity::EntityType, item::Item};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::Hand;
 use pumpkin_util::math::position::BlockPos;
 use rand::RngExt;
 
@@ -23,7 +22,7 @@ use crate::entity::{
     mob::{Mob, MobEntity, spawn::SpawnGroupData},
     passive::animal::{Animal, get_mixed_color},
     player::Player,
-    shearable::{Shearable, shear_by_player, shear_by_player_in_hand},
+    shearable::{Shearable, shear_by_player},
 };
 use crate::world::World;
 use crate::world::loot::{LootContextParameters, generate_loot_from_handle};
@@ -359,21 +358,6 @@ impl Mob for SheepEntity {
         let biome = world.get_biome(&self.get_entity().block_pos.load());
         self.set_color(self.get_random_sheep_color(biome).id());
         self.finalize_spawn_super(group_data)
-    }
-
-    fn mob_interact_with_hand(
-        &self,
-        player: &Arc<Player>,
-        item_stack: &mut ItemStack,
-        hand: Hand,
-    ) -> Option<bool> {
-        if item_stack.get_item() != &Item::SHEARS {
-            return None;
-        }
-        if !self.ready_for_shearing() {
-            return Some(true);
-        }
-        Some(shear_by_player_in_hand(self, player, item_stack, hand))
     }
 
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {

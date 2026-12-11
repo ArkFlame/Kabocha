@@ -26,20 +26,9 @@ impl PotionApplicationSource {
 
     const fn duration_scale(self, scale: f32) -> f32 {
         match self {
-            // Cloud durations are scaled once by the cloud's `potion_duration_scale`, not by distance.
-            Self::AreaEffectCloud => 1.0,
+            Self::AreaEffectCloud => scale * 0.25,
             Self::Arrow | Self::Normal => scale,
         }
-    }
-}
-
-/// Vanilla `MobEffectInstance#withScaledDuration`: infinite stays infinite, others floor to at least 1 tick.
-#[must_use]
-pub fn scale_potion_duration(duration: i32, scale: f32) -> i32 {
-    if duration == -1 {
-        -1
-    } else {
-        ((duration as f32) * scale).floor().max(1.0) as i32
     }
 }
 
@@ -148,6 +137,7 @@ impl PotionContents {
         scale: f32,
         source: PotionApplicationSource,
         effect_source: Option<EffectSource<'_>>,
+        entity_source: Option<&dyn crate::entity::EntityBase>,
     ) {
         for (effect_type, duration, amplifier, ambient, show_particles, show_icon) in effects {
             // Like vanilla, instant effects are applied once and never added to the active
@@ -161,6 +151,7 @@ impl PotionContents {
                 // Duration scaling
                 let duration_scale = source.duration_scale(scale);
 
+                // TODO: compare against `living::INFINITE_DURATION` instead of -1.
                 let dur = if duration == -1 {
                     -1
                 } else {
@@ -175,7 +166,7 @@ impl PotionContents {
                     show_icon,
                     blend: false,
                 };
-                target.add_effect(eff);
+                target.add_effect_with_source(eff, entity_source);
             }
         }
     }
@@ -183,7 +174,7 @@ impl PotionContents {
 
 #[cfg(test)]
 mod tests {
-    use super::{PotionApplicationSource, scale_potion_duration};
+    use super::PotionApplicationSource;
     use pumpkin_data::data_component_impl::PotionDurationScaleImpl;
     use pumpkin_data::item::Item;
     use pumpkin_data::item_stack::ItemStack;
@@ -202,12 +193,5 @@ mod tests {
             20
         );
         assert_eq!(PotionApplicationSource::Arrow.instant_scale(scale), None);
-    }
-
-    #[test]
-    fn scaled_potion_duration_keeps_infinite_and_floors_to_one_tick() {
-        assert_eq!(scale_potion_duration(-1, 0.25), -1);
-        assert_eq!(scale_potion_duration(1, 0.25), 1);
-        assert_eq!(scale_potion_duration(601, 0.25), 150);
     }
 }

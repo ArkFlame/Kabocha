@@ -20,7 +20,7 @@ use crate::{
 
 const MAX_HYDRATION_LEVEL: u8 = 3;
 /// Clamped to `u8::MAX` due to Pumpkin's block tick delay representation.
-const HYDRATION_TICK_DELAY: u32 = 255;
+const HYDRATION_TICK_DELAY: u8 = u8::MAX;
 
 #[pumpkin_block("minecraft:dried_ghast")]
 pub struct DriedGhastBlock;
@@ -37,7 +37,7 @@ const fn horizontal_facing_to_yaw(facing: HorizontalFacing) -> f32 {
 impl BlockBehaviour for DriedGhastBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = DriedGhastLikeProperties::default(args.block);
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
         props.facing = args.player.get_entity().get_horizontal_facing().opposite();
         props.to_state_id(args.block)
     }
@@ -62,7 +62,7 @@ impl BlockBehaviour for DriedGhastBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

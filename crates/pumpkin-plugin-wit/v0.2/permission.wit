@@ -1,4 +1,3 @@
-/// @since 0.1.0
 interface permission {
     /// Represents the player's permission level
     ///

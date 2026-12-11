@@ -53,8 +53,6 @@ pub const EXPECTED_INTEGER_TYPE: CommandErrorType<0> = CommandErrorType::new(
 pub struct SnbtParser<'r, 's> {
     reader: &'r mut StringReader<'s>,
     errors: ParserErrors,
-    /// How many maps and lists are open around the literal being parsed.
-    depth: usize,
 }
 
 //
@@ -68,7 +66,6 @@ impl SnbtParser<'_, '_> {
             let mut parser = SnbtParser {
                 reader,
                 errors: ParserErrors::default(),
-                depth: 0,
             };
 
             let literal = parser.parse();
@@ -115,7 +112,6 @@ impl SnbtParser<'_, '_> {
             let mut parser = SnbtParser {
                 reader: &mut reader,
                 errors: ParserErrors::default(),
-                depth: 0,
             };
 
             let _ = parser.parse();
@@ -211,7 +207,15 @@ impl SnbtParser<'_, '_> {
 
     /// Appends every character given in the `reference` slice except `_` in the provided `buffer`.
     fn clean_and_append(buffer: &mut String, reference: &str) {
-        buffer.extend(reference.chars().filter(|&c| c != '_'));
+        // This could really be optimized further
+        // with bytes instead of chars, but that
+        // probably requires unsafe code. Is that worth it?
+        // TODO
+        for c in reference.chars() {
+            if c != '_' {
+                buffer.push(c);
+            }
+        }
     }
 
     /// General method to parse a specific number of hexadecimal digits greedily (no underscores are allowed).

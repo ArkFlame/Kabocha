@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc, Mutex as StdMutex, RwLock,
-    atomic::{AtomicBool, AtomicI64},
-};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, atomic::AtomicBool};
 
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_util::math::position::BlockPos;
@@ -16,7 +13,6 @@ pub struct TrappedChestBlockEntity {
     pub items: RwLock<[ItemStack; Self::INVENTORY_SIZE]>,
     pub dirty: AtomicBool,
     pub comparator_dirty: AtomicBool,
-    pub(crate) golem_reserved: AtomicBool,
 
     // Viewer
     viewers: ViewerCountTracker,
@@ -24,7 +20,7 @@ pub struct TrappedChestBlockEntity {
     /// Pending loot-table key. Set during generation; cleared on first open.
     pub loot_table: StdMutex<Option<String>>,
     /// Seed used for deterministic loot generation.
-    pub loot_table_seed: AtomicI64,
+    pub loot_table_seed: i64,
     pub metadata: crate::block::entities::ContainerMetadata,
 }
 

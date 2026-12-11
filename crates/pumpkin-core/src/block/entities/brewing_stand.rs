@@ -73,16 +73,12 @@ impl BrewingStandBlockEntity {
         let Some(server) = world.server.upgrade() else {
             return false;
         };
+        let key = format!("minecraft:{}", stack.get_item().registry_key);
         server
             .recipe_manager
             .get_dynamic_recipes_internal()
             .iter()
-            .any(|recipe| {
-                matches!(
-                    recipe,
-                    DynamicRecipe::Brewing(r) if r.reagent.match_item(stack.get_item())
-                )
-            })
+            .any(|recipe| matches!(recipe, DynamicRecipe::Brewing(r) if r.reagent == key))
     }
 
     fn is_dynamic_potion_input(&self, stack: &ItemStack) -> bool {
@@ -92,16 +88,12 @@ impl BrewingStandBlockEntity {
         let Some(server) = world.server.upgrade() else {
             return false;
         };
+        let key = format!("minecraft:{}", stack.get_item().registry_key);
         server
             .recipe_manager
             .get_dynamic_recipes_internal()
             .iter()
-            .any(|recipe| {
-                matches!(
-                    recipe,
-                    DynamicRecipe::Brewing(r) if r.input.match_item(stack.get_item())
-                )
-            })
+            .any(|recipe| matches!(recipe, DynamicRecipe::Brewing(r) if r.input_item == key))
     }
 
     /// Vanilla `setChanged` only persists the entity, comparators react to slot changes instead.
@@ -153,15 +145,21 @@ impl BrewingStandBlockEntity {
             // 2. Check dynamic brewing recipes from loaded datapacks
             if let Some(server) = world.server.upgrade() {
                 let dynamic_recipes = server.recipe_manager.get_dynamic_recipes_internal();
-                let current_pot = potion_id
-                    .and_then(|id| Potion::from_id(id as u8))
-                    .map(|p| format!("minecraft:{}", p.name));
+                let slot_key = format!("minecraft:{}", slot.get_item().registry_key);
+                let ing_key = format!("minecraft:{}", ingredient.get_item().registry_key);
                 for dyn_recipe in &dynamic_recipes {
                     if let DynamicRecipe::Brewing(r) = dyn_recipe
-                        && r.input.match_item(slot.get_item())
-                        && r.reagent.match_item(ingredient.get_item())
-                        && r.input.matches_potion(current_pot.as_deref())
+                        && r.input_item == slot_key
+                        && r.reagent == ing_key
                     {
+                        if let Some(req_pot) = &r.input_potion {
+                            let current_pot = potion_id
+                                .and_then(|id| Potion::from_id(id as u8))
+                                .map(|p| format!("minecraft:{}", p.name));
+                            if current_pot.as_deref() != Some(req_pot.as_str()) {
+                                continue;
+                            }
+                        }
                         return true;
                     }
                 }
@@ -186,9 +184,7 @@ impl BrewingStandBlockEntity {
                 self.position,
                 self.fuel.load(Ordering::Relaxed) as u8,
             );
-            server
-                .plugin_manager
-                .fire_blocking(&server, &mut brew_event);
+            brew_event = server.plugin_manager.fire_blocking(&server, brew_event);
             if brew_event.cancelled {
                 return;
             }
@@ -246,44 +242,50 @@ impl BrewingStandBlockEntity {
                 // 2. Try dynamic brewing recipes from loaded datapacks
                 if let Some(server) = world.server.upgrade() {
                     let dynamic_recipes = server.recipe_manager.get_dynamic_recipes_internal();
-                    let current_pot = potion_id
-                        .and_then(|id| Potion::from_id(id as u8))
-                        .map(|p| format!("minecraft:{}", p.name));
+                    let slot_key = format!("minecraft:{}", slot.get_item().registry_key);
+                    let ing_key = format!("minecraft:{}", ingredient.get_item().registry_key);
                     for dyn_recipe in &dynamic_recipes {
                         if let DynamicRecipe::Brewing(r) = dyn_recipe
-                            && r.input.match_item(slot.get_item())
-                            && r.reagent.match_item(ingredient.get_item())
-                            && r.input.matches_potion(current_pot.as_deref())
-                            && let Some(target_item) = Item::from_registry_key(
-                                r.output
-                                    .item_id
-                                    .strip_prefix("minecraft:")
-                                    .unwrap_or(&r.output.item_id),
-                            )
+                            && r.input_item == slot_key
+                            && r.reagent == ing_key
                         {
-                            let mut new_slot = ItemStack::new(1, target_item);
-                            let mut pc = slot
-                                .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                                .cloned()
-                                .unwrap_or_else(|| pumpkin_data::data_component_impl::PotionContentsImpl {
-                                    potion_id: None,
-                                    custom_color: None,
-                                    custom_effects: Vec::new(),
-                                    custom_name: None,
-                                });
-                            if let Some(out_pot_name) = &r.output_potion
-                                && let Some(out_pot) = Potion::from_name(
-                                    out_pot_name
-                                        .strip_prefix("minecraft:")
-                                        .unwrap_or(out_pot_name),
-                                )
-                            {
-                                pc.potion_id = Some(out_pot.id as i32);
+                            if let Some(req_pot) = &r.input_potion {
+                                let current_pot = potion_id
+                                    .and_then(|id| Potion::from_id(id as u8))
+                                    .map(|p| format!("minecraft:{}", p.name));
+                                if current_pot.as_deref() != Some(req_pot.as_str()) {
+                                    continue;
+                                }
                             }
-                            new_slot.set_data_component(pc);
-                            *slot = new_slot;
-                            ingredient_used = true;
-                            break;
+                            if let Some(target_item) = Item::from_registry_key(
+                                r.output_item
+                                    .strip_prefix("minecraft:")
+                                    .unwrap_or(&r.output_item),
+                            ) {
+                                let mut new_slot = ItemStack::new(1, target_item);
+                                let mut pc = slot
+                                    .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
+                                    .cloned()
+                                    .unwrap_or_else(|| pumpkin_data::data_component_impl::PotionContentsImpl {
+                                        potion_id: None,
+                                        custom_color: None,
+                                        custom_effects: Vec::new(),
+                                        custom_name: None,
+                                    });
+                                if let Some(out_pot_name) = &r.output_potion
+                                    && let Some(out_pot) = Potion::from_name(
+                                        out_pot_name
+                                            .strip_prefix("minecraft:")
+                                            .unwrap_or(out_pot_name),
+                                    )
+                                {
+                                    pc.potion_id = Some(out_pot.id as i32);
+                                }
+                                new_slot.set_data_component(pc);
+                                *slot = new_slot;
+                                ingredient_used = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -328,8 +330,24 @@ impl BrewingStandBlockEntity {
             }
         }
 
-        // Like vanilla, the next brew is started by `tick` so it goes through `BrewingStartEvent`.
-        self.brew_time.store(0, Ordering::Relaxed);
+        // Check if we can immediately start the next brew
+        if let Ok(items) = self.items.read() {
+            let ingredient = items[3].clone();
+            drop(items);
+            if self.fuel.load(Ordering::Relaxed) > 0 && self.is_brewable(&ingredient, world) {
+                let next_ticks = self.effective_brew_ticks();
+                self.fuel.fetch_sub(1, Ordering::Relaxed);
+                self.brew_time.store(next_ticks, Ordering::Relaxed);
+                self.total_brew_time.store(next_ticks, Ordering::Relaxed);
+                *self
+                    .ingredient_item
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(ingredient.get_item());
+            } else {
+                self.brew_time.store(0, Ordering::Relaxed);
+            }
+        }
 
         // Play sound at the center of the block
         let pos = Vector3::new(
@@ -365,9 +383,7 @@ impl BrewingStandBlockEntity {
                 self.position,
                 initial_power,
             );
-            server
-                .plugin_manager
-                .fire_blocking(&server, &mut fuel_event);
+            fuel_event = server.plugin_manager.fire_blocking(&server, fuel_event);
 
             if fuel_event.cancelled {
                 return false;
@@ -710,10 +726,6 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
         Some(nbt)
     }
 
-    fn client_update_tag(&self, _saved: NbtCompound) -> NbtCompound {
-        NbtCompound::new()
-    }
-
     fn bedrock_block_actor_data(
         &self,
         _state_id: pumpkin_data::BlockStateId,
@@ -791,9 +803,7 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
                         world.clone(),
                         default_ticks,
                     );
-                server
-                    .plugin_manager
-                    .fire_blocking(&server, &mut start_event);
+                start_event = server.plugin_manager.fire_blocking(&server, start_event);
                 if start_event.cancelled {
                     return;
                 }

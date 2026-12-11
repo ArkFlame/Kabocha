@@ -10,6 +10,7 @@ pub struct Path {
     route: Arc<Route>,
     pub next_node_index: usize,
     pub(crate) world_change: Option<(Uuid, u64)>,
+    pub(crate) requested_target: Option<BlockPos>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,7 @@ impl Path {
             }),
             next_node_index: 0,
             world_change: None,
+            requested_target: None,
         }
     }
 
@@ -146,13 +148,14 @@ impl Path {
 
     #[must_use]
     pub fn same_as_path(&self, other: &Self) -> bool {
+        // Vanilla Path.sameAs compares Node.equals, which checks block coordinates only.
         self.route.nodes.len() == other.route.nodes.len()
             && self
                 .route
                 .nodes
                 .iter()
                 .zip(&other.route.nodes)
-                .all(|(a, b)| a == b)
+                .all(|(a, b)| a.pos == b.pos)
     }
 
     /// Compares route identity and progress without scanning the nodes.
@@ -197,6 +200,19 @@ impl Path {
         } else {
             &self.route.nodes[self.next_node_index..]
         }
+    }
+
+    #[must_use]
+    pub fn calculate_length(&self) -> f32 {
+        if self.route.nodes.len() < 2 {
+            return 0.0;
+        }
+
+        let mut total_length = 0.0;
+        for i in 1..self.route.nodes.len() {
+            total_length += self.route.nodes[i - 1].distance_to_node(&self.route.nodes[i]);
+        }
+        total_length
     }
 
     #[must_use]

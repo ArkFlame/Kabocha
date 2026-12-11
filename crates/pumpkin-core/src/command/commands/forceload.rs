@@ -71,23 +71,28 @@ impl CommandExecutor for ForceloadAddExecutor {
             ));
         }
 
-        let mut chunks = Vec::with_capacity(total_chunks as usize);
+        let mut forced = world
+            .forced_chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut chunk_loading = world
+            .level
+            .chunk_loading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for x in min_x..=max_x {
             for z in min_z..=max_z {
-                chunks.push(Vector2::new(x, z));
+                let pos = Vector2::new(x, z);
+                if forced.insert(pos) {
+                    chunk_loading.add_force_ticket(pos);
+                }
             }
         }
-        world.set_chunks_forced(&chunks, true);
+        chunk_loading.send_change();
+        drop(chunk_loading);
+        drop(forced);
 
-        // A force ticket only asks the chunk system to keep the chunk at full
-        // level; the chunk is still fetched on demand, so load it here like
-        // vanilla's force-loaded chunks are always resident and saved.
-        let load_world = world.clone();
-        context.server().spawn_task(async move {
-            for chunk in chunks {
-                load_world.level.get_or_fetch_chunk(chunk, |_| ()).await;
-            }
-        });
+        world.update_active_chunks();
 
         let dimension_name = world.dimension.minecraft_name.to_string();
 
@@ -158,13 +163,28 @@ impl CommandExecutor for ForceloadRemoveExecutor {
             ));
         }
 
-        let mut chunks = Vec::with_capacity(total_chunks as usize);
+        let mut forced = world
+            .forced_chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut chunk_loading = world
+            .level
+            .chunk_loading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for x in min_x..=max_x {
             for z in min_z..=max_z {
-                chunks.push(Vector2::new(x, z));
+                let pos = Vector2::new(x, z);
+                if forced.remove(&pos) {
+                    chunk_loading.remove_force_ticket(pos);
+                }
             }
         }
-        world.set_chunks_forced(&chunks, false);
+        chunk_loading.send_change();
+        drop(chunk_loading);
+        drop(forced);
+
+        world.update_active_chunks();
 
         let dimension_name = world.dimension.minecraft_name.to_string();
 
@@ -205,15 +225,25 @@ impl CommandExecutor for ForceloadRemoveAllExecutor {
             .as_ref()
             .ok_or_else(|| ERROR_FAILED_REMOVE.create_without_context())?;
 
-        let forced_chunks: Vec<Vector2<i32>> = {
-            let forced = world
+        let removed_count = {
+            let mut forced = world
                 .forced_chunks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            forced.iter().copied().collect()
+            let count = forced.len();
+            let mut chunk_loading = world
+                .level
+                .chunk_loading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for pos in forced.drain() {
+                chunk_loading.remove_force_ticket(pos);
+            }
+            chunk_loading.send_change();
+            count
         };
-        world.set_chunks_forced(&forced_chunks, false);
-        let removed_count = forced_chunks.len();
+
+        world.update_active_chunks();
 
         let dimension_name = world.dimension.minecraft_name.to_string();
 

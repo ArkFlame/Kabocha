@@ -3,108 +3,16 @@ use std::sync::Arc;
 use pumpkin_data::{
     Block, BlockId, BlockState, BlockStateId, Enchantment, Rotation,
     block_properties::{Axis, PaleOakWoodLikeProperties},
-    entity::{EntityStatus, EntityType},
+    entity::EntityType,
 };
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
-use pumpkin_util::{Difficulty, GameMode, math::position::BlockPos, math::vector3::Vector3};
-use uuid::Uuid;
+use pumpkin_util::{GameMode, math::vector3::Vector3};
 
 use crate::{
     block::{BlockBehaviour, BlockMetadata, BrokenArgs, OnPlaceArgs},
-    entity::r#type::from_type,
-    world::World,
+    entity::Entity,
 };
 
 pub struct InfestedBlock;
-
-// Vanilla `InfestedBlock.BLOCK_BY_HOST_BLOCK`.
-const HOST_TO_INFESTED: &[(&Block, &Block)] = &[
-    (&Block::STONE, &Block::INFESTED_STONE),
-    (&Block::COBBLESTONE, &Block::INFESTED_COBBLESTONE),
-    (&Block::STONE_BRICKS, &Block::INFESTED_STONE_BRICKS),
-    (
-        &Block::MOSSY_STONE_BRICKS,
-        &Block::INFESTED_MOSSY_STONE_BRICKS,
-    ),
-    (
-        &Block::CRACKED_STONE_BRICKS,
-        &Block::INFESTED_CRACKED_STONE_BRICKS,
-    ),
-    (
-        &Block::CHISELED_STONE_BRICKS,
-        &Block::INFESTED_CHISELED_STONE_BRICKS,
-    ),
-    (&Block::DEEPSLATE, &Block::INFESTED_DEEPSLATE),
-];
-
-impl InfestedBlock {
-    fn infested_by_host(host: &Block) -> Option<&'static Block> {
-        HOST_TO_INFESTED
-            .iter()
-            .find(|(candidate, _)| candidate.id == host.id)
-            .map(|(_, infested)| *infested)
-    }
-
-    // Vanilla `InfestedBlock.isCompatibleHostBlock`.
-    #[must_use]
-    pub fn is_compatible_host_block(block_state: &BlockState) -> bool {
-        Self::infested_by_host(block_state.id.to_block()).is_some()
-    }
-
-    // Vanilla `InfestedBlock.infestedStateByHost`.
-    #[must_use]
-    pub fn infested_state_by_host(host_state: &BlockState) -> Option<BlockStateId> {
-        let infested = Self::infested_by_host(host_state.id.to_block())?;
-        Some(copy_properties(host_state, infested))
-    }
-
-    // Vanilla `InfestedBlock.hostStateByInfested`.
-    #[must_use]
-    pub fn host_state_by_infested(infested_state: &BlockState) -> Option<BlockStateId> {
-        let infested_id = infested_state.id.to_block_id();
-        let host = HOST_TO_INFESTED
-            .iter()
-            .find(|(_, infested)| infested.id == infested_id)?
-            .0;
-        Some(copy_properties(infested_state, host))
-    }
-
-    // Vanilla `InfestedBlock.spawnInfestation`.
-    pub fn spawn_infestation(world: &Arc<World>, position: &BlockPos) {
-        let level_info = world.level_info.load();
-        // Vanilla discards the monster right away on Peaceful via Mob.checkDespawn;
-        // Pumpkin has no such sweep, so refuse the spawn here instead.
-        if !level_info.game_rules.block_drops || level_info.difficulty == Difficulty::Peaceful {
-            return;
-        }
-
-        let bottom = position.0.to_f64();
-        let silverfish = from_type(
-            &EntityType::SILVERFISH,
-            Vector3::new(bottom.x + 0.5, bottom.y, bottom.z + 0.5),
-            world,
-            Uuid::new_v4(),
-        );
-        world.spawn_entity(silverfish.clone());
-        // Vanilla `Silverfish.spawnAnim` broadcasts SILVERFISH_MERGE_ANIM (20), which
-        // makes the client show the poof particles; POOF (60) is a different event.
-        world.send_entity_status(
-            silverfish.get_entity(),
-            EntityStatus::SilverfishMergeAnim,
-            ActorEventID::None,
-        );
-    }
-}
-
-// Vanilla `InfestedBlock.getNewStateWithProperties`.
-fn copy_properties(from: &BlockState, to: &'static Block) -> BlockStateId {
-    from.id
-        .to_block()
-        .properties(from.id)
-        .map_or(to.default_state.id, |properties| {
-            to.from_properties(&properties.to_props()).to_state_id(to)
-        })
-}
 
 impl BlockMetadata for InfestedBlock {
     fn ids() -> Box<[BlockId]> {
@@ -157,9 +65,7 @@ impl BlockBehaviour for InfestedBlock {
     }
 
     fn broken(&self, args: BrokenArgs<'_>) {
-        // Vanilla `InfestedBlock` spawns its silverfish from `spawnAfterBreak`, which
-        // runs via `Block.onStacksDropped`. This port has no drop hook, so the same
-        // drop gates (creative, `doTileDrops`, silk touch) are checked inline here.
+        // TODO: ugly fix, use onStacksDropped
         if args.player.gamemode.load() == GameMode::Creative
             || !args.world.level_info.load().game_rules.block_drops
             || args
@@ -171,36 +77,13 @@ impl BlockBehaviour for InfestedBlock {
         {
             return;
         }
-        Self::spawn_infestation(args.world, args.position);
-    }
-}
+        let pos = Vector3::new(
+            f64::from(args.position.0.x) + 0.5,
+            f64::from(args.position.0.y),
+            f64::from(args.position.0.z) + 0.5,
+        );
+        let entity = Entity::new(args.world.clone(), pos, &EntityType::SILVERFISH);
 
-/// Vanilla `InfestedBlock.HOST_BLOCK_STATES`: each infested variant maps back to one host block.
-const HOST_BLOCKS: [BlockId; 7] = [
-    BlockId::STONE,
-    BlockId::COBBLESTONE,
-    BlockId::STONE_BRICKS,
-    BlockId::MOSSY_STONE_BRICKS,
-    BlockId::CRACKED_STONE_BRICKS,
-    BlockId::CHISELED_STONE_BRICKS,
-    BlockId::DEEPSLATE,
-];
-
-/// Vanilla `InfestedBlock.isCompatibleHostBlock`.
-#[must_use]
-pub fn is_compatible_host(block: &Block) -> bool {
-    HOST_BLOCKS.contains(&block.id)
-}
-
-#[cfg(test)]
-mod tests {
-    use pumpkin_data::Block;
-
-    use super::is_compatible_host;
-
-    #[test]
-    fn stone_is_an_infestable_host_and_dirt_is_not() {
-        assert!(is_compatible_host(&Block::STONE));
-        assert!(!is_compatible_host(&Block::DIRT));
+        args.world.spawn_entity(Arc::new(entity));
     }
 }

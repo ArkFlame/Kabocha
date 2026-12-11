@@ -21,10 +21,6 @@ pub struct BreakDoorGoal {
     pub break_time: i32,
     pub last_break_progress: i32,
     pub door_break_time: i32,
-    /// Only break doors while the mob is part of an active raid (vanilla `VindicatorBreakDoorGoal`).
-    requires_raid: bool,
-    /// Vanilla subclasses such as `VindicatorBreakDoorGoal` claim the `MOVE` flag.
-    controls: Controls,
 }
 
 impl BreakDoorGoal {
@@ -36,8 +32,6 @@ impl BreakDoorGoal {
             break_time: 0,
             last_break_progress: -1,
             door_break_time: -1,
-            requires_raid: false,
-            controls: Controls::empty(),
         }
     }
 
@@ -52,28 +46,12 @@ impl BreakDoorGoal {
             break_time: 0,
             last_break_progress: -1,
             door_break_time,
-            requires_raid: false,
-            controls: Controls::empty(),
         }
-    }
-
-    /// Restricts door breaking to raiders with an active raid.
-    #[must_use]
-    pub const fn requires_raid(mut self) -> Self {
-        self.requires_raid = true;
-        self
-    }
-
-    /// Claims the `MOVE` control flag, as vanilla's `VindicatorBreakDoorGoal` does.
-    #[must_use]
-    pub const fn with_move_control(mut self) -> Self {
-        self.controls.insert(Controls::MOVE);
-        self
     }
 
     #[must_use]
     pub const fn get_door_break_time(&self) -> i32 {
-        if self.door_break_time > 0 {
+        if self.door_break_time > DEFAULT_DOOR_BREAK_TIME {
             self.door_break_time
         } else {
             DEFAULT_DOOR_BREAK_TIME
@@ -102,19 +80,25 @@ impl Goal for BreakDoorGoal {
         if !level_info.game_rules.mob_griefing {
             return false;
         }
-        self.is_valid_difficulty(level_info.difficulty)
-            && !self.door_interact_goal.is_open(mob)
-            && (!self.requires_raid
-                || mob
-                    .as_raider()
-                    .is_some_and(crate::entity::mob::raider::Raider::has_active_raid))
+        self.is_valid_difficulty(level_info.difficulty) && !self.door_interact_goal.is_open(mob)
     }
 
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {
         let world = mob.get_entity().world.load();
         let level_info = world.level_info.load();
+        let mob_pos = mob.get_entity().pos.load();
+        let door_pos = self.door_interact_goal.door_pos;
+        let center_x = f64::from(door_pos.0.x) + 0.5;
+        let center_y = f64::from(door_pos.0.y) + 0.5;
+        let center_z = f64::from(door_pos.0.z) + 0.5;
+        let dx = center_x - mob_pos.x;
+        let dy = center_y - mob_pos.y;
+        let dz = center_z - mob_pos.z;
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+
         self.break_time <= self.get_door_break_time()
-            && !DoorBlock::is_open(&world, &self.door_interact_goal.door_pos)
+            && !DoorBlock::is_open(&world, &door_pos)
+            && dist_sq < 4.0
             && self.is_valid_difficulty(level_info.difficulty)
     }
 
@@ -170,7 +154,7 @@ impl Goal for BreakDoorGoal {
                     door_pos,
                 );
             if let Some(server) = world.server.upgrade() {
-                server.plugin_manager.fire_blocking(&server, &mut event);
+                event = server.plugin_manager.fire_blocking(&server, event);
                 if event.cancelled {
                     return;
                 }
@@ -194,6 +178,6 @@ impl Goal for BreakDoorGoal {
     }
 
     fn controls(&self) -> Controls {
-        self.controls
+        Controls::empty()
     }
 }

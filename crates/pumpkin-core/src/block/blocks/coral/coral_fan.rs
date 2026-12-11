@@ -1,7 +1,7 @@
 use crate::{
     block::{
-        BlockBehaviour, BlockMetadata, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
-        OnScheduledTickArgs, PlacedArgs,
+        BlockBehaviour, BlockIsReplacing, BlockMetadata, CanPlaceAtArgs,
+        GetStateForNeighborUpdateArgs, OnPlaceArgs, OnScheduledTickArgs, PlacedArgs,
         blocks::coral::{is_dead_coral, scan_for_water, try_schedule_die_tick},
     },
     entity::EntityBase,
@@ -49,31 +49,34 @@ pub type CoralFanLikeProperties = MangroveRootsLikeProperties;
 
 impl BlockBehaviour for CoralFanBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
+        if args.direction == BlockDirection::Down {
+            let support_block = args.world.get_block_state(&args.position.down());
+            if support_block.is_side_solid(BlockDirection::Up) {
+                return get_default_coral_fan_state_id(args.block, args.replacing.water_source());
+            }
+        }
         let mut directions = args.player.get_entity().get_entity_facing_order();
-        // Vanilla `BlockPlaceContext.getNearestLookingDirections` reorders only when the
-        // clicked block does not give way, i.e. the block lands at the relative position.
-        if *args.position != args.use_item_on.position {
+
+        if args.replacing == BlockIsReplacing::None {
             let face = args.direction.to_facing();
             let mut i = 0;
             while i < directions.len() && directions[i] != face {
                 i += 1;
             }
+
             if i > 0 {
                 directions.copy_within(0..i, 1);
                 directions[0] = face;
             }
+        } else if directions[0] == Facing::Down {
+            let support_block = args.world.get_block_state(&args.position.down());
+            if support_block.is_side_solid(BlockDirection::Up) {
+                return get_default_coral_fan_state_id(args.block, args.replacing.water_source());
+            }
         }
-        // See TorchBlock: one ordered walk, DOWN asks for the standing fan.
+
         for dir in directions {
-            if dir == Facing::Down {
-                let support_block = args.world.get_block_state(&args.position.down());
-                if support_block.is_side_solid(BlockDirection::Up) {
-                    return get_default_coral_fan_state_id(
-                        args.block,
-                        args.replacing.is_full_water(),
-                    );
-                }
-            } else if let (Some(h_facing), Some(opp_facing)) = (
+            if let (Some(h_facing), Some(opp_facing)) = (
                 dir.to_horizontal_facing(),
                 dir.opposite().to_horizontal_facing(),
             ) && can_place_at(args.world, args.position, h_facing)
@@ -82,10 +85,15 @@ impl BlockBehaviour for CoralFanBlock {
                     return BlockStateId::AIR;
                 };
                 let mut coral_wall_fan_props = CoralWallFanLikeProperties::default(wall_block);
-                coral_wall_fan_props.waterlogged = args.replacing.is_full_water();
+                coral_wall_fan_props.waterlogged = args.replacing.water_source();
                 coral_wall_fan_props.facing = opp_facing;
                 return coral_wall_fan_props.to_state_id(wall_block);
             }
+        }
+
+        let support_block = args.world.get_block_state(&args.position.down());
+        if support_block.is_side_solid(BlockDirection::Up) {
+            return get_default_coral_fan_state_id(args.block, args.replacing.water_source());
         }
         BlockStateId::AIR
     }
@@ -161,7 +169,7 @@ impl BlockBehaviour for CoralFanBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }

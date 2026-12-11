@@ -19,12 +19,7 @@ license = ["http"]
 updater = ["http"]
 
 # Automatic panic hook, error reporting, and Ed25519 telemetry signing (`/v1/crash`)
-crashlytics = [
-    "http",
-    "dep:ed25519-dalek",
-    "dep:hex",
-    "dep:sha2",
-]
+crashlytics = ["http", "dep:ed25519-dalek", "dep:hex", "dep:sha2"]
 
 [dependencies]
 pumpkin-plugin-api = { workspace = true }
@@ -32,8 +27,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { workspace = true, features = ["blocking", "json"], optional = true }
 rustls = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }

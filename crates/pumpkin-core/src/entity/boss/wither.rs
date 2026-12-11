@@ -29,7 +29,7 @@ use crate::{
         Entity, EntityBase,
         ai::behavior::hunting::{self, Hunt},
         ai::goal::{
-            Controls, look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
+            look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
             revenge::RevengeGoal,
         },
         ai::target_match::TargetMatch,
@@ -57,15 +57,6 @@ const WITHER_HUNTS: &[Hunt] = &[Hunt::new(
 /// Vanilla `attackable()`: false only for armor stands.
 fn is_attackable(target: &LivingEntity) -> bool {
     target.entity.entity_type != &EntityType::ARMOR_STAND
-}
-
-/// Vanilla `hurtServer`: a powered wither ignores `AbstractArrow` (arrow, spectral arrow,
-/// trident) and `WindCharge`. `BreezeWindCharge` extends `AbstractWindCharge`, not
-/// `WindCharge`, so it still hurts.
-fn is_projectile_immune_to_powered_wither(entity_type: &EntityType) -> bool {
-    entity_type.has_tag(&tag::EntityType::MINECRAFT_ARROWS)
-        || entity_type == &EntityType::TRIDENT
-        || entity_type == &EntityType::WIND_CHARGE
 }
 
 pub struct WitherEntity {
@@ -379,21 +370,22 @@ impl WitherEntity {
 
                 // Main head attack
                 let dist_sq = (wither_pos - target_pos).length_squared();
-                // Vanilla `RangedAttackGoal` requires line of sight before firing.
-                if dist_sq <= 400.0 && self.has_line_of_sight(target.get_entity()) {
+                if dist_sq <= 400.0 {
                     let attack_timer = self.main_attack_timer.load(Ordering::Relaxed);
-                    // Vanilla RangedAttackGoal only fires while the target is seen; an unseen
-                    // target holds the cooldown at zero until line of sight returns.
-                    if attack_timer > 0 {
-                        self.main_attack_timer
-                            .store(attack_timer - 1, Ordering::Relaxed);
-                    } else if self.has_line_of_sight(target.get_entity()) {
+                    if attack_timer <= 0 {
                         self.main_attack_timer.store(40, Ordering::Relaxed);
                         let dangerous = rand::random_range(0.0..1.0) < 0.001;
-                        // Vanilla aims at `target.getY() + target.getEyeHeight() * 0.5`
-                        // (WitherBoss.java:460), not half the bounding-box height.
-                        let aim_y = target_pos.y + target.get_entity().get_eye_height() * 0.5;
-                        self.perform_ranged_attack(0, target_pos.x, aim_y, target_pos.z, dangerous);
+                        let eye_h = target.get_entity().get_eye_height();
+                        self.perform_ranged_attack(
+                            0,
+                            target_pos.x,
+                            target_pos.y + eye_h * 0.5,
+                            target_pos.z,
+                            dangerous,
+                        );
+                    } else {
+                        self.main_attack_timer
+                            .store(attack_timer - 1, Ordering::Relaxed);
                     }
                 }
             } else {
@@ -408,12 +400,6 @@ impl WitherEntity {
     fn tick_wither_lifecycle(&self) -> bool {
         let entity = &self.mob_entity.living_entity.entity;
         let world = entity.world.load();
-
-        if world.level_info.load().difficulty == Difficulty::Peaceful {
-            self.remove_all_bossbar(&world);
-            entity.remove();
-            return false;
-        }
 
         if !entity.is_alive() || self.mob_entity.living_entity.health.load() <= 0.0 {
             self.remove_all_bossbar(&world);
@@ -446,7 +432,7 @@ impl WitherEntity {
                 );
 
                 if !entity.silent.load(Ordering::Relaxed) {
-                    world.sync_world_event(
+                    world.sync_global_world_event(
                         WorldEvent::SoundWitherBossSpawn,
                         entity.block_pos.load(),
                         0,
@@ -481,9 +467,7 @@ impl WitherEntity {
                             wither_pos.y + rand::random_range(-5.0..5.0),
                             wither_pos.z + rand::random_range(-10.0..10.0),
                         );
-                        // Vanilla fires side heads as performRangedAttack(i + 1, ...).
-                        // head 3 wraps to the head-1 angle via 180 * (index - 1).
-                        self.perform_ranged_attack(i + 1, xt, yt, zt, true);
+                        self.perform_ranged_attack(i, xt, yt, zt, true);
                         self.idle_head_updates[i - 1].store(0, Ordering::Relaxed);
                     }
 
@@ -496,9 +480,14 @@ impl WitherEntity {
                                 && (wither_pos - t_pos).length_squared() <= 900.0
                                 && self.has_line_of_sight(target.get_entity())
                             {
-                                // Vanilla aims at `getEyeHeight() * 0.5` (WitherBoss.java:460).
-                                let aim_y = t_pos.y + target.get_entity().get_eye_height() * 0.5;
-                                self.perform_ranged_attack(i + 1, t_pos.x, aim_y, t_pos.z, false);
+                                let eye_h = target.get_entity().get_eye_height();
+                                self.perform_ranged_attack(
+                                    i,
+                                    t_pos.x,
+                                    t_pos.y + eye_h * 0.5,
+                                    t_pos.z,
+                                    false,
+                                );
                                 let next_delay = 40 + rand::random_range(0..20);
                                 self.next_head_update[i - 1]
                                     .store(tick_count + next_delay, Ordering::Relaxed);
@@ -563,13 +552,12 @@ impl WitherEntity {
                                     min_pos.0.z + dz,
                                 );
                                 let block = world.get_block(&bpos);
-                                if Self::can_destroy(block)
-                                    // Vanilla `level.destroyBlock(pos, true, this)`: the broken
-                                    // block drops its item, so the drops are not skipped.
-                                    && world
-                                        .break_block(&bpos, None, BlockFlags::NOTIFY_ALL)
-                                        .is_some()
-                                {
+                                if Self::can_destroy(block) {
+                                    world.set_block_state(
+                                        &bpos,
+                                        Block::AIR.default_state.id,
+                                        BlockFlags::NOTIFY_ALL,
+                                    );
                                     destroyed = true;
                                 }
                             }
@@ -602,15 +590,15 @@ impl WitherEntity {
 }
 
 impl Mob for WitherEntity {
-    fn mob_can_ride(&self, _vehicle: &dyn EntityBase) -> bool {
-        false
-    }
-
     fn on_removed(&self) {
         self.remove_all_bossbar(&self.get_entity().world.load());
     }
 
     fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
+        false
+    }
+
+    fn mob_can_use_portal(&self) -> bool {
         false
     }
 
@@ -639,18 +627,6 @@ impl Mob for WitherEntity {
     }
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
-        // Vanilla WitherDoNothingGoal (priority 0, MOVE/JUMP/LOOK) suppresses every
-        // other goal while Invul > 0. Pumpkin wither registers only LOOK goals, so
-        // gating LOOK reproduces that guard for the whole spawn animation.
-        if self.get_invulnerable_ticks() > 0 {
-            self.mob_entity
-                .goals_selector
-                .disable_control(Controls::LOOK);
-        } else {
-            self.mob_entity
-                .goals_selector
-                .enable_control(Controls::LOOK);
-        }
         if self.tick_wither_lifecycle() {
             self.tick_wither_movement();
         }
@@ -673,7 +649,12 @@ impl Mob for WitherEntity {
             if src_type.has_tag(&tag::EntityType::MINECRAFT_WITHER_FRIENDS) {
                 return false;
             }
-            if self.is_powered() && is_projectile_immune_to_powered_wither(src_type) {
+            if self.is_powered()
+                && (src_type == &EntityType::ARROW
+                    || src_type == &EntityType::SPECTRAL_ARROW
+                    || src_type == &EntityType::WIND_CHARGE
+                    || src_type == &EntityType::BREEZE_WIND_CHARGE)
+            {
                 return false;
             }
         }
@@ -722,30 +703,5 @@ impl Mob for WitherEntity {
         if let Some(invul) = nbt.get_int("Invul") {
             self.set_invulnerable_ticks(invul);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_projectile_immune_to_powered_wither;
-    use pumpkin_data::entity::EntityType;
-
-    #[test]
-    fn powered_wither_ignores_arrows_and_wind_charges_only() {
-        assert!(is_projectile_immune_to_powered_wither(&EntityType::ARROW));
-        assert!(is_projectile_immune_to_powered_wither(
-            &EntityType::SPECTRAL_ARROW
-        ));
-        assert!(is_projectile_immune_to_powered_wither(&EntityType::TRIDENT));
-        assert!(is_projectile_immune_to_powered_wither(
-            &EntityType::WIND_CHARGE
-        ));
-        // `BreezeWindCharge` is not a `WindCharge`, and snowballs are not `AbstractArrow`.
-        assert!(!is_projectile_immune_to_powered_wither(
-            &EntityType::BREEZE_WIND_CHARGE
-        ));
-        assert!(!is_projectile_immune_to_powered_wither(
-            &EntityType::SNOWBALL
-        ));
     }
 }

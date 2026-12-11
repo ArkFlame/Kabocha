@@ -18,6 +18,8 @@ use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 use rand::{Rng, RngExt, seq::IndexedRandom};
 
+use crate::entity::living::ends_within;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
     ageable::{AgeableData, AgeableMob, BABY_START_AGE},
@@ -150,30 +152,29 @@ fn plays_dead_when_hurt<R: Rng + ?Sized>(rng: &mut R, hit: &HurtCheck) -> bool {
         && !hit.playing_dead
 }
 
-// A stronger regeneration stays: adding an effect here replaces the active one, vanilla keeps the stronger.
-fn supporting_regeneration_duration(current: Option<(i32, i32)>) -> Option<i32> {
-    if current.is_some_and(|(_, amplifier)| amplifier > 0) {
-        return None;
-    }
-    let left = current.map(|(left, _)| left);
-    let renewed = left.is_none_or(|left| (0..REGEN_BUFF_MAX_DURATION).contains(&left));
+fn supporting_regeneration_duration(left: Option<i32>) -> Option<i32> {
+    // Vanilla `regenEffect.endsWithin(2399)`.
+    let renewed = left.is_none_or(|left| ends_within(left, REGEN_BUFF_MAX_DURATION - 1));
     renewed.then_some((REGEN_BUFF_BASE_DURATION + left.unwrap_or(0)).min(REGEN_BUFF_MAX_DURATION))
 }
 
-fn apply_supporting_effects(player: &Player) {
+fn apply_supporting_effects(player: &Player, source: &dyn crate::entity::EntityBase) {
     let current = player
         .get_effect(&StatusEffect::REGENERATION)
-        .map(|effect| (effect.duration, i32::from(effect.amplifier)));
+        .map(|effect| effect.duration);
     if let Some(duration) = supporting_regeneration_duration(current) {
-        player.add_effect(Effect {
-            effect_type: &StatusEffect::REGENERATION,
-            duration,
-            amplifier: 0,
-            ambient: false,
-            show_particles: true,
-            show_icon: true,
-            blend: false,
-        });
+        player.add_effect_with_source(
+            Effect {
+                effect_type: &StatusEffect::REGENERATION,
+                duration,
+                amplifier: 0,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+                blend: false,
+            },
+            source,
+        );
     }
     player.remove_effect(&StatusEffect::MINING_FATIGUE);
 }
@@ -234,11 +235,11 @@ impl AxolotlEntity {
         );
     }
 
-    fn handle_air_supply(&self, pre_tick_air_supply: i32, caller: &dyn EntityBase) {
+    fn handle_air_supply(&self, pre_tick_air_supply: i32) {
         water_animal::handle_air_supply(
             self,
             pre_tick_air_supply,
-            caller,
+            self,
             self.get_entity().is_in_water_or_rain(),
             self.get_max_air_supply(),
             DRY_OUT_DAMAGE,
@@ -299,7 +300,7 @@ impl AxolotlEntity {
             .into_iter()
             .find(|player| player.get_entity().entity_id == killer)
         {
-            apply_supporting_effects(&player);
+            apply_supporting_effects(&player, tick.mob);
         }
     }
 }
@@ -340,15 +341,11 @@ impl Bucketable for AxolotlEntity {
             "AgeLocked",
             self.ageable_data.age_locked.load(Ordering::Relaxed),
         );
-        // Vanilla gates on hasMemoryValue(HAS_HUNTING_COOLDOWN): the slot can be registered
-        // without an expiry, so the expiry alone is not the presence check.
-        self.mob_entity.with_brain(self, |brain| {
-            if brain.has_memory_value(types::HAS_HUNTING_COOLDOWN.id())
-                && let Some(ticks) = brain.time_until_expiry(types::HAS_HUNTING_COOLDOWN.id())
-            {
-                nbt.put_long("HuntingCooldown", ticks);
-            }
-        });
+        if let Some(ticks) = self.mob_entity.with_brain(self, |brain| {
+            brain.time_until_expiry(types::HAS_HUNTING_COOLDOWN.id())
+        }) {
+            nbt.put_long("HuntingCooldown", ticks);
+        }
         bucket.set_data_component(BucketEntityDataImpl { nbt: Some(nbt) });
     }
 
@@ -442,8 +439,8 @@ impl Mob for AxolotlEntity {
         entity.has_vehicle() || entity.is_leashed() || self.is_from_bucket()
     }
 
-    fn check_spawn_obstruction(&self, world: &World) -> bool {
-        super::water_animal::check_spawn_obstruction(self, world)
+    fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
+        super::water_animal::check_spawn_obstruction(self, level)
     }
 
     fn finalize_spawn(
@@ -480,15 +477,15 @@ impl Mob for AxolotlEntity {
     }
 
     // Without AI the living air rules run instead, so the air of an axolotl on land refills.
-    fn base_tick(&self, caller: &dyn EntityBase) {
+    fn base_tick(&self) {
         if self.mob_entity.is_no_ai() {
-            self.mob_entity.living_entity.tick_air_supply(caller);
+            self.mob_entity.living_entity.tick_air_supply(self);
         } else {
-            self.handle_air_supply(self.get_entity().air_supply.load(Ordering::Relaxed), caller);
+            self.handle_air_supply(self.get_entity().air_supply.load(Ordering::Relaxed));
         }
     }
 
-    fn get_walk_target_value(&self, _pos: &BlockPos) -> f32 {
+    fn get_walk_target_value_in(&self, _pos: &BlockPos, _level: &dyn SpawnRuleLevel) -> f32 {
         0.0
     }
 
@@ -551,8 +548,7 @@ impl Mob for AxolotlEntity {
         })
     }
 
-    // Vanilla `Axolotl.playAttackSound`, called by `doHurtTarget` only after a landed hit.
-    fn play_attack_sound(&self) {
+    fn on_attack(&self, _target: &dyn EntityBase) {
         self.play_entity_sound(Sound::EntityAxolotlAttack, 1.0, 1.0);
     }
 
@@ -688,14 +684,14 @@ mod tests {
 
         axolotl.get_entity().air_supply.store(1, Ordering::Relaxed);
         for tick in 1..=20 {
-            axolotl.base_tick(axolotl.as_ref());
+            axolotl.base_tick();
             assert_eq!(air_supply(&axolotl), 1 - tick, "tick {tick}");
             assert!(
                 living.get_last_damage_source().is_none(),
                 "hurt too early at tick {tick}"
             );
         }
-        axolotl.base_tick(axolotl.as_ref());
+        axolotl.base_tick();
         assert_eq!(air_supply(&axolotl), 0);
         assert_eq!(
             living.get_last_damage_source(),
@@ -706,13 +702,13 @@ mod tests {
         living.last_damage_taken.store(0.0);
         living.hurt_cooldown.store(0, Ordering::Relaxed);
         for _ in 0..19 {
-            axolotl.base_tick(axolotl.as_ref());
+            axolotl.base_tick();
         }
         assert!(
             living.last_damage_taken.load().abs() < 1e-6,
             "hurt again too early"
         );
-        axolotl.base_tick(axolotl.as_ref());
+        axolotl.base_tick();
         assert_eq!(air_supply(&axolotl), 0);
         assert!((living.last_damage_taken.load() - 2.0).abs() < 1e-6);
         world.level.shutdown().await;
@@ -967,62 +963,6 @@ mod tests {
         assert!(!has_cooldown);
 
         world.level.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_playing_dead_flag_follows_the_memory_unless_there_is_no_ai() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let axolotl = axolotl(&world);
-        let flag_after = |ticks: Option<i32>| {
-            axolotl.mob_entity.with_brain(axolotl.as_ref(), |brain| {
-                brain.set_optional(types::PLAY_DEAD_TICKS, ticks);
-            });
-            axolotl.custom_server_ai_step(axolotl.as_ref());
-            axolotl.is_playing_dead()
-        };
-        let results = [
-            flag_after(None),
-            flag_after(Some(200)),
-            flag_after(Some(2)),
-            flag_after(Some(1)),
-            flag_after(Some(0)),
-            flag_after(Some(5)),
-            flag_after(None),
-        ];
-        axolotl.mob_entity.set_no_ai(true);
-        axolotl.set_playing_dead(true);
-        let no_ai_stays_on = flag_after(None);
-        axolotl.set_playing_dead(false);
-        let no_ai_stays_off = flag_after(Some(100));
-        world.level.shutdown().await;
-
-        assert_eq!(results, [false, true, true, false, false, true, false]);
-        assert!(no_ai_stays_on);
-        assert!(!no_ai_stays_off);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn playing_dead_hides_it_from_enemies_and_silences_it() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let axolotl = axolotl(&world);
-        let awake = (
-            axolotl.mob_can_be_seen_as_enemy(),
-            axolotl.audible_ambient_sound(),
-        );
-        axolotl.set_playing_dead(true);
-        let asleep = (
-            axolotl.mob_can_be_seen_as_enemy(),
-            axolotl.audible_ambient_sound(),
-        );
-        axolotl.set_playing_dead(false);
-        world.level.shutdown().await;
-
-        assert_eq!(awake, (true, Some(Sound::EntityAxolotlIdleAir)));
-        assert_eq!(asleep, (false, None));
         Ok(())
     }
 }

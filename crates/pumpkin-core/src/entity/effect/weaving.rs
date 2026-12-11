@@ -1,5 +1,5 @@
 use pumpkin_data::Block;
-use pumpkin_data::BlockDirection;
+use pumpkin_data::damage::DamageType;
 use pumpkin_data::world::WorldEvent;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -12,7 +12,7 @@ use crate::entity::living::LivingEntity;
 pub struct WeavingMobEffect;
 
 impl MobEffect for WeavingMobEffect {
-    fn on_mob_removed(&self, living: &LivingEntity, _amplifier: u8) {
+    fn on_mob_death(&self, living: &LivingEntity, _amplifier: u8, _damage_type: &DamageType) {
         let world = living.entity.world.load();
 
         // Check if mob griefing is enabled or if player
@@ -38,8 +38,8 @@ impl MobEffect for WeavingMobEffect {
             let target_state = world.get_block_state(&target_pos);
             let below_state = world.get_block_state(&below_pos);
 
-            if target_state.replaceable()
-                && below_state.is_side_solid(BlockDirection::Up)
+            if target_state.is_air()
+                && !below_state.is_air()
                 && positions_to_transform.insert(target_pos)
                 && positions_to_transform.len() >= cobweb_count
             {

@@ -11,9 +11,9 @@ use crate::{
 pub struct BedrockGamePacket {
     /// Decoded game packet ID and payload bytes.
     pub packet: RawPacket,
-    /// Sub-client slot that originated this packet ({BT}0{BT} = primary client, {BT}1..=3{BT} = split-screen).
+    /// Sub-client slot that originated this packet (`0` = primary client, `1..=3` = split-screen).
     pub sender_sub_client: SubClient,
-    /// Sub-client slot this packet is addressed to ({BT}0{BT} = primary client/server, {BT}1..=3{BT} = split-screen).
+    /// Sub-client slot this packet is addressed to (`0` = primary client/server, `1..=3` = split-screen).
     pub target_sub_client: SubClient,
 }
 

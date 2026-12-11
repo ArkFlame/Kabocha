@@ -65,24 +65,15 @@ impl BlockEntity for EnderChestBlockEntity {
 }
 
 impl ViewerCountListener for EnderChestBlockEntity {
-    fn on_container_open(&self, world: &Arc<World>, position: &BlockPos) {
+    fn on_container_open(&self, world: &Arc<World>, _position: &BlockPos) {
         self.play_sound(world, Sound::BlockEnderChestOpen);
-        world.emit_game_event(
-            pumpkin_data::game_event::GameEvent::ContainerOpen.name(),
-            position.to_centered_f64(),
-        );
     }
 
-    fn on_container_close(&self, world: &Arc<World>, position: &BlockPos) {
+    fn on_container_close(&self, world: &Arc<World>, _position: &BlockPos) {
         self.play_sound(world, Sound::BlockEnderChestClose);
-        world.emit_game_event(
-            pumpkin_data::game_event::GameEvent::ContainerClose.name(),
-            position.to_centered_f64(),
-        );
     }
 
     fn on_viewer_count_update(&self, world: &Arc<World>, position: &BlockPos, _old: u16, new: u16) {
-        // Vanilla sends the int viewer count as one byte on the wire; match the truncation.
         world.add_synced_block_event(*position, Self::LID_ANIMATION_EVENT_TYPE, new as u8);
     }
 }

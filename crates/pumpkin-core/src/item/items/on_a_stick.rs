@@ -45,12 +45,12 @@ fn boost_vehicle(
 }
 
 impl ItemBehaviour for CarrotOnAStickItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: pumpkin_util::Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, pumpkin_util::Hand::Right);
     }
 
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         item: &Item,
         player: &Player,
@@ -73,12 +73,12 @@ impl ItemMetadata for WarpedFungusOnAStickItem {
 }
 
 impl ItemBehaviour for WarpedFungusOnAStickItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: pumpkin_util::Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, pumpkin_util::Hand::Right);
     }
 
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         item: &Item,
         player: &Player,

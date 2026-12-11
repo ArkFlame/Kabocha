@@ -44,11 +44,6 @@ impl Default for TamableData {
 pub trait TamableAnimal: Animal {
     fn get_tamable_data(&self) -> &TamableData;
 
-    /// Data component values used by vanilla's variant-specific taming advancements.
-    fn taming_variant_component(&self) -> Option<(String, String)> {
-        None
-    }
-
     fn is_tame(&self) -> bool {
         self.get_tamable_data().is_tame.load(Relaxed)
     }
@@ -115,7 +110,7 @@ pub trait TamableAnimal: Animal {
         let entity = &self.get_mob_entity().living_entity.entity;
         if let Some(server) = entity.world.load().server.upgrade() {
             let mut event = EntityToggleSitEvent::new(entity.entity_id, sitting);
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return false;
             }
@@ -166,13 +161,6 @@ pub trait TamableAnimal: Animal {
             player.trigger_advancement(
                 crate::entity::player::advancement::trigger::AdvancementTrigger::TameAnimal {
                     entity_type: format!("minecraft:{}", entity.entity_type.resource_name),
-                    distance: Some(
-                        crate::entity::player::advancement::predicate::EntityDistance::between(
-                            player.position(),
-                            entity.pos.load(),
-                        ),
-                    ),
-                    components: self.taming_variant_component().into_iter().collect(),
                 },
             );
         }

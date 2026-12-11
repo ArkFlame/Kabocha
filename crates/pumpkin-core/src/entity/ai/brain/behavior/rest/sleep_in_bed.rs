@@ -6,6 +6,7 @@ use super::super::super::BrainTick;
 use super::super::super::memory::{MemoryModuleId, MemoryStatus, types};
 use super::super::door::close_doors_that_i_have_opened_or_passed_through;
 use super::super::timed::Behavior;
+use super::wake_up::{defer_wake_up, is_sleeping};
 use crate::entity::passive::villager::VillagerEntity;
 
 pub const COOLDOWN_AFTER_BEING_WOKEN: i32 = 100;
@@ -111,22 +112,22 @@ impl Behavior for SleepInBed {
                 tick.state.set_optional(types::DOORS_TO_CLOSE, Some(doors));
             }
 
-            if let Some(villager) = tick.mob.cast_any().downcast_ref::<VillagerEntity>()
-                && let Some(home) = tick.state.get(types::HOME).copied()
-                && villager.start_sleeping(home.pos)
-            {
-                // Vanilla `SleepInBed.start`: cancel the walk that led here and park the
-                // movement control on the bed so the sleeper no longer follows its path.
-                let steered = villager.mob_entity.steered();
-                steered.navigator().stop();
-                let bed_center = home.pos.to_f64().add_raw(0.5, 0.5, 0.5);
-                steered.move_control().set_wanted_position(
-                    bed_center.x,
-                    bed_center.y,
-                    bed_center.z,
-                    0.0,
+            if let Some(home) = tick.state.get(types::HOME).copied() {
+                let time = tick.time;
+                tick.defer_with_update(
+                    move |mob| {
+                        mob.get_mob_entity().living_entity.is_alive()
+                            && mob
+                                .cast_any()
+                                .downcast_ref::<VillagerEntity>()
+                                .is_some_and(|villager| villager.start_sleeping(home.pos))
+                    },
+                    move |tick, slept| {
+                        if slept {
+                            tick.state.set(types::LAST_SLEPT, time);
+                        }
+                    },
                 );
-                tick.state.set(types::LAST_SLEPT, tick.time);
             }
 
             tick.state.erase(types::WALK_TARGET.id());
@@ -134,12 +135,9 @@ impl Behavior for SleepInBed {
         }
     }
 
-    fn stop(&mut self, tick: &mut BrainTick<'_>) {
-        if let Some(villager) = tick.mob.cast_any().downcast_ref::<VillagerEntity>()
-            && villager.is_sleeping()
-        {
-            villager.stop_sleeping();
-            tick.state.set(types::LAST_WOKEN, tick.time);
+    fn stop(&mut self, tick: &mut BrainTick<'_>, _timed_out: bool) {
+        if is_sleeping(tick) {
+            defer_wake_up(tick);
             self.next_ok_start_time = tick.time + 40;
         }
     }

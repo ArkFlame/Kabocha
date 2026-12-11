@@ -28,17 +28,6 @@ use crate::entity::mob::equipment::RegionalDifficulty;
 use crate::entity::mob::spawn::{EntitySpawnReason, SpawnGroupData};
 use crate::entity::mob::zombie::ZombieEntityBase;
 use crate::entity::passive::villager::breeding::villager_type_for_biome;
-use pumpkin_util::difficulty::Difficulty;
-
-/// Vanilla gives the cure Strength at `min(difficulty - 1, 0)`. Every level but
-/// Peaceful yields 0. Peaceful yields -1, which is no bonus at all, so the effect
-/// is skipped instead of clamping to an unrepresentable `u8`.
-const fn cure_strength_amplifier(difficulty: Difficulty) -> Option<u8> {
-    match difficulty {
-        Difficulty::Peaceful => None,
-        Difficulty::Easy | Difficulty::Normal | Difficulty::Hard => Some(0),
-    }
-}
 use crate::entity::passive::villager::data::VillagerData;
 use crate::entity::passive::villager::{ReputationEventType, VillagerEntity};
 use crate::entity::player::Player;
@@ -93,11 +82,14 @@ impl ZombieVillagerEntity {
         })
     }
 
-    /// Vanilla default villager data: plains, unemployed, level 1. The biome type is
-    /// applied on spawn and the cure keeps the profession, so a naturally spawned
-    /// zombie villager heals into an unemployed villager that then claims a job site.
-    const fn initialize_zombie_villager_data() -> VillagerData {
-        VillagerData::new(VillagerType::Plains, VillagerProfession::None, 1)
+    /// Default villager data with a random profession, so a cured villager has trades.
+    fn initialize_zombie_villager_data() -> VillagerData {
+        VillagerData::new(
+            VillagerType::Plains,
+            VillagerProfession::from_i32(rand::random_range(0..15))
+                .unwrap_or(VillagerProfession::None),
+            1,
+        )
     }
 
     #[must_use]
@@ -214,18 +206,16 @@ impl ZombieVillagerEntity {
         self.conversion_time.store(ticks, Ordering::Relaxed);
         self.set_converting(true);
         living.remove_effect(&StatusEffect::WEAKNESS);
-        let difficulty = entity.world.load().level_info.load().difficulty;
-        if let Some(amplifier) = cure_strength_amplifier(difficulty) {
-            living.add_effect(Effect {
-                effect_type: &StatusEffect::STRENGTH,
-                duration: ticks,
-                amplifier,
-                ambient: false,
-                show_particles: true,
-                show_icon: true,
-                blend: false,
-            });
-        }
+        living.add_effect(Effect {
+            effect_type: &StatusEffect::STRENGTH,
+            duration: ticks,
+            // min(difficulty - 1, 0) is 0 everywhere but Peaceful.
+            amplifier: 0,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+            blend: false,
+        });
         entity.world.load().send_entity_status(
             entity,
             EntityStatus::ZombieConverting,
@@ -252,8 +242,6 @@ impl ZombieVillagerEntity {
         for block_x in x - radius..x + radius {
             for block_y in y - radius..y + radius {
                 for block_z in z - radius..z + radius {
-                    // Vanilla guards each candidate with `specialBlocksCount < 14`, so at
-                    // most fourteen special blocks are counted before the scan stops.
                     if special_blocks >= Self::MAX_SPECIAL_BLOCKS_COUNT {
                         return progress;
                     }
@@ -299,7 +287,6 @@ impl ZombieVillagerEntity {
     fn finish_conversion(&self) {
         let entity = self.get_entity();
         let world = entity.world.load_full();
-        // Vanilla's convertTo copies the zombie's active effects onto the cured villager.
         let kept = self.drop_preserved_equipment();
         convert_to(
             self,
@@ -309,11 +296,17 @@ impl ZombieVillagerEntity {
                 let Some(villager) = converted.cast_any().downcast_ref::<VillagerEntity>() else {
                     return;
                 };
-                // Vanilla finishConversion: setItemSlot + setDropChance(slot, 2.0F), so the
-                // binding gear stays worn and the cured villager can never drop it.
-                for (slot, stack) in kept {
-                    villager.mob_entity.set_item_slot(&slot, stack);
-                    villager.mob_entity.set_guaranteed_drop(&slot);
+                {
+                    let mut inventory = villager
+                        .inventory
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (slot, stack) in kept {
+                        let index = slot.get_slot_index() as usize;
+                        if let Some(inventory_slot) = inventory.get_mut(index) {
+                            *inventory_slot = stack;
+                        }
+                    }
                 }
                 villager.set_villager_data_finalized(self.get_villager_data_finalized());
                 let mut nbt = self
@@ -476,24 +469,20 @@ impl Mob for ZombieVillagerEntity {
 
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
         if item_stack.get_item() == &Item::GOLDEN_APPLE {
-            // Vanilla returns CONSUME for a golden apple without Weakness, so the apple is
-            // never eaten and the base interaction does not run.
-            if !self
+            if self
                 .mob_entity
                 .mob_entity
                 .living_entity
                 .has_effect(&StatusEffect::WEAKNESS)
             {
-                return true;
+                item_stack.decrement_unless_creative(player.gamemode.load(), 1);
+                self.start_converting(
+                    Some(player.get_entity().entity_uuid),
+                    rand::random_range(
+                        Self::VILLAGER_CONVERSION_WAIT_MIN..=Self::VILLAGER_CONVERSION_WAIT_MAX,
+                    ),
+                );
             }
-            item_stack.decrement_unless_creative(player.gamemode.load(), 1);
-            self.start_converting(
-                Some(player.get_entity().entity_uuid),
-                // Vanilla nextInt(2401) + 3600 draws 3600..=6000 inclusive.
-                rand::random_range(
-                    Self::VILLAGER_CONVERSION_WAIT_MIN..=Self::VILLAGER_CONVERSION_WAIT_MAX,
-                ),
-            );
             return true;
         }
         self.mob_entity.mob_interact(player, item_stack)
@@ -566,18 +555,5 @@ impl Mob for ZombieVillagerEntity {
                 self.start_converting(nbt.get_uuid("ConversionPlayer"), conversion_time);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cure_strength_skipped_only_on_peaceful() {
-        assert_eq!(cure_strength_amplifier(Difficulty::Peaceful), None);
-        assert_eq!(cure_strength_amplifier(Difficulty::Easy), Some(0));
-        assert_eq!(cure_strength_amplifier(Difficulty::Normal), Some(0));
-        assert_eq!(cure_strength_amplifier(Difficulty::Hard), Some(0));
     }
 }

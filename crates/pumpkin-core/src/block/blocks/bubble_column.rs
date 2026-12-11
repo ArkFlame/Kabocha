@@ -17,8 +17,8 @@ use crate::entity::{Entity, EntityBase};
 use crate::world::World;
 use pumpkin_data::particle::Particle;
 
-const CREATE_DELAY_TICKS: u32 = 20;
-const REMOVE_DELAY_TICKS: u32 = 5;
+const CREATE_DELAY_TICKS: u8 = 20;
+const REMOVE_DELAY_TICKS: u8 = 5;
 
 const UPWARD_ACCELERATION: f64 = 0.06;
 const UPWARD_MAX_SPEED: f64 = 0.7;
@@ -26,9 +26,6 @@ pub(crate) const SURFACE_UPWARD_ACCELERATION: f64 = 0.1;
 const SURFACE_UPWARD_MAX_SPEED: f64 = 1.8;
 const DOWNWARD_ACCELERATION: f64 = -0.03;
 const DOWNWARD_MIN_SPEED: f64 = -0.3;
-// Vanilla Entity.handleOnAboveBubbleColumn uses a looser -0.9 cap for the top of a
-// downward column; handleOnInsideBubbleColumn uses -0.3.
-const SURFACE_DOWNWARD_MIN_SPEED: f64 = -0.9;
 
 pub struct BubbleColumnBlock;
 
@@ -131,37 +128,8 @@ fn reconcile_action(
     }
 }
 
-/// Vanilla `BubbleColumnBlock.updateColumn(LevelAccessor, BlockPos, BlockState)`: replace the
-/// water column starting at `position` with bubble columns matching the block below it.
-pub(crate) fn update_column(world: &Arc<World>, position: BlockPos) {
-    let below_state = world.get_block_state_id(&position.down());
-    let below_block = Block::from_state_id(below_state);
-    let Some(kind) = kind_from_below(below_block, below_state) else {
-        return;
-    };
-
-    let new_state = bubble_column_state(kind);
-    let mut pos = position;
-    loop {
-        let state = world.get_block_state_id(&pos);
-        let block = Block::from_state_id(state);
-        if block != &Block::BUBBLE_COLUMN && !is_source_water_state(state) {
-            return;
-        }
-        if state == new_state {
-            return;
-        }
-        world.set_block_state(&pos, new_state, BlockFlags::NOTIFY_ALL);
-        pos = pos.up();
-    }
-}
-
-/// Schedules a reconcile for the block currently at `position`. Scheduled ticks are dropped when
-/// the block at the position no longer matches the scheduled block, so water above a column must
-/// be scheduled as water, not as a bubble column.
-fn schedule_reconcile(world: &Arc<World>, position: BlockPos, delay: u32) {
-    let block = Block::from_state_id(world.get_block_state_id(&position));
-    world.schedule_block_tick(block, position, delay, TickPriority::Normal);
+fn schedule_reconcile(world: &Arc<World>, position: BlockPos, delay: u8) {
+    world.schedule_block_tick(&Block::BUBBLE_COLUMN, position, delay, TickPriority::Normal);
 }
 
 fn bubble_column_vertical_velocity(
@@ -176,10 +144,7 @@ fn bubble_column_vertical_velocity(
         (BubbleColumnKind::Upward, false) => {
             (current_y + UPWARD_ACCELERATION).min(UPWARD_MAX_SPEED)
         }
-        (BubbleColumnKind::Downward, true) => {
-            (current_y + DOWNWARD_ACCELERATION).max(SURFACE_DOWNWARD_MIN_SPEED)
-        }
-        (BubbleColumnKind::Downward, false) => {
+        (BubbleColumnKind::Downward, _) => {
             (current_y + DOWNWARD_ACCELERATION).max(DOWNWARD_MIN_SPEED)
         }
     }
@@ -197,25 +162,10 @@ fn bubble_column_velocity(
     )
 }
 
-/// Whether the block above a bubble column is open: no collision shape and no fluid.
-///
-/// Vanilla `BubbleColumnBlock.entityInside` uses this to pick the surface push, so a water plant
-/// or torch above still counts as a lid.
-const fn is_open_above(has_collision_shape: bool, fluid_is_empty: bool) -> bool {
-    !has_collision_shape && fluid_is_empty
-}
-
 /// Pushes an entity in a bubble column. One at the top of the column gets the stronger push.
 pub fn entity_inside(world: &World, pos: &BlockPos, state: BlockStateId, entity: &dyn EntityBase) {
     let drag_down = kind_from_state(state) == BubbleColumnKind::Downward;
-    let above = pos.up();
-    let above_state = world.get_block_state(&above);
-    let (_, above_fluid) = world.get_fluid_and_fluid_state(&above);
-    let open_above = is_open_above(
-        above_state.get_block_collision_shapes().next().is_some(),
-        above_fluid.is_empty,
-    );
-    if open_above {
+    if world.get_block(&pos.up()) == &Block::AIR {
         entity.on_above_bubble_column(drag_down, pos);
     } else {
         entity.on_inside_bubble_column(drag_down);
@@ -294,13 +244,12 @@ impl BlockBehaviour for BubbleColumnBlock {
             let state = args.world.get_block_state_id(args.position);
             if args.block == &Block::BUBBLE_COLUMN {
                 schedule_reconcile(args.world, *args.position, REMOVE_DELAY_TICKS);
-            } else if args.block == &Block::WATER && is_source_water_state(state) {
-                let below_pos = args.position.down();
-                let below_state = args.world.get_block_state_id(&below_pos);
-                let below_block = Block::from_state_id(below_state);
-                if kind_from_below(below_block, below_state).is_some() {
-                    schedule_reconcile(args.world, *args.position, CREATE_DELAY_TICKS);
-                }
+            } else if args.block == &Block::WATER
+                && is_source_water_state(state)
+                && (args.source_block == &Block::BUBBLE_COLUMN
+                    || kind_from_support(args.source_block).is_some())
+            {
+                schedule_reconcile(args.world, *args.position, CREATE_DELAY_TICKS);
             }
         }
     }
@@ -339,12 +288,12 @@ impl BlockBehaviour for BubbleColumnBlock {
 #[cfg(test)]
 mod tests {
     use pumpkin_data::BlockStateId;
-    use pumpkin_data::fluid::{Falling, FlowingWaterLikeFluidProperties, FluidProperties, Level};
+    use pumpkin_data::fluid::{Falling, FlowingFluidProperties, Level};
 
     use super::*;
 
     fn flowing_water_state() -> BlockStateId {
-        FlowingWaterLikeFluidProperties {
+        FlowingFluidProperties {
             r#falling: Falling::False,
             r#level: Level::L1,
         }
@@ -448,59 +397,5 @@ mod tests {
             ),
             ReconcileAction::RestoreWater
         );
-    }
-    #[test]
-    fn open_above_requires_no_collision_and_no_fluid() {
-        assert!(is_open_above(false, true));
-        // Fluid above keeps the entity on the inside branch while it is still submerged.
-        assert!(!is_open_above(false, false));
-        // A torch or plant above blocks the surface push.
-        assert!(!is_open_above(true, true));
-    }
-
-    #[test]
-    fn downward_push_cap_depends_on_surface() {
-        // Entity.handleOnAboveBubbleColumn clamps a downward push at -0.9; the
-        // on-inside path clamps at -0.3. A hard fall must not be capped by -0.3
-        // while an entity sits at the top of a whirlpool column.
-        assert_eq!(
-            bubble_column_vertical_velocity(-1.0, BubbleColumnKind::Downward, true),
-            -0.9
-        );
-        assert_eq!(
-            bubble_column_vertical_velocity(-1.0, BubbleColumnKind::Downward, false),
-            -0.3
-        );
-    }
-
-    #[test]
-    fn upward_push_cap_depends_on_surface() {
-        // Entity.handleOnAboveBubbleColumn allows up to 1.8 at the column top while
-        // handleOnInsideBubbleColumn caps the same upward push at 0.7 below the top.
-        assert_eq!(
-            bubble_column_vertical_velocity(2.0, BubbleColumnKind::Upward, true),
-            1.8
-        );
-        assert_eq!(
-            bubble_column_vertical_velocity(2.0, BubbleColumnKind::Upward, false),
-            0.7
-        );
-    }
-
-    #[test]
-    fn support_direction_determines_push_sign() {
-        // Soul sand must feed a positive push and magma a negative one, both at the
-        // column top and while submerged.
-        let at_rest = Vector3::new(0.0, 0.0, 0.0);
-        let Some(upward) = kind_from_support(&Block::SOUL_SAND) else {
-            return;
-        };
-        let Some(downward) = kind_from_support(&Block::MAGMA_BLOCK) else {
-            return;
-        };
-        assert!(bubble_column_velocity(at_rest, upward, false).y > 0.0);
-        assert!(bubble_column_velocity(at_rest, upward, true).y > 0.0);
-        assert!(bubble_column_velocity(at_rest, downward, false).y < 0.0);
-        assert!(bubble_column_velocity(at_rest, downward, true).y < 0.0);
     }
 }

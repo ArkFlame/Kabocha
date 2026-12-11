@@ -13,7 +13,6 @@ use pumpkin_data::{
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_util::loot_table::LootNumberProvider;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::random::RandomImpl;
 use serde_json::Value;
 
@@ -80,11 +79,7 @@ fn entity_matches(
                 let vel = entity.get_entity().velocity.load();
                 let horiz = vel.x.hypot(vel.z);
                 let vert = vel.y.abs();
-                let fall = f64::from(
-                    entity
-                        .get_living_entity()
-                        .map_or(0.0, |l| l.fall_distance.load()),
-                );
+                let fall = entity.get_entity().fall_distance.load();
                 expected.as_object().is_some_and(|bounds| {
                     bounds
                         .iter()
@@ -105,9 +100,7 @@ fn entity_matches(
                         return false;
                     };
                     let actual = match flag.strip_prefix("minecraft:").unwrap_or(flag) {
-                        "is_on_fire" => params
-                            .is_on_fire
-                            .unwrap_or_else(|| entity.get_entity().is_on_fire()),
+                        "is_on_fire" => params.is_on_fire.unwrap_or_else(|| entity.is_on_fire()),
                         "is_sneaking" => entity.get_entity().sneaking.load(Ordering::Relaxed),
                         "is_sprinting" => entity.get_entity().sprinting.load(Ordering::Relaxed),
                         "is_swimming" => entity.get_entity().swimming.load(Ordering::Relaxed),
@@ -287,9 +280,9 @@ fn match_type_specific(
                 .is_none_or(|gm| {
                     player.gamemode.load().name() == gm.strip_prefix("minecraft:").unwrap_or(gm)
                 });
-            let lvl_ok = obj
-                .get("level")
-                .is_none_or(|lvl| integer_matches(player.get_experience_level(), lvl));
+            let lvl_ok = obj.get("level").is_none_or(|lvl| {
+                integer_matches(player.experience_level.load(Ordering::Relaxed), lvl)
+            });
             let look_ok = obj.get("looking_at").is_none_or(|look_pred| {
                 let target = player.get_target_entity(&player.world(), 64.0);
                 target.is_some_and(|t| entity_matches(t.as_ref(), look_pred, params))
@@ -367,29 +360,9 @@ fn get_raider_has_raid(entity: &dyn EntityBase) -> Option<bool> {
         .map(crate::entity::mob::raider::Raider::has_active_raid)
 }
 
-/// Vanilla `FishingHook.calculateOpenWater` for a hook sitting at `pos`.
-pub fn is_open_water_at(world: &World, pos: &BlockPos) -> bool {
-    is_open_water(|dx, dy, dz| {
-        let cell = pos.offset(Vector3::new(dx, dy, dz));
-        // Vanilla getOpenWaterTypeForBlock requires a water source block; flowing water
-        // counts as INVALID and disqualifies the whole 5x5 layer.
-        match open_water_cell(world.get_block_state(&cell).id.to_block()) {
-            OpenWaterCell::Water if !world.is_water_source(&cell) => OpenWaterCell::Other,
-            other => other,
-        }
-    })
-}
-
 fn get_fishing_hook_in_open_water(entity: &dyn EntityBase, world: Option<&World>) -> Option<bool> {
     if entity.get_entity().entity_type.id != pumpkin_data::entity::EntityType::FISHING_BOBBER.id {
         return None;
-    }
-    // Vanilla reads the latched `FishingHook.openWater` flag via `isOpenWaterFishing()`.
-    if let Some(hook) = entity
-        .cast_any()
-        .downcast_ref::<crate::entity::projectile::fishing_bobber::FishingBobberEntity>(
-    ) {
-        return Some(hook.is_open_water_fishing());
     }
     let Some(world) = world else {
         return Some(true);
@@ -399,68 +372,9 @@ fn get_fishing_hook_in_open_water(entity: &dyn EntityBase, world: Option<&World>
         entity.get_entity().pos.load().y,
         entity.get_entity().pos.load().z,
     );
-    Some(is_open_water_at(world, &pos))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenWaterCell {
-    Water,
-    Air,
-    Other,
-}
-
-fn open_water_cell(block: &pumpkin_data::Block) -> OpenWaterCell {
-    if block == &pumpkin_data::Block::WATER {
-        OpenWaterCell::Water
-    } else if block == &pumpkin_data::Block::AIR
-        || block == &pumpkin_data::Block::CAVE_AIR
-        || block == &pumpkin_data::Block::VOID_AIR
-        || block == &pumpkin_data::Block::LILY_PAD
-    {
-        OpenWaterCell::Air
-    } else {
-        OpenWaterCell::Other
-    }
-}
-
-/// Vanilla `FishingHook.calculateOpenWater`: every 5x5 layer must be uniform, a layer of air may
-/// only sit above water, and the bottom layer must be water. A mixed or missing layer makes the
-/// spot unusable for treasure loot.
-fn is_open_water(cell: impl Fn(i32, i32, i32) -> OpenWaterCell) -> bool {
-    let mut previous = OpenWaterCell::Other;
-    for dy in -1..=2 {
-        let mut layer = None;
-        let mut mixed = false;
-        for dx in -2..=2 {
-            for dz in -2..=2 {
-                let current = cell(dx, dy, dz);
-                if current == OpenWaterCell::Other {
-                    return false;
-                }
-                match layer {
-                    Some(first) if first != current => mixed = true,
-                    None => layer = Some(current),
-                    _ => {}
-                }
-            }
-        }
-        if mixed {
-            return false;
-        }
-        let Some(layer) = layer else {
-            return false;
-        };
-        // Vanilla starts with an INVALID previous layer, so air cannot be the bottom layer.
-        if layer == OpenWaterCell::Air && previous == OpenWaterCell::Other {
-            return false;
-        }
-        // Water above an air layer is INVALID in vanilla's open-water scan.
-        if layer == OpenWaterCell::Water && previous == OpenWaterCell::Air {
-            return false;
-        }
-        previous = layer;
-    }
-    true
+    let state = world.get_block_state(&pos);
+    let block = state.id.to_block();
+    Some(block == &pumpkin_data::Block::WATER)
 }
 
 pub(super) fn json_to_nbt(value: &Value) -> Option<NbtTag> {
@@ -470,7 +384,7 @@ pub(super) fn json_to_nbt(value: &Value) -> Option<NbtTag> {
         Value::String(value) => NbtTag::String(value.clone().into()),
         Value::Number(value) => {
             if let Some(value) = value.as_i64() {
-                i32::try_from(value).map_or(NbtTag::Long(value), NbtTag::Int)
+                i32::try_from(value).map_or_else(|_| NbtTag::Long(value), NbtTag::Int)
             } else if value.is_f64() {
                 NbtTag::Double(value.as_f64()?)
             } else {
@@ -589,12 +503,11 @@ pub(super) fn matches_block(predicate: &Value, params: &LootContextParameters<'_
             }),
             "state" | "properties" => expected.as_object().is_some_and(|expected| {
                 expected.is_empty()
-                    || block.properties(state.id).is_some_and(|properties| {
-                        let properties = properties.to_props();
+                    || (!block.property_slots.is_empty() && {
                         expected.iter().all(|(key, expected)| {
                             let key = key.strip_prefix("minecraft:").unwrap_or(key);
-                            properties
-                                .iter()
+                            block
+                                .property_values(state.id)
                                 .find(|property| property.key_str() == key)
                                 .is_some_and(|actual| {
                                     if let Some(expected) = expected.as_str() {
@@ -763,7 +676,13 @@ fn match_enchantments(tool: &ItemStack, requirements: &Value, stored: bool) -> b
     };
 
     requirements.as_array().map_or_else(
-        || requirements.is_object() && check_requirement(requirements),
+        || {
+            if requirements.is_object() {
+                check_requirement(requirements)
+            } else {
+                false
+            }
+        },
         |req_array| req_array.iter().all(check_requirement),
     )
 }
@@ -928,14 +847,8 @@ pub(super) fn matches_location(
                     let block = state.id.to_block();
                     (block == &pumpkin_data::Block::CAMPFIRE
                         || block == &pumpkin_data::Block::SOUL_CAMPFIRE)
-                        && block
-                            .properties(state.id)
-                            .and_then(|p| {
-                                p.to_props()
-                                    .into_iter()
-                                    .find(|prop| prop.key_str() == "lit")
-                            })
-                            .is_some_and(|prop| prop.value_str() == "true")
+                        && block.get_property(state.id, pumpkin_data::PropertyKey::Lit)
+                            == Some(pumpkin_data::Property::Lit(true))
                 });
                 expected.as_bool().is_some_and(|exp| is_smokey == exp)
             }
@@ -1043,70 +956,4 @@ pub(super) fn matches_value(
         }
     };
     float_matches(f64::from(num), range)
-}
-
-#[cfg(test)]
-mod open_water_tests {
-    use super::{OpenWaterCell, is_open_water, open_water_cell};
-
-    #[test]
-    fn full_water_column_is_open_water() {
-        assert!(is_open_water(|_, _, _| OpenWaterCell::Water));
-    }
-
-    #[test]
-    fn air_above_the_surface_is_open_water() {
-        assert!(is_open_water(|_, dy, _| {
-            if dy >= 1 {
-                OpenWaterCell::Air
-            } else {
-                OpenWaterCell::Water
-            }
-        }));
-    }
-
-    #[test]
-    fn single_block_puddle_is_not_open_water() {
-        assert!(!is_open_water(|dx, dy, dz| {
-            if (dx, dy, dz) == (0, 0, 0) {
-                OpenWaterCell::Water
-            } else {
-                OpenWaterCell::Other
-            }
-        }));
-    }
-
-    #[test]
-    fn air_below_the_hook_is_not_open_water() {
-        assert!(!is_open_water(|_, dy, _| {
-            if dy == -1 {
-                OpenWaterCell::Air
-            } else {
-                OpenWaterCell::Water
-            }
-        }));
-    }
-
-    #[test]
-    fn water_above_air_is_not_open_water() {
-        assert!(!is_open_water(|_, dy, _| {
-            if dy == 2 {
-                OpenWaterCell::Water
-            } else if dy == 1 {
-                OpenWaterCell::Air
-            } else {
-                OpenWaterCell::Water
-            }
-        }));
-    }
-
-    #[test]
-    fn all_air_variants_count_as_above_water() {
-        // Vanilla getOpenWaterTypeForBlock: state.isAir() is true for air, cave air and void
-        // air (all three register BlockBehaviour.Properties.air()).
-        use pumpkin_data::Block;
-        assert!(open_water_cell(&Block::AIR) == OpenWaterCell::Air);
-        assert!(open_water_cell(&Block::CAVE_AIR) == OpenWaterCell::Air);
-        assert!(open_water_cell(&Block::VOID_AIR) == OpenWaterCell::Air);
-    }
 }

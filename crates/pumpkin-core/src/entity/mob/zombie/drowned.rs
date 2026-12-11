@@ -20,13 +20,11 @@ use rand::RngExt;
 use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::control::move_control::{MoveControl, Operation};
 use crate::entity::ai::control::{Control, MoveControlTrait};
-use crate::entity::ai::goal::destroy_egg::DestroyEggGoal;
 use crate::entity::ai::goal::move_to_target_pos::{MoveToTargetPos, MoveToTargetPosGoal};
 use crate::entity::ai::goal::ranged_attack::RangedAttackGoal;
-use crate::entity::ai::goal::revenge::RevengeGoal;
 use crate::entity::ai::goal::wander_around::WanderAroundGoal;
 use crate::entity::ai::goal::zombie_attack::ZombieAttackGoal;
-use crate::entity::ai::goal::{Controls, Goal, ParentHandle};
+use crate::entity::ai::goal::{Controls, Goal, GoalReach, ParentHandle};
 use crate::entity::ai::pathfinder::node::PathType;
 use crate::entity::ai::pathfinder::{Navigator, NavigatorGoal};
 use crate::entity::ai::target_match::TargetMatch;
@@ -34,6 +32,7 @@ use crate::entity::ai::util::default_random_pos;
 use crate::entity::custom_sound::CustomSound;
 use crate::entity::living::LivingEntity;
 use crate::entity::mob::equipment::{self, RegionalDifficulty};
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::mob::spawn::{EntitySpawnReason, SpawnGroupData};
 use crate::entity::mob::zombie::ZombieEntityBase;
 use crate::entity::mob::{Mob, RangedAttackMob};
@@ -82,7 +81,7 @@ pub struct DrownedEntity {
 
 impl DrownedEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let entity = ZombieEntityBase::with_custom_goals_only(entity, |_| {});
+        let entity = ZombieEntityBase::with_behaviour_goals(entity, |_| {});
         let mut navigator = entity
             .mob_entity
             .navigator
@@ -121,9 +120,6 @@ impl DrownedEntity {
                 attack: ZombieAttackGoal::new(1.0, false),
             }),
         );
-        // Vanilla Drowned overrides addBehaviourGoals, not registerGoals, so it inherits
-        // Zombie's priority-4 ZombieAttackTurtleEggGoal and tramples turtle eggs.
-        goal_selector.add_goal(4, DestroyEggGoal::new(1.0, 3));
         goal_selector.add_goal(5, Box::new(DrownedGoToBeachGoal::new(1.0)));
         let sea_level = mob_entity.living_entity.entity.world.load().sea_level;
         goal_selector.add_goal(6, Box::new(DrownedSwimUpGoal::new(1.0, sea_level)));
@@ -132,15 +128,9 @@ impl DrownedEntity {
         let target_selector = &mob_entity.target_selector;
         target_selector.add_goal(
             1,
-            // Vanilla `HurtByTargetGoal(this, Drowned.class).setAlertOthers(ZombifiedPiglin.class)`:
-            // drowned alert only zombified piglins, not zombies.
             Box::new(
-                RevengeGoal::new(true)
-                    .ignoring(|entity_type| entity_type == &EntityType::DROWNED)
-                    .alerting_others()
-                    .alerting_only(|mob| {
-                        mob.get_entity().entity_type == &EntityType::ZOMBIFIED_PIGLIN
-                    }),
+                ZombieEntityBase::revenge_goal()
+                    .ignoring(|entity_type| entity_type == &EntityType::DROWNED),
             ),
         );
         hunting::apply(target_selector, mob_entity, DROWNED_HUNTS);
@@ -171,13 +161,7 @@ impl DrownedEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_target_pos()
-            .is_some_and(|pos| {
-                entity
-                    .pos
-                    .load()
-                    .squared_distance_to_vec(&pos.to_centered_f64())
-                    < 16.0
-            })
+            .is_some_and(|pos| entity.pos.load().squared_distance_to_vec(&pos.0.to_f64()) < 4.0)
     }
 }
 
@@ -331,12 +315,7 @@ impl Mob for DrownedEntity {
             zombie_nautilus
                 .get_entity()
                 .set_rotation(entity.yaw.load(), 0.0);
-            crate::entity::mob::spawn::finalize_spawn(
-                &zombie_nautilus,
-                world,
-                EntitySpawnReason::Jockey,
-                None,
-            );
+            crate::entity::mob::spawn::finalize_spawn(&zombie_nautilus, world, reason, None);
             mob_entity.set_pending_vehicle(zombie_nautilus);
         }
         group_data
@@ -387,16 +366,15 @@ impl Mob for DrownedEntity {
         Some(&tag::Item::MINECRAFT_DROWNED_PREFERRED_WEAPONS)
     }
 
-    fn check_spawn_obstruction(&self, world: &World) -> bool {
-        world.is_unobstructed(self.get_entity())
+    fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
+        level.world().is_unobstructed(self.get_entity())
     }
 
     fn mob_is_pushed_by_fluids(&self) -> bool {
         !self.get_entity().is_swimming()
     }
 
-    fn base_tick(&self, caller: &dyn EntityBase) {
-        self.get_mob_entity().living_entity.tick_air_supply(caller);
+    fn base_tick(&self) {
         let entity = self.get_entity();
         entity.set_swimming(
             !self.get_mob_entity().is_no_ai() && entity.is_under_water() && self.wants_to_swim(),
@@ -416,15 +394,7 @@ impl Mob for DrownedEntity {
     }
 
     fn mob_ride_tick(&self) {
-        let entity = self.get_entity();
-        if let Some(vehicle) = entity.get_vehicle()
-            && vehicle.get_mob().is_some()
-            && vehicle
-                .get_controlling_passenger()
-                .is_some_and(|controller| controller.get_entity().entity_id == entity.entity_id)
-        {
-            entity.body_yaw.store(vehicle.get_entity().body_yaw.load());
-        }
+        crate::entity::mob::copy_steered_vehicle_body_yaw(self);
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
@@ -453,10 +423,7 @@ impl MoveControlTrait for DrownedMoveControl {
         let mob_entity = mob.get_mob_entity();
         let living = &mob_entity.living_entity;
         let entity = &living.entity;
-        // Vanilla `DrownedMoveControl.tick` takes the swim branch whenever the mob is in
-        // water; the land control below jumps on collision, which throws a drowned out of
-        // shallow water where it then takes sun damage (#2162).
-        if entity.is_in_water() {
+        if drowned.wants_to_swim() && entity.is_in_water() {
             let rising = mob_entity
                 .get_target()
                 .is_some_and(|target| target.get_entity().pos.load().y > entity.pos.load().y)
@@ -560,6 +527,10 @@ impl Goal for DrownedAttackGoal {
     fn controls(&self) -> Controls {
         self.attack.controls()
     }
+
+    fn tick_reach(&self, mob: &dyn Mob, running: bool) -> Option<GoalReach> {
+        self.attack.tick_reach(mob, running)
+    }
 }
 
 /// Throws its trident from range while holding one.
@@ -619,6 +590,10 @@ impl Goal for DrownedTridentAttackGoal {
 
     fn controls(&self) -> Controls {
         self.ranged.controls()
+    }
+
+    fn tick_reach(&self, mob: &dyn Mob, running: bool) -> Option<GoalReach> {
+        self.ranged.tick_reach(mob, running)
     }
 }
 
@@ -687,6 +662,13 @@ impl Goal for DrownedGoToWaterGoal {
 
     fn controls(&self) -> Controls {
         Controls::MOVE
+    }
+
+    fn tick_reach(&self, _mob: &dyn Mob, _running: bool) -> Option<GoalReach> {
+        Some(GoalReach {
+            speed: self.speed_modifier,
+            ..Default::default()
+        })
     }
 }
 
@@ -758,6 +740,10 @@ impl Goal for DrownedGoToBeachGoal {
 
     fn controls(&self) -> Controls {
         self.move_to_target_pos_goal.controls()
+    }
+
+    fn tick_reach(&self, mob: &dyn Mob, running: bool) -> Option<GoalReach> {
+        self.move_to_target_pos_goal.tick_reach(mob, running)
     }
 }
 
@@ -833,5 +819,51 @@ impl Goal for DrownedSwimUpGoal {
 
     fn controls(&self) -> Controls {
         Controls::empty()
+    }
+
+    fn tick_reach(&self, _mob: &dyn Mob, _running: bool) -> Option<GoalReach> {
+        Some(GoalReach {
+            speed: self.speed_modifier,
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support::world;
+    use crate::entity::passive::zombie_nautilus::ZombieNautilusEntity;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn drowned_jockey_blocks_leashing_zombie_nautilus_while_mounted() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let mount = ZombieNautilusEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.0, 60.0, 0.0),
+            &EntityType::ZOMBIE_NAUTILUS,
+        ));
+        let rider = DrownedEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.0, 60.0, 0.0),
+            &EntityType::DROWNED,
+        ));
+
+        assert!(mount.can_be_leashed());
+        mount
+            .get_entity()
+            .try_add_passenger(mount.clone(), rider.clone() as Arc<dyn EntityBase>);
+        assert!(!mount.can_be_leashed());
+
+        mount
+            .get_entity()
+            .remove_passenger(rider.get_entity().entity_id);
+        assert!(mount.can_be_leashed());
+
+        world.level.shutdown().await;
+        Ok(())
     }
 }

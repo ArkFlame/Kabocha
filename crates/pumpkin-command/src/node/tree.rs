@@ -2,14 +2,12 @@ use crate::context::command_context::{CommandContextBuilder, ParsedArgument};
 use crate::context::string_range::StringRange;
 use crate::errors::command_syntax_error::CommandSyntaxError;
 use crate::errors::error_types::LITERAL_INCORRECT;
+use crate::node::Redirection;
 use crate::node::attached::{
     ArgumentAttachedNode, ArgumentNodeId, AttachedNode, CommandAttachedNode, CommandNodeId,
     LiteralAttachedNode, LiteralNodeId, NodeClassification, NodeId, RootAttachedNode,
 };
 use crate::node::detached::{CommandDetachedNode, DetachedNode, GlobalNodeId};
-use crate::node::{
-    LiteralNodeMetadata, OwnedNodeData, RedirectModifier, Redirection, Requirement, Requirements,
-};
 use crate::source::{CommandSource, DummySource};
 use crate::string_reader::StringReader;
 use pumpkin_util::text::TextComponent;
@@ -420,80 +418,6 @@ impl<S: CommandSource> Tree<S> {
         self.command_node_mappings.get(name).copied()
     }
 
-    /// Removes the root command named `name`, all root aliases that redirect to it
-    /// and their descendants. The executors, requirement predicates and argument
-    /// types these nodes held are dropped, so a plugin's library can be released
-    /// after a reload.
-    ///
-    /// Node ids stay stable: removed slots are replaced with inert literal nodes
-    /// that no source can use. Returns `true` when anything was removed.
-    pub fn remove_root_command(&mut self, name: &str) -> bool {
-        let Some(primary) = self.command_node_mappings.get(name).copied() else {
-            return false;
-        };
-        let primary: NodeId = primary.into();
-
-        // Root children that are the command itself or aliases redirecting to it.
-        let roots: Vec<(String, NodeId)> = self[ROOT_NODE_ID]
-            .children_ref()
-            .iter()
-            .map(|(name, id)| (name.clone(), *id))
-            .filter(|(_, id)| {
-                *id == primary
-                    || self[*id]
-                        .redirect()
-                        .is_some_and(|redirect| self.resolve(redirect) == Some(primary))
-            })
-            .collect();
-
-        if roots.is_empty() {
-            return false;
-        }
-
-        // Collect the whole subtrees before mutating the nodes they reference.
-        let mut to_remove = Vec::new();
-        let mut stack: Vec<NodeId> = roots.iter().map(|(_, id)| *id).collect();
-        while let Some(id) = stack.pop() {
-            to_remove.push(id);
-            stack.extend(self[id].children_ref().values().copied());
-        }
-
-        // Detach from the root and forget their cached names and global ids.
-        {
-            let root = self[ROOT_NODE_ID].children_mut_ref();
-            for (name, _) in &roots {
-                root.remove(name);
-            }
-        }
-        for id in &to_remove {
-            let global_id = self[*id].global_id();
-            let name = self[*id].name();
-            self.ids_map.remove(&global_id);
-            // A descendant literal or argument can share its name with an unrelated
-            // root command, so only drop a mapping that points at a node we remove.
-            if self.command_node_mappings.get(&name).copied() == Some(CommandNodeId(id.0)) {
-                self.command_node_mappings.remove(&name);
-            }
-        }
-
-        // Replacing the node drops the plugin code its executor and predicates held.
-        for id in to_remove {
-            self[id] = AttachedNode::Literal(LiteralAttachedNode {
-                owned: OwnedNodeData {
-                    global_id: GlobalNodeId::new(),
-                    requirements: Requirements(vec![Requirement::from(|_: &S| false)]),
-                    modifier: RedirectModifier::KeepSource,
-                    forks: false,
-                    command: None,
-                },
-                children: FxHashMap::default(),
-                redirect: None,
-                meta: LiteralNodeMetadata::new(""),
-            });
-        }
-        true
-    }
-
     /// Returns an iterator to all the nodes of this tree.
     pub fn iter(&self) -> std::slice::Iter<'_, AttachedNode<S>> {
         self.nodes.iter()
@@ -619,29 +543,6 @@ mod test {
             parent,
             CommandArgumentBuilder::new("bar", "Another test command"),
         );
-    }
-
-    #[test]
-    fn removing_root_command_detaches_alias_and_descendants() {
-        let mut tree = Tree::<DummySource>::new();
-        let main: NodeId = tree
-            .add_child_to_root(
-                CommandArgumentBuilder::new("main", "A plugin command")
-                    .then(LiteralArgumentBuilder::new("sub")),
-            )
-            .into();
-        tree.add_child_to_root(CommandArgumentBuilder::new("alias", "An alias").redirect(main));
-        tree.add_child_to_root(CommandArgumentBuilder::new("other", "An unrelated command"));
-
-        assert!(tree.remove_root_command("main"));
-
-        assert!(tree.get("main").is_none());
-        assert!(tree.get("alias").is_none());
-        assert!(tree.get("other").is_some());
-        assert_eq!(tree.get_root_children().len(), 1);
-        // The slot stays allocated, but drops its executor and its children.
-        assert!(tree.get_children(main).is_empty());
-        assert!(!tree.remove_root_command("main"));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use colored::{ColoredString, Colorize};
+use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt::Formatter;
 
 /// Text color for chat components.
 ///
@@ -282,17 +284,6 @@ impl ARGBColor {
         }
     }
 
-    /// Creates a color from 0..1 float channels, like vanilla `ARGB.colorFromFloat`.
-    #[must_use]
-    pub fn from_float(alpha: f32, red: f32, green: f32, blue: f32) -> Self {
-        Self::new(
-            as_8_bit_channel(alpha),
-            as_8_bit_channel(red),
-            as_8_bit_channel(green),
-            as_8_bit_channel(blue),
-        )
-    }
-
     /// Converts this ARGB color to a 32-bit signed integer (as used by Minecraft text `shadow_color`).
     #[must_use]
     pub const fn to_argb_int(&self) -> i32 {
@@ -329,126 +320,58 @@ impl ARGBColor {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "vanilla masks the floored channel to 8 bits"
-)]
-fn as_8_bit_channel(value: f32) -> u8 {
-    (value * 255.0).floor() as i32 as u8
-}
-
-/// Vanilla's float channel list, each channel in 0..=1.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "vanilla narrows each float channel through as_8_bit_channel"
-)]
-fn float_channels([alpha, red, green, blue]: [f64; 4]) -> ARGBColor {
-    ARGBColor {
-        alpha: as_8_bit_channel(alpha as f32),
-        red: as_8_bit_channel(red as f32),
-        green: as_8_bit_channel(green as f32),
-        blue: as_8_bit_channel(blue as f32),
-    }
-}
-
-/// The byte channel list our own older output wrote.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "legacy byte channels are whole numbers in 0..=255"
-)]
-const fn legacy_byte_channels([alpha, red, green, blue]: [f64; 4]) -> ARGBColor {
-    ARGBColor {
-        alpha: alpha as u8,
-        red: red as u8,
-        green: green as u8,
-        blue: blue as u8,
-    }
-}
-
 impl Serialize for ARGBColor {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes([self.alpha, self.red, self.green, self.blue].as_ref())
+        // `ExtraCodecs.ARGB_COLOR_CODEC` always encodes with its primary `Codec.INT`.
+        serializer.serialize_i32(self.to_argb_int())
     }
 }
 
-/// Vanilla writes `shadow_color` as an ARGB int, and its float channel list is
-/// the one alternate form the client accepts. The channel struct and byte list
-/// from our own older output are still read.
+/// Mirrors `ARGB.as8BitChannel` plus the `& 0xFF` mask of `ARGB.color`: no clamping,
+/// out-of-range values wrap.
+fn as_8bit_channel(value: f32) -> u8 {
+    ((value * 255.0).floor() as i32 & 0xFF) as u8
+}
+
+/// Reads an [`ARGBColor`] like `ExtraCodecs.ARGB_COLOR_CODEC`: an ARGB int, or a list of
+/// four floats in `[r, g, b, a]` order (`ExtraCodecs.VECTOR4F`).
+struct ARGBColorVisitor;
+
+impl<'de> Visitor<'de> for ARGBColorVisitor {
+    type Value = ARGBColor;
+
+    fn expecting(&self, formatter: &mut Formatter) -> std::fmt::Result {
+        formatter.write_str("an ARGB int or a list of four floats")
+    }
+
+    // `Codec.INT` reads through `Number::intValue`, which keeps the low 32 bits.
+    fn visit_i64<E: Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(ARGBColor::from_argb_int(v as i32))
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(ARGBColor::from_argb_int(v as i32))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut components = [0f32; 4];
+        for (i, component) in components.iter_mut().enumerate() {
+            *component = seq
+                .next_element()?
+                .ok_or_else(|| A::Error::invalid_length(i, &self))?;
+        }
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(A::Error::invalid_length(components.len() + 1, &self));
+        }
+        // `ARGB.colorFromFloat(v.w(), v.x(), v.y(), v.z())`
+        let [red, green, blue, alpha] = components.map(as_8bit_channel);
+        Ok(ARGBColor::new(alpha, red, green, blue))
+    }
+}
+
 impl<'de> Deserialize<'de> for ARGBColor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ArgbVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for ArgbVisitor {
-            type Value = ARGBColor;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("an ARGB integer, 4 color channels or a channel map")
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                i32::try_from(v)
-                    .map(ARGBColor::from_argb_int)
-                    .map_err(|_| E::custom("shadow_color integer does not fit in 32 bits"))
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                u32::try_from(v)
-                    .map(ARGBColor::from_argb_u32)
-                    .map_err(|_| E::custom("shadow_color integer does not fit in 32 bits"))
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut channels: Vec<f64> = Vec::with_capacity(4);
-                while let Some(channel) = seq.next_element::<f64>()? {
-                    channels.push(channel);
-                }
-                let Ok([a, r, g, b]) = <[f64; 4]>::try_from(channels) else {
-                    return Err(serde::de::Error::custom(
-                        "shadow_color needs 4 color channels",
-                    ));
-                };
-                // A float channel is 0..=1; a channel above it is a byte from our
-                // own older output.
-                if [a, r, g, b].iter().any(|channel| *channel > 1.0) {
-                    Ok(legacy_byte_channels([a, r, g, b]))
-                } else {
-                    Ok(float_channels([a, r, g, b]))
-                }
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                #[derive(Deserialize)]
-                struct Channels {
-                    alpha: u8,
-                    red: u8,
-                    green: u8,
-                    blue: u8,
-                }
-
-                let Channels {
-                    alpha,
-                    red,
-                    green,
-                    blue,
-                } = Channels::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-                Ok(ARGBColor {
-                    alpha,
-                    red,
-                    green,
-                    blue,
-                })
-            }
-        }
-
-        deserializer.deserialize_any(ArgbVisitor)
+        deserializer.deserialize_any(ARGBColorVisitor)
     }
 }
 
@@ -569,17 +492,6 @@ impl std::fmt::Display for NamedColor {
     }
 }
 
-// Fork fix (rust 1.101 clippy `try_from_instead_of_from_str`): implement
-// `FromStr` alongside `TryFrom<&str>` so the new lint passes without a
-// breaking change.
-impl std::str::FromStr for NamedColor {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::try_from(s)
-    }
-}
-
 impl TryFrom<&str> for NamedColor {
     type Error = ();
 
@@ -609,19 +521,102 @@ impl TryFrom<&str> for NamedColor {
 #[cfg(test)]
 mod tests {
     use super::ARGBColor;
+    use crate::text::TextComponent;
+    use pumpkin_nbt::compound::NbtCompound;
+    use pumpkin_nbt::tag::NbtTag;
 
-    #[test]
-    fn deserializes_argb_int() {
-        let color: ARGBColor = serde_json::from_str("-1746502").unwrap();
-        assert_eq!(color, ARGBColor::from_argb_int(-1_746_502));
+    fn parse(json: &str) -> Result<ARGBColor, serde_json::Error> {
+        serde_json::from_str(json)
     }
 
     #[test]
-    fn deserializes_channel_list_and_object() {
-        let list: ARGBColor = serde_json::from_str("[1.0, 1.0, 0.0, 0.0]").unwrap();
-        assert_eq!(list, ARGBColor::new(255, 255, 0, 0));
-        let object: ARGBColor =
-            serde_json::from_str(r#"{"alpha":255,"red":0,"green":0,"blue":255}"#).unwrap();
-        assert_eq!(object, ARGBColor::new(255, 0, 0, 255));
+    fn argb_int_splits_into_components() {
+        let cases = [
+            ("-2130771968", ARGBColor::new(128, 255, 0, 0)),
+            ("2130771712", ARGBColor::new(127, 0, 255, 0)),
+            ("-1", ARGBColor::new(255, 255, 255, 255)),
+            ("0", ARGBColor::new(0, 0, 0, 0)),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(parse(json).unwrap(), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn argb_int_outside_i32_keeps_low_32_bits() {
+        let cases = [
+            ("4294967295", ARGBColor::new(255, 255, 255, 255)),
+            ("4294967296", ARGBColor::new(0, 0, 0, 0)),
+            ("-2147483649", ARGBColor::new(127, 255, 255, 255)),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(parse(json).unwrap(), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn float_list_is_rgba_vector() {
+        let cases = [
+            ("[1.0, 0.0, 0.0, 0.5]", ARGBColor::new(127, 255, 0, 0)),
+            ("[0.5, 0.25, 1.0, 1.0]", ARGBColor::new(255, 127, 63, 255)),
+            ("[1, 0, 0, 1]", ARGBColor::new(255, 255, 0, 0)),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(parse(json).unwrap(), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn float_list_out_of_range_wraps() {
+        // floor(1.5 * 255) = 382 -> 126, floor(-0.5 * 255) = -128 -> 128, 2.0 * 255 = 510 -> 254
+        assert_eq!(
+            parse("[1.5, -0.5, 2.0, 1.0]").unwrap(),
+            ARGBColor::new(255, 126, 128, 254)
+        );
+    }
+
+    #[test]
+    fn float_list_of_wrong_length_is_an_error() {
+        assert!(parse("[1.0, 0.0, 0.0]").is_err());
+        assert!(parse("[1.0, 0.0, 0.0, 1.0, 0.0]").is_err());
+    }
+
+    #[test]
+    fn serializes_as_argb_int() {
+        let json = serde_json::to_string(&ARGBColor::new(128, 255, 0, 0)).unwrap();
+        assert_eq!(json, "-2130771968");
+    }
+
+    #[test]
+    fn component_with_int_shadow_color_parses_from_nbt() {
+        let mut nbt = NbtCompound::new();
+        nbt.put_string("text", "x".to_string());
+        nbt.put_int("shadow_color", -2_130_771_968);
+        let component = TextComponent::from_nbt(&NbtTag::Compound(nbt));
+        assert_eq!(
+            component.0.style.shadow_color,
+            Some(ARGBColor::new(128, 255, 0, 0))
+        );
+        assert_eq!(component.get_text(), "x");
+    }
+
+    #[test]
+    fn component_with_float_list_shadow_color_parses_from_nbt() {
+        let mut nbt = NbtCompound::new();
+        nbt.put_string("text", "x".to_string());
+        nbt.put(
+            "shadow_color",
+            NbtTag::List(vec![
+                NbtTag::Float(1.0),
+                NbtTag::Float(0.0),
+                NbtTag::Float(0.0),
+                NbtTag::Float(0.5),
+            ]),
+        );
+        let component = TextComponent::from_nbt(&NbtTag::Compound(nbt));
+        assert_eq!(
+            component.0.style.shadow_color,
+            Some(ARGBColor::new(127, 255, 0, 0))
+        );
     }
 }

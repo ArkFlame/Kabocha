@@ -22,12 +22,12 @@ impl ItemMetadata for BundleItem {
 }
 
 impl ItemBehaviour for BundleItem {
-    fn normal_use(&self, item: &Item, player: &Player, hand: Hand) {
+    fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        self.normal_use_with_rotation(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
     }
 
-    fn normal_use_with_rotation(
+    fn normal_use_with_hand(
         &self,
         _item: &Item,
         player: &Player,
@@ -102,7 +102,7 @@ impl ItemBehaviour for BundleItem {
         }
     }
 
-    fn get_use_duration(&self, _stack: &ItemStack) -> i32 {
+    fn get_use_duration(&self) -> i32 {
         Self::USE_DURATION
     }
 

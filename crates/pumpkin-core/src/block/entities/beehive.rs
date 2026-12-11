@@ -194,9 +194,6 @@ impl BlockEntity for BeehiveBlockEntity {
 
 impl BeehiveBlockEntity {
     pub const ID: &'static str = "minecraft:beehive";
-    /// Vanilla `BeehiveBlockEntity.MAX_OCCUPANTS`.
-    pub const MAX_OCCUPANTS: usize = 3;
-
     #[must_use]
     pub const fn new(position: BlockPos) -> Self {
         Self {

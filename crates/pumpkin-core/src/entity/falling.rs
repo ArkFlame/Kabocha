@@ -1,15 +1,12 @@
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::Block;
-use pumpkin_data::BlockId;
 use pumpkin_data::BlockState;
 use pumpkin_data::BlockStateId;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
-use pumpkin_data::world::WorldEvent;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::client::CUpdateBlock;
 use pumpkin_protocol::java::client::play::CBlockUpdate;
@@ -17,13 +14,12 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::resource_location::ToResourceLocation;
 use pumpkin_world::generation::structure::template::{BlockStateResolver, PaletteEntry};
 use pumpkin_world::world::BlockFlags;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicI32};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use crate::{
     block::{
-        blocks::{anvil::AnvilBlock, falling::FallingBlock},
-        entities::block_entity_from_nbt,
+        blocks::falling::FallingBlock, entities::block_entity_from_nbt,
         registry::can_replace_with_other_block,
     },
     entity::{Entity, EntityBase, living::LivingEntity},
@@ -38,12 +34,6 @@ const AIR_DRAG: f64 = 0.98;
 const TIME_OUT_OF_WORLD: i32 = 100;
 /// Vanilla `FallingBlockEntity.tick`: drop after this many ticks while still falling.
 const TIME_MAX: i32 = 600;
-/// Vanilla `FallingBlockEntity` hurt values for anvils and falling pointed dripstone.
-const ANVIL_DAMAGE_PER_DISTANCE: f32 = 2.0;
-const DRIPSTONE_DAMAGE_PER_DISTANCE: f32 = 2.0;
-const FALLING_DAMAGE_MAX: f32 = 40.0;
-/// Vanilla `FallingBlockEntity`: an anvil hit chance is `0.05 + steps * 0.05`.
-const ANVIL_DAMAGE_BASE_CHANCE: f32 = 0.05;
 
 fn state_to_nbt(state_id: BlockStateId) -> NbtCompound {
     let block = Block::from_state_id(state_id);
@@ -72,8 +62,6 @@ pub struct FallingEntity {
     cancel_drop: AtomicBool,
     /// Vanilla `FallingBlockEntity.blockData`, NBT `TileEntityData`.
     block_data: Mutex<Option<NbtCompound>>,
-    /// Accumulated fall distance in blocks, stored as `f32` bits.
-    fall_distance: AtomicU32,
 }
 
 impl FallingEntity {
@@ -86,18 +74,6 @@ impl FallingEntity {
             drop_item: AtomicBool::new(true),
             cancel_drop: AtomicBool::new(false),
             block_data: Mutex::new(None),
-            fall_distance: AtomicU32::new(0),
-        }
-    }
-
-    fn fall_distance(&self) -> f32 {
-        f32::from_bits(self.fall_distance.load(Ordering::Relaxed))
-    }
-
-    fn add_fall_distance(&self, fallen: f32) {
-        if fallen > 0.0 {
-            let total = self.fall_distance() + fallen;
-            self.fall_distance.store(total.to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -135,7 +111,6 @@ impl FallingEntity {
                 entity.entity_id,
                 position,
                 Block::from_state_id(leftover).to_resource_location(),
-                world.clone(),
             )
         }) {
             return None;
@@ -191,47 +166,11 @@ impl FallingEntity {
     }
 }
 
-impl FallingEntity {
-    /// Hurts entities in the landing box and rolls anvil wear. Returns `true` when the anvil breaks.
-    fn damage_landing_entities(
-        &self,
-        caller: &dyn EntityBase,
-        world: &World,
-        block: &Block,
-        state_id: &mut BlockStateId,
-    ) -> bool {
-        let entity = &self.entity;
-        let Some((per_distance, max_damage, damage_type)) = landing_hurt(block) else {
-            return false;
-        };
-        let fall_distance = self.fall_distance();
-        let damage = falling_block_damage(fall_distance, per_distance, max_damage);
-        if damage > 0.0 {
-            for target in world.get_all_at_box(&entity.bounding_box.load()) {
-                if target.get_entity().entity_id != entity.entity_id {
-                    target.damage(caller, damage, damage_type);
-                }
-            }
-        }
-        if is_anvil(block)
-            && damage > 0.0
-            && rand::random::<f32>() < anvil_damage_chance(fall_distance)
-        {
-            match AnvilBlock::damage(*state_id) {
-                Some(damaged) => *state_id = damaged,
-                None => return true,
-            }
-        }
-        false
-    }
-}
-
 impl EntityBase for FallingEntity {
     fn can_hit(&self) -> bool {
         !self.get_entity().is_removed()
     }
 
-    #[expect(clippy::too_many_lines)]
     fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
         let entity = &self.entity;
         if self.block_state_id.load() == BlockStateId::AIR {
@@ -245,14 +184,9 @@ impl EntityBase for FallingEntity {
 
         entity.velocity.store(velo);
 
-        let start_y = entity.pos.load().y;
         // TODO: vanilla treats concrete powder in water as still falling (`isStuckInWater`, plus a source-fluid clip above speed 1).
         entity.move_entity(caller, velo);
-        self.add_fall_distance((start_y - entity.pos.load().y) as f32);
         entity.tick_block_collisions(caller);
-
-        // Collision and block-interaction velocity changes (for example, cobweb
-        // slowdown) are kept: the stored velocity is read back, never overwritten.
         if entity.on_ground.load(Ordering::Relaxed) {
             entity
                 .velocity
@@ -264,24 +198,6 @@ impl EntityBase for FallingEntity {
             if current_block != &Block::MOVING_PISTON {
                 let mut state_id = self.block_state_id.load();
                 let block = Block::from_state_id(state_id);
-
-                if shatters_on_landing(block) {
-                    world.sync_world_event(
-                        WorldEvent::ParticlesDestroyBlock,
-                        landing_pos,
-                        i32::from(state_id.as_u16()),
-                    );
-                    if let Some(sound) = shatter_sound(block) {
-                        world.play_sound(sound, SoundCategory::Blocks, &landing_pos.to_f64());
-                    }
-                    self.entity.remove();
-                    return;
-                }
-
-                let anvil_destroyed =
-                    self.damage_landing_entities(caller, &world, block, &mut state_id);
-                let block = Block::from_state_id(state_id);
-
                 let (below_block, below_state) = world.get_block_and_state(&landing_pos.down());
                 let may_replace = can_replace_with_other_block(current_block, current_state);
                 let would_continue_falling =
@@ -300,7 +216,7 @@ impl EntityBase for FallingEntity {
                 if self.cancel_drop.load(Ordering::Relaxed) {
                     // Vanilla `cancelDrop`: the entity just disappears.
                     // TODO: vanilla also calls `Fallable.onBrokenAfterFall` (break particles and sound, anvil destroy sound).
-                } else if !anvil_destroyed && may_replace && would_survive {
+                } else if may_replace && would_survive {
                     if let Some(concrete) = FallingBlock::concrete_of(block)
                         && FallingBlock::should_solidify(&**world, &landing_pos)
                     {
@@ -321,7 +237,6 @@ impl EntityBase for FallingEntity {
                             entity.entity_id,
                             landing_pos,
                             Block::from_state_id(state_id).to_resource_location(),
-                            world.clone(),
                         )
                     }) || world
                         .set_block_state_if(&landing_pos, state_id, BlockFlags::NOTIFY_ALL, |now| {
@@ -341,7 +256,7 @@ impl EntityBase for FallingEntity {
                             &CUpdateBlock::new(landing_pos, BlockState::to_be_network_id(placed)),
                         );
                     }
-                } else if !anvil_destroyed {
+                } else {
                     self.drop_as_item();
                 }
                 self.entity.remove();
@@ -446,128 +361,14 @@ impl EntityBase for FallingEntity {
     }
 }
 
-fn shatters_on_landing(block: &Block) -> bool {
-    block.id == BlockId::SUSPICIOUS_SAND || block.id == BlockId::SUSPICIOUS_GRAVEL
-}
-
-fn is_anvil(block: &Block) -> bool {
-    block == &Block::ANVIL || block == &Block::CHIPPED_ANVIL || block == &Block::DAMAGED_ANVIL
-}
-
-/// Landing hurt settings: `(damage per fall step, max damage, damage source)`.
-fn landing_hurt(block: &Block) -> Option<(f32, f32, DamageType)> {
-    if is_anvil(block) {
-        Some((
-            ANVIL_DAMAGE_PER_DISTANCE,
-            FALLING_DAMAGE_MAX,
-            DamageType::FALLING_ANVIL,
-        ))
-    } else if block == &Block::POINTED_DRIPSTONE {
-        Some((
-            DRIPSTONE_DAMAGE_PER_DISTANCE,
-            FALLING_DAMAGE_MAX,
-            DamageType::FALLING_STALACTITE,
-        ))
-    } else {
-        None
-    }
-}
-
-/// Vanilla `Mth.ceil(fallDistance - 1)`, or `None` when no impact happens.
-fn fall_steps(fall_distance: f32) -> Option<f32> {
-    let steps = (fall_distance - 1.0).ceil();
-    (steps >= 0.0).then_some(steps)
-}
-
-fn falling_block_damage(fall_distance: f32, per_distance: f32, max_damage: f32) -> f32 {
-    fall_steps(fall_distance).map_or(0.0, |steps| (steps * per_distance).floor().min(max_damage))
-}
-
-fn anvil_damage_chance(fall_distance: f32) -> f32 {
-    fall_steps(fall_distance).map_or(0.0, |steps| {
-        ANVIL_DAMAGE_BASE_CHANCE + steps * ANVIL_DAMAGE_BASE_CHANCE
-    })
-}
-
-fn shatter_sound(block: &Block) -> Option<Sound> {
-    if block.id == BlockId::SUSPICIOUS_SAND {
-        Some(Sound::BlockSuspiciousSandBreak)
-    } else if block.id == BlockId::SUSPICIOUS_GRAVEL {
-        Some(Sound::BlockSuspiciousGravelBreak)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{state_from_nbt, state_to_nbt};
+    use pumpkin_data::Block;
     use pumpkin_data::block_properties::Facing;
+    use pumpkin_nbt::compound::NbtCompound;
 
-    #[test]
-    fn suspicious_blocks_shatter_with_their_sound() {
-        assert!(shatters_on_landing(&Block::SUSPICIOUS_SAND));
-        assert!(shatters_on_landing(&Block::SUSPICIOUS_GRAVEL));
-        assert_eq!(
-            shatter_sound(&Block::SUSPICIOUS_SAND),
-            Some(Sound::BlockSuspiciousSandBreak)
-        );
-        assert_eq!(
-            shatter_sound(&Block::SUSPICIOUS_GRAVEL),
-            Some(Sound::BlockSuspiciousGravelBreak)
-        );
-    }
-
-    #[test]
-    fn falling_damage_follows_vanilla_steps_and_cap() {
-        // No impact below one block of fall.
-        assert_eq!(falling_block_damage(0.5, 2.0, 40.0), 0.0);
-        assert_eq!(falling_block_damage(1.0, 2.0, 40.0), 0.0);
-        // ceil(3 - 1) = 2 steps, 2 damage each.
-        assert_eq!(falling_block_damage(3.0, 2.0, 40.0), 4.0);
-        // ceil(2.5 - 1) = 2 steps.
-        assert_eq!(falling_block_damage(2.5, 2.0, 40.0), 4.0);
-        // Capped at the max.
-        assert_eq!(falling_block_damage(100.0, 2.0, 40.0), 40.0);
-    }
-
-    #[test]
-    fn anvil_damage_chance_grows_per_step() {
-        assert!((anvil_damage_chance(0.5) - 0.05).abs() < 1e-6);
-        assert!((anvil_damage_chance(1.0) - 0.05).abs() < 1e-6);
-        assert!((anvil_damage_chance(3.0) - 0.15).abs() < 1e-6);
-    }
-
-    #[test]
-    fn landing_hurt_covers_anvils_and_dripstone_only() {
-        assert!(is_anvil(&Block::ANVIL));
-        assert!(is_anvil(&Block::CHIPPED_ANVIL));
-        assert!(is_anvil(&Block::DAMAGED_ANVIL));
-        assert!(landing_hurt(&Block::SAND).is_none());
-        assert_eq!(
-            landing_hurt(&Block::ANVIL).map(|h| h.2),
-            Some(DamageType::FALLING_ANVIL)
-        );
-        assert_eq!(
-            landing_hurt(&Block::POINTED_DRIPSTONE).map(|h| h.2),
-            Some(DamageType::FALLING_STALACTITE)
-        );
-    }
-
-    #[test]
-    fn ordinary_falling_blocks_place_themselves() {
-        for block in [
-            &Block::SAND,
-            &Block::GRAVEL,
-            &Block::RED_SAND,
-            &Block::WHITE_CONCRETE_POWDER,
-        ] {
-            assert!(!shatters_on_landing(block));
-            assert_eq!(shatter_sound(block), None);
-        }
-    }
-
-    fn wrapped(state: BlockStateId) -> NbtCompound {
+    fn wrapped(state: pumpkin_data::BlockStateId) -> NbtCompound {
         let mut nbt = NbtCompound::new();
         nbt.put_compound("BlockState", state_to_nbt(state));
         nbt

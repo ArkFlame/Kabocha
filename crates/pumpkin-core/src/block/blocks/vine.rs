@@ -74,9 +74,7 @@ pub fn get_updated_state(
     let above_pos = pos.up();
     if props.up {
         let (above_block, above_state) = world.get_block_and_state(&above_pos);
-        // Vanilla's getUpdatedState checks the block above with DOWN (its top face),
-        // unlike canSupportAtFace which uses UP (the bottom face).
-        props.up = is_acceptable_neighbour(above_block, above_state, BlockDirection::Down);
+        props.up = is_acceptable_neighbour(above_block, above_state, BlockDirection::Up);
     }
 
     let mut above_props: Option<VineLikeProperties> = None;
@@ -226,83 +224,37 @@ pub fn get_nearest_looking_directions(
     directions
 }
 
-/// Vanilla `VineBlock.getStateForPlacement`: walk the directions the placer is looking at and
-/// attach to the first free face that can support the vine, else keep the clicked vine state.
-fn get_state_for_placement(
-    world: &dyn BlockAccessor,
-    block: &Block,
-    pos: &BlockPos,
-    player: Option<&Player>,
-    clicked_face: Option<BlockDirection>,
-) -> Option<VineLikeProperties> {
-    let (clicked_block, clicked_state) = world.get_block_and_state(pos);
-    let clicked_is_vine = clicked_block == &Block::VINE;
-    let mut props = if clicked_is_vine {
-        VineLikeProperties::from_state_id(clicked_state.id)
-    } else {
-        VineLikeProperties::default(block)
-    };
+impl BlockBehaviour for VineBlock {
+    fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
+        let (clicked_block, clicked_state_id) = args.world.get_block_and_state_id(args.position);
+        let clicked_is_vine = clicked_block == &Block::VINE;
+        let mut result = if clicked_is_vine {
+            VineLikeProperties::from_state_id(clicked_state_id)
+        } else {
+            VineLikeProperties::default(args.block)
+        };
 
-    let directions = player.map_or_else(
-        || {
-            clicked_face.map_or(
-                [
-                    BlockDirection::North,
-                    BlockDirection::South,
-                    BlockDirection::West,
-                    BlockDirection::East,
-                    BlockDirection::Up,
-                    BlockDirection::Down,
-                ],
-                |face| {
-                    [
-                        face.opposite(),
-                        BlockDirection::Up,
-                        BlockDirection::North,
-                        BlockDirection::South,
-                        BlockDirection::West,
-                        BlockDirection::East,
-                    ]
-                },
-            )
-        },
-        |player| {
-            get_nearest_looking_directions(
-                player,
-                clicked_is_vine,
-                clicked_face.unwrap_or(BlockDirection::Down),
-            )
-        },
-    );
+        let nearest_directions =
+            get_nearest_looking_directions(args.player, clicked_is_vine, args.direction);
 
-    for direction in directions {
-        if direction != BlockDirection::Down {
-            let face_occupied = clicked_is_vine && has_face_property(&props, direction);
-            if !face_occupied && can_support_at_face(world, pos, direction) {
-                set_face_property(&mut props, direction, true);
-                return Some(props);
+        for direction in nearest_directions {
+            if direction != BlockDirection::Down {
+                let face_occupied = clicked_is_vine && has_face_property(&result, direction);
+                if !face_occupied && can_support_at_face(args.world, args.position, direction) {
+                    set_face_property(&mut result, direction, true);
+                    return result.to_state_id(args.block);
+                }
             }
+        }
+
+        if clicked_is_vine && count_faces(&result) > 0 {
+            result.to_state_id(args.block)
+        } else {
+            Block::AIR.default_state.id
         }
     }
 
-    (clicked_is_vine && count_faces(&props) > 0).then_some(props)
-}
-impl BlockBehaviour for VineBlock {
-    fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        get_state_for_placement(
-            args.world,
-            args.block,
-            args.position,
-            Some(args.player),
-            Some(args.direction),
-        )
-        .map_or(Block::AIR.default_state.id, |props| {
-            props.to_state_id(args.block)
-        })
-    }
-
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
-        // No placement context: vanilla `canSurvive` recomputes the faces of the given state.
         if args.player.is_none() && args.direction.is_none() {
             let updated_props = get_updated_state(
                 VineLikeProperties::from_state_id(args.state.id),
@@ -311,24 +263,61 @@ impl BlockBehaviour for VineBlock {
             );
             return count_faces(&updated_props) > 0;
         }
-
-        // With a placement context vanilla `BlockItem.canPlace` runs `canSurvive` on the state
-        // produced by `getStateForPlacement`.
-        let Some(props) = get_state_for_placement(
-            args.block_accessor,
-            args.block,
-            args.position,
-            args.player,
-            args.direction,
-        ) else {
-            return false;
+        let (clicked_block, clicked_state) = args.block_accessor.get_block_and_state(args.position);
+        let clicked_is_vine = clicked_block == &Block::VINE;
+        let result = if clicked_is_vine {
+            VineLikeProperties::from_state_id(clicked_state.id)
+        } else {
+            VineLikeProperties::default(args.block)
         };
-        count_faces(&get_updated_state(
-            props,
-            args.block_accessor,
-            args.position,
-        )) > 0
+
+        if clicked_is_vine && count_faces(&result) >= 5 {
+            return false;
+        }
+
+        let nearest_directions = args.player.map_or_else(
+            || {
+                args.direction.map_or(
+                    [
+                        BlockDirection::North,
+                        BlockDirection::South,
+                        BlockDirection::West,
+                        BlockDirection::East,
+                        BlockDirection::Up,
+                        BlockDirection::Down,
+                    ],
+                    |click_dir| {
+                        [
+                            click_dir.opposite(),
+                            BlockDirection::Up,
+                            BlockDirection::North,
+                            BlockDirection::South,
+                            BlockDirection::West,
+                            BlockDirection::East,
+                        ]
+                    },
+                )
+            },
+            |player| {
+                let click_dir = args.direction.unwrap_or(BlockDirection::Down);
+                get_nearest_looking_directions(player, clicked_is_vine, click_dir)
+            },
+        );
+
+        for direction in nearest_directions {
+            if direction != BlockDirection::Down {
+                let face_occupied = clicked_is_vine && has_face_property(&result, direction);
+                if !face_occupied
+                    && can_support_at_face(args.block_accessor, args.position, direction)
+                {
+                    return true;
+                }
+            }
+        }
+
+        clicked_is_vine && count_faces(&result) > 0
     }
+
     fn get_state_for_neighbor_update(
         &self,
         args: GetStateForNeighborUpdateArgs<'_>,
@@ -385,7 +374,7 @@ impl BlockBehaviour for VineBlock {
             if can_spread(args.world, args.position) {
                 let test_pos = args.position.offset(test_direction.to_offset());
                 let (edge_block, edge_state) = args.world.get_block_and_state(&test_pos);
-                if edge_state.is_air() {
+                if edge_block.default_state.is_air() {
                     let cw_direction = test_direction.rotate_clockwise();
                     let ccw_direction = test_direction.rotate_counter_clockwise();
                     let cw_has_connecting_face = has_face_property(&state_props, cw_direction);
@@ -406,7 +395,7 @@ impl BlockBehaviour for VineBlock {
                         args.world.set_block_state(
                             &test_pos,
                             new_props.to_state_id(args.block),
-                            BlockFlags::NOTIFY_LISTENERS,
+                            BlockFlags::NOTIFY_ALL,
                         );
                     } else if ccw_has_connecting_face
                         && is_acceptable_neighbour(ccw_test_block, ccw_test_state, ccw_direction)
@@ -416,7 +405,7 @@ impl BlockBehaviour for VineBlock {
                         args.world.set_block_state(
                             &test_pos,
                             new_props.to_state_id(args.block),
-                            BlockFlags::NOTIFY_LISTENERS,
+                            BlockFlags::NOTIFY_ALL,
                         );
                     } else {
                         let opposite = test_direction.opposite();
@@ -428,7 +417,7 @@ impl BlockBehaviour for VineBlock {
                             .get_block_and_state(&args.position.offset(ccw_direction.to_offset()));
 
                         if cw_has_connecting_face
-                            && cw_test_state.is_air()
+                            && cw_test_block.default_state.is_air()
                             && is_acceptable_neighbour(cw_support_block, cw_support_state, opposite)
                         {
                             let mut new_props = VineLikeProperties::default(args.block);
@@ -436,10 +425,10 @@ impl BlockBehaviour for VineBlock {
                             args.world.set_block_state(
                                 &cw_test_pos,
                                 new_props.to_state_id(args.block),
-                                BlockFlags::NOTIFY_LISTENERS,
+                                BlockFlags::NOTIFY_ALL,
                             );
                         } else if ccw_has_connecting_face
-                            && ccw_test_state.is_air()
+                            && ccw_test_block.default_state.is_air()
                             && is_acceptable_neighbour(
                                 ccw_support_block,
                                 ccw_support_state,
@@ -451,7 +440,7 @@ impl BlockBehaviour for VineBlock {
                             args.world.set_block_state(
                                 &ccw_test_pos,
                                 new_props.to_state_id(args.block),
-                                BlockFlags::NOTIFY_LISTENERS,
+                                BlockFlags::NOTIFY_ALL,
                             );
                         } else if rand::rng().random_range(0.0..1.0f32) < 0.05
                             && is_acceptable_neighbour(
@@ -465,7 +454,7 @@ impl BlockBehaviour for VineBlock {
                             args.world.set_block_state(
                                 &test_pos,
                                 new_props.to_state_id(args.block),
-                                BlockFlags::NOTIFY_LISTENERS,
+                                BlockFlags::NOTIFY_ALL,
                             );
                         }
                     }
@@ -475,7 +464,7 @@ impl BlockBehaviour for VineBlock {
                     args.world.set_block_state(
                         args.position,
                         new_props.to_state_id(args.block),
-                        BlockFlags::NOTIFY_LISTENERS,
+                        BlockFlags::NOTIFY_ALL,
                     );
                 }
             }
@@ -489,12 +478,12 @@ impl BlockBehaviour for VineBlock {
                     args.world.set_block_state(
                         args.position,
                         new_props.to_state_id(args.block),
-                        BlockFlags::NOTIFY_LISTENERS,
+                        BlockFlags::NOTIFY_ALL,
                     );
                     return;
                 }
 
-                if args.world.get_block_state(&above_pos).is_air() {
+                if args.world.get_block(&above_pos).default_state.is_air() {
                     if !can_spread(args.world, args.position) {
                         return;
                     }
@@ -519,7 +508,7 @@ impl BlockBehaviour for VineBlock {
                         args.world.set_block_state(
                             &above_pos,
                             above_props.to_state_id(args.block),
-                            BlockFlags::NOTIFY_LISTENERS,
+                            BlockFlags::NOTIFY_ALL,
                         );
                     }
                     return;
@@ -529,8 +518,8 @@ impl BlockBehaviour for VineBlock {
             if args.position.0.y > args.world.dimension.min_y {
                 let below_pos = args.position.down();
                 let (below_block, below_state) = args.world.get_block_and_state(&below_pos);
-                if below_state.is_air() || below_block == &Block::VINE {
-                    let before_props = if below_state.is_air() {
+                if below_block.default_state.is_air() || below_block == &Block::VINE {
+                    let before_props = if below_block.default_state.is_air() {
                         VineLikeProperties::default(args.block)
                     } else {
                         VineLikeProperties::from_state_id(below_state.id)
@@ -554,7 +543,7 @@ impl BlockBehaviour for VineBlock {
                         args.world.set_block_state(
                             &below_pos,
                             after_props.to_state_id(args.block),
-                            BlockFlags::NOTIFY_LISTENERS,
+                            BlockFlags::NOTIFY_ALL,
                         );
                     }
                 }
@@ -609,91 +598,5 @@ impl BlockBehaviour for VineBlock {
             Mirror::None => {}
         }
         BlockState::from_id(mirrored_props.to_state_id(block))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pumpkin_data::BlockState;
-    use pumpkin_data::block_properties::{SlabType, WhiteWoolSlabLikeProperties};
-    use rustc_hash::FxHashMap;
-
-    #[derive(Default)]
-    struct TestBlocks(FxHashMap<BlockPos, BlockStateId>);
-
-    impl BlockAccessor for TestBlocks {
-        fn get_block(&self, position: &BlockPos) -> &'static Block {
-            self.get_block_state_id(position).to_block()
-        }
-
-        fn get_block_state(&self, position: &BlockPos) -> &'static BlockState {
-            BlockState::from_id(self.get_block_state_id(position))
-        }
-
-        fn get_block_state_id(&self, position: &BlockPos) -> BlockStateId {
-            self.0
-                .get(position)
-                .copied()
-                .unwrap_or(Block::AIR.default_state.id)
-        }
-
-        fn get_block_and_state(
-            &self,
-            position: &BlockPos,
-        ) -> (&'static Block, &'static BlockState) {
-            BlockState::from_id_with_block(self.get_block_state_id(position))
-        }
-    }
-
-    #[test]
-    fn placement_attaches_only_to_supported_face() {
-        let pos = BlockPos::new(0, 64, 0);
-        let mut world = TestBlocks::default();
-        world.0.insert(
-            pos.offset(BlockDirection::West.to_offset()),
-            Block::STONE.default_state.id,
-        );
-
-        let props = get_state_for_placement(&world, &Block::VINE, &pos, None, None);
-        assert!(props.is_some());
-        if let Some(props) = props {
-            assert!(props.west);
-            assert!(!props.north && !props.south && !props.east && !props.up);
-        }
-
-        let empty = TestBlocks::default();
-        assert!(get_state_for_placement(&empty, &Block::VINE, &pos, None, None).is_none());
-    }
-
-    #[test]
-    fn updated_state_up_uses_top_face_of_block_above() {
-        let pos = BlockPos::new(0, 64, 0);
-        let mut props = VineLikeProperties::default(&Block::VINE);
-        props.up = true;
-
-        // A top slab is solid on its top face but not its bottom face. Vanilla's
-        // getUpdatedState checks the block above with DOWN (its top face).
-        let mut world = TestBlocks::default();
-        world.0.insert(
-            pos.up(),
-            WhiteWoolSlabLikeProperties {
-                r#type: SlabType::Top,
-                r#waterlogged: false,
-            }
-            .to_state_id(&Block::OAK_SLAB),
-        );
-        assert!(get_updated_state(props, &world, &pos).up);
-
-        // A bottom slab is solid only on its bottom face, so it cannot support UP.
-        world.0.insert(
-            pos.up(),
-            WhiteWoolSlabLikeProperties {
-                r#type: SlabType::Bottom,
-                r#waterlogged: false,
-            }
-            .to_state_id(&Block::OAK_SLAB),
-        );
-        assert!(!get_updated_state(props, &world, &pos).up);
     }
 }

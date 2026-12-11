@@ -1,12 +1,12 @@
 use pumpkin_data::block_properties::{MovingPistonLikeProperties, PistonType};
-use pumpkin_data::item::Item;
 use pumpkin_data::{Block, BlockState, BlockStateId, FacingExt};
 use pumpkin_macros::pumpkin_block;
+use pumpkin_util::GameMode;
 use pumpkin_world::world::BlockFlags;
 
 use crate::block::{
-    BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnNeighborUpdateArgs,
-    OnStateReplacedArgs, PathComputationType,
+    BlockBehaviour, BrokenArgs, CanPlaceAtArgs, GetStateForNeighborUpdateArgs,
+    OnNeighborUpdateArgs, OnStateReplacedArgs, PathComputationType,
 };
 
 use super::piston::PistonProps;
@@ -36,16 +36,33 @@ impl PistonHeadBlock {
 }
 
 impl BlockBehaviour for PistonHeadBlock {
+    fn broken(&self, args: BrokenArgs<'_>) {
+        let props = PistonHeadProperties::from_state_id(args.state.id);
+        let pos = args
+            .position
+            .offset(props.facing.opposite().to_block_direction().to_offset());
+        let (new_block, new_state) = args.world.get_block_and_state_id(&pos);
+        if Self::is_fitting_base(props, new_block, new_state) {
+            let flags = if args.player.gamemode.load() == GameMode::Creative {
+                BlockFlags::SKIP_DROPS | BlockFlags::NOTIFY_ALL
+            } else {
+                BlockFlags::NOTIFY_ALL
+            };
+            args.world.break_block(&pos, None, flags);
+        }
+    }
+
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        // Vanilla `PistonHeadBlock#affectNeighborsAfterRemoval` ignores `movedByPiston`.
+        if args.moved {
+            return;
+        }
         let props = PistonHeadProperties::from_state_id(args.old_state_id);
         let base_pos = args
             .position
             .offset(props.facing.opposite().to_block_direction().to_offset());
         let (base_block, base_state) = args.world.get_block_and_state_id(&base_pos);
         if Self::is_fitting_base(props, base_block, base_state) {
-            // Vanilla removes the base in PistonHeadBlock.onRemove, after the head is gone;
-            // a creative break (head removed with SKIP_DROPS) removes it without drops.
+            // A creative break removes the base without drops.
             args.world.break_block(
                 &base_pos,
                 None,
@@ -114,38 +131,7 @@ impl BlockBehaviour for PistonHeadBlock {
         }
     }
 
-    fn get_clone_item(&self, state_id: BlockStateId) -> Option<&'static Item> {
-        let props = PistonHeadProperties::from_state_id(state_id);
-        Some(if props.r#type == PistonType::Sticky {
-            &Item::STICKY_PISTON
-        } else {
-            &Item::PISTON
-        })
-    }
-
     fn is_pathfindable(&self, _state: &BlockState, _computation_type: PathComputationType) -> bool {
         false
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pumpkin_data::block_properties::Facing;
-
-    #[test]
-    fn clone_item_follows_head_type() {
-        let state_of = |r#type| {
-            PistonHeadProperties {
-                facing: Facing::North,
-                short: false,
-                r#type,
-            }
-            .to_state_id(&Block::PISTON_HEAD)
-        };
-        let sticky = PistonHeadBlock.get_clone_item(state_of(PistonType::Sticky));
-        let normal = PistonHeadBlock.get_clone_item(state_of(PistonType::Normal));
-        assert!(sticky.is_some_and(|item| item.id == Item::STICKY_PISTON.id));
-        assert!(normal.is_some_and(|item| item.id == Item::PISTON.id));
     }
 }

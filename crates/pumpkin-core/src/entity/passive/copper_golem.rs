@@ -1,127 +1,68 @@
 use std::sync::{
-    Arc, Mutex, PoisonError,
+    Arc, Mutex,
     atomic::{AtomicI32, AtomicI64, Ordering},
 };
 
-use pumpkin_data::BlockState;
-use pumpkin_data::entity::EntityType;
+use pumpkin_data::block_properties::{
+    ChestLikeProperties, ChestType, CopperGolemPose, CopperGolemStatueLikeProperties,
+};
+use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::game_rules::{GameRule, GameRuleValue};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::world::WorldEvent;
-use pumpkin_data::{
-    Block,
-    block_properties::{CopperGolemPose, CopperGolemStatueLikeProperties, EnumVariants},
-    damage::DamageType,
-    data_component_impl::EquipmentSlot,
-    environment_attribute::Activity,
-};
+use pumpkin_data::{Block, BlockState};
+use pumpkin_inventory::Inventory;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_util::Hand;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::{GameMode, Hand};
 use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
 use uuid::Uuid;
 
-use crate::block::{
-    blocks::chests::ChestContainer, entities::copper_golem_statue::CopperGolemStatueBlockEntity,
-};
-use crate::entity::ai::{
-    brain::{
-        Brain,
-        memory::{PackedMemories, types},
-    },
-    pathfinder::node::PathType,
-};
-use crate::entity::item::ItemEntity;
-
+use crate::block::blocks::chests;
+use crate::block::blocks::weathering_copper::WeatherState;
+use crate::block::entities::copper_golem_statue::CopperGolemStatueBlockEntity;
 use crate::entity::{
     Entity, EntityBase,
+    ai::{
+        brain::{
+            Brain,
+            behavior::utils,
+            memory::{PackedMemories, types},
+        },
+        pathfinder::node::PathType,
+    },
     custom_sound::CustomSound,
     mob::{Mob, MobEntity},
     player::Player,
-    shearable::{Shearable, shear_by_player, shear_by_player_in_hand},
+    shearable::{Shearable, shear_by_player_in_hand},
 };
 
+pub(crate) mod ai;
+
 pub const EQUIPMENT_SLOT_ANTENNA: EquipmentSlot = EquipmentSlot::SADDLE;
+pub const IGNORE_WEATHERING_TICK: i64 = -2;
+pub const UNSET_WEATHERING_TICK: i64 = -1;
+pub const WEATHERING_TICK_FROM: i64 = 504_000;
+pub const WEATHERING_TICK_TO: i64 = 552_000;
+pub const TURN_TO_STATUE_CHANCE: f32 = 0.0058;
+pub const SPAWN_COOLDOWN_MIN: i32 = 60;
+pub const SPAWN_COOLDOWN_MAX: i32 = 100;
+pub const CONTAINER_INTERACTION_RANGE: f64 = 3.0;
+const REQUIRED_PATH_LENGTH: f32 = 48.0;
+const ABSTRACT_GOLEM_AMBIENT_INTERVAL: i32 = 120;
 
-const IGNORE_WEATHERING_TICK: i64 = -2;
-const UNSET_WEATHERING_TICK: i64 = -1;
-const WEATHERING_TICK_FROM: i64 = 504_000;
-const WEATHERING_TICK_TO: i64 = 552_000;
-const TURN_TO_STATUE_CHANCE: f32 = 0.0058;
-const NBT_KEY_NEXT_WEATHER_AGE: &str = "next_weather_age";
-const NBT_KEY_WEATHER_STATE: &str = "weather_state";
-const SPAWN_COOLDOWN_MIN: i32 = 60;
-const SPAWN_COOLDOWN_MAX: i32 = 100;
-const TICK_TO_START_ON_REACHED_INTERACTION: i32 = 1;
-const TICK_TO_PLAY_ON_REACHED_SOUND: i32 = 9;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(i32)]
-pub enum WeatherState {
-    #[default]
-    Unaffected = 0,
-    Exposed = 1,
-    Weathered = 2,
-    Oxidized = 3,
-}
-
-impl WeatherState {
-    #[must_use]
-    pub const fn from_id(id: i32) -> Self {
-        match id {
-            1 => Self::Exposed,
-            2 => Self::Weathered,
-            3 => Self::Oxidized,
-            _ => Self::Unaffected,
-        }
-    }
-
-    #[must_use]
-    pub const fn id(self) -> i32 {
-        self as i32
-    }
-
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Unaffected => Self::Exposed,
-            Self::Exposed => Self::Weathered,
-            Self::Weathered | Self::Oxidized => Self::Oxidized,
-        }
-    }
-
-    #[must_use]
-    pub const fn previous(self) -> Self {
-        match self {
-            Self::Oxidized => Self::Weathered,
-            Self::Weathered => Self::Exposed,
-            Self::Exposed | Self::Unaffected => Self::Unaffected,
-        }
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Unaffected => "unaffected",
-            Self::Exposed => "exposed",
-            Self::Weathered => "weathered",
-            Self::Oxidized => "oxidized",
-        }
-    }
-
-    fn from_name(name: &str) -> Self {
-        match name {
-            "exposed" => Self::Exposed,
-            "weathered" => Self::Weathered,
-            "oxidized" => Self::Oxidized,
-            _ => Self::Unaffected,
-        }
-    }
-}
+const STATUE_POSES: [CopperGolemPose; 4] = [
+    CopperGolemPose::Standing,
+    CopperGolemPose::Sitting,
+    CopperGolemPose::Running,
+    CopperGolemPose::Star,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(i32)]
@@ -157,241 +98,68 @@ pub struct CopperGolemEntity {
     pub weather_state: AtomicI32,
     pub state: AtomicI32,
     pub next_weathering_tick: AtomicI64,
-    opened_container: Mutex<Option<ChestContainer>>,
+    /// The chest this golem holds open, closed again when the golem stops using it or is removed.
+    opened_chest: Mutex<Option<(BlockPos, Arc<dyn Inventory>)>>,
     last_lightning_bolt_uuid: Mutex<Option<Uuid>>,
 }
-
-/// Vanilla `nextIntBetweenInclusive(504000, 552000)` weathering delay in ticks.
-const MIN_WEATHERING_TICKS: i64 = 504_000;
-const MAX_WEATHERING_TICKS: i64 = 552_000;
 
 impl CopperGolemEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
         let mob_entity = MobEntity::new(entity);
+        mob_entity.set_persistence_required();
+        let mut navigator = mob_entity
+            .navigator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        navigator.set_required_path_length(REQUIRED_PATH_LENGTH);
+        navigator.set_can_open_doors(true);
+        navigator.set_pathfinding_malus(PathType::DangerFire, 16.0);
+        navigator.set_pathfinding_malus(PathType::DangerOther, 16.0);
+        navigator.set_pathfinding_malus(PathType::DamageFire, -1.0);
+        drop(navigator);
+
         let golem = Self {
             mob_entity,
-            weather_state: AtomicI32::new(WeatherState::Unaffected.id()),
+            weather_state: AtomicI32::new(WeatherState::Unaffected as i32),
             state: AtomicI32::new(CopperGolemState::Idle.id()),
             next_weathering_tick: AtomicI64::new(UNSET_WEATHERING_TICK),
-            opened_container: Mutex::new(None),
+            opened_chest: Mutex::new(None),
             last_lightning_bolt_uuid: Mutex::new(None),
         };
         let mob_arc = Arc::new(golem);
-        {
-            let mut navigation = mob_arc
-                .mob_entity
-                .navigator
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            navigation.set_required_path_length(48.0);
-            navigation.set_can_open_doors(true);
-            navigation.set_pathfinding_malus(PathType::DangerFire, 16.0);
-            navigation.set_pathfinding_malus(PathType::DangerOther, 16.0);
-            navigation.set_pathfinding_malus(PathType::DamageFire, -1.0);
-        };
-        mob_arc
-            .mob_entity
-            .persistence_required
-            .store(true, Ordering::Relaxed);
-        let cooldown = mob_arc
+        let initial_cooldown = mob_arc
             .get_random()
             .random_range(SPAWN_COOLDOWN_MIN..SPAWN_COOLDOWN_MAX);
         mob_arc.mob_entity.with_brain(mob_arc.as_ref(), |brain| {
-            brain.set(types::TRANSPORT_ITEMS_COOLDOWN_TICKS, cooldown);
+            brain.set(types::TRANSPORT_ITEMS_COOLDOWN_TICKS, initial_cooldown);
         });
+
         mob_arc
     }
 
+    pub fn spawn(&self, weather_state: WeatherState) {
+        self.set_weather_state(weather_state);
+        self.play_spawn_sound();
+    }
+
     pub fn play_spawn_sound(&self) {
-        self.play_golem_sound(Sound::EntityCopperGolemSpawn);
-    }
-
-    fn play_golem_sound(&self, sound: Sound) {
-        if !self.get_entity().silent.load(Ordering::Relaxed) {
-            self.get_entity().play_sound(sound);
-        }
-    }
-
-    pub(crate) fn close_container(&self) {
-        if let Some(container) = self
-            .opened_container
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            container.stop_open();
-        }
-    }
-
-    pub(crate) fn on_container_interaction(
-        &self,
-        container: &ChestContainer,
-        state: CopperGolemState,
-        ticks: i32,
-    ) -> bool {
-        if ticks == TICK_TO_START_ON_REACHED_INTERACTION {
-            self.close_container();
-            if !container.try_start_open() {
-                return false;
-            }
-            *self
-                .opened_container
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(container.clone());
-            self.set_state(state);
-        }
-        if ticks == TICK_TO_PLAY_ON_REACHED_SOUND {
-            let sound = match state {
-                CopperGolemState::GettingItem => Some(Sound::EntityCopperGolemNoItemGet),
-                CopperGolemState::GettingNoItem => Some(Sound::EntityCopperGolemNoItemNoGet),
-                CopperGolemState::DroppingItem => Some(Sound::EntityCopperGolemItemDrop),
-                CopperGolemState::DroppingNoItem => Some(Sound::EntityCopperGolemItemNoDrop),
-                CopperGolemState::Idle => None,
-            };
-            if let Some(sound) = sound {
-                self.play_golem_sound(sound);
-            }
-        }
-        if ticks == crate::entity::ai::brain::behavior::transport_items_between_containers::TARGET_INTERACTION_TIME {
-            self.close_container();
-        }
-        true
-    }
-
-    fn update_weathering(&self) {
-        let next = self.next_weathering_tick.load(Ordering::Relaxed);
-        if next == IGNORE_WEATHERING_TICK {
-            return;
-        }
-        let entity = self.get_entity();
-        let world = entity.world.load();
-        let mut random = self.get_random();
-        if next == UNSET_WEATHERING_TICK {
-            self.next_weathering_tick.store(
-                world.get_world_age()
-                    + random.random_range(WEATHERING_TICK_FROM..=WEATHERING_TICK_TO),
-                Ordering::Relaxed,
-            );
-            return;
-        }
-        let state = self.get_weather_state();
-        if world.get_world_age() >= next && state != WeatherState::Oxidized {
-            let new_state = state.next();
-            self.set_weather_state(new_state);
-            self.next_weathering_tick.store(
-                if new_state == WeatherState::Oxidized {
-                    0
-                } else {
-                    next + random.random_range(WEATHERING_TICK_FROM..=WEATHERING_TICK_TO)
-                },
-                Ordering::Relaxed,
-            );
-        }
-        if state == WeatherState::Oxidized
-            && world.get_block_state(&entity.block_pos.load()).is_air()
-            && random.random::<f32>() <= TURN_TO_STATUE_CHANCE
-        {
-            self.turn_to_statue();
-        }
-    }
-
-    fn turn_to_statue(&self) {
-        let entity = self.get_entity();
-        let world = entity.world.load_full();
-        let pos = entity.block_pos.load();
-        let block = &Block::OXIDIZED_COPPER_GOLEM_STATUE;
-        let mut event =
-            crate::plugin::api::events::entity::entity_change_block::EntityChangeBlockEvent::new(
-                entity.entity_id,
-                pos,
-                format!("minecraft:{}", block.name),
-                world.clone(),
-            );
-        if let Some(server) = world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
-        }
-        if event.cancelled {
-            return;
-        }
-        let mut props = CopperGolemStatueLikeProperties::default(block);
-        props.facing = entity.get_horizontal_facing();
-        props.copper_golem_pose = CopperGolemPose::from_index(
-            self.get_random()
-                .random_range(0..CopperGolemPose::variant_count()),
-        );
-        world.set_block_state(&pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
-        if let Some(block_entity) = world.get_block_entity(&pos)
-            && let Some(statue) = block_entity
-                .as_any()
-                .downcast_ref::<CopperGolemStatueBlockEntity>()
-        {
-            statue.create_statue(self);
-            self.close_container();
-            self.drop_preserved_equipment();
-            if entity.is_leashed() {
-                entity.unleash();
-                if !entity.is_leashed() && world.level_info.load().game_rules.entity_drops {
-                    world.drop_stack(&pos, ItemStack::new(1, &Item::LEAD));
-                }
-            }
-            entity.remove();
-            self.play_golem_sound(Sound::EntityCopperGolemBecomeStatue);
-        }
-    }
-
-    fn drop_preserved_equipment(&self) {
-        let slots: Vec<_> = self
-            .mob_entity
-            .living_entity
-            .equipment_drop_chances
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(_, chance)| **chance > 1.0)
-            .map(|(slot, _)| slot.clone())
-            .collect();
-        for slot in slots {
-            let stack = self
-                .mob_entity
-                .set_item_slot(&slot, ItemStack::EMPTY.clone());
-            if !stack.is_empty() && self.can_drop_item(&stack) {
-                self.get_entity().spawn_at_location(stack);
-            }
-        }
-    }
-
-    fn can_drop_item(&self, stack: &ItemStack) -> bool {
-        let mut event =
-            crate::plugin::api::events::entity::entity_drop_item::EntityDropItemEvent::new(
-                self.get_entity().entity_id,
-                stack.item.registry_key.to_owned(),
-                stack.item_count,
-            );
-        let world = self.get_entity().world.load();
-        if let Some(server) = world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
-        }
-        !event.cancelled
-    }
-
-    fn next_weathering_delay(&self) -> i64 {
-        rand::RngExt::random_range(
-            &mut self.get_random(),
-            MIN_WEATHERING_TICKS..=MAX_WEATHERING_TICKS,
-        )
+        self.play_entity_sound(Sound::EntityCopperGolemSpawn, 1.0, 1.0);
     }
 
     #[must_use]
     pub fn get_weather_state(&self) -> WeatherState {
-        WeatherState::from_id(self.weather_state.load(Ordering::Relaxed))
+        usize::try_from(self.weather_state.load(Ordering::Relaxed))
+            .ok()
+            .and_then(WeatherState::from_ordinal)
+            .unwrap_or(WeatherState::Unaffected)
     }
 
     pub fn set_weather_state(&self, state: WeatherState) {
-        self.weather_state.store(state.id(), Ordering::Relaxed);
+        self.weather_state.store(state as i32, Ordering::Relaxed);
         let entity = self.get_entity();
         entity.set_synced_data(
             pumpkin_data::tracked_data::copper_golem::WEATHER_STATE,
-            VarInt(state.id()),
+            VarInt(state as i32),
         );
     }
 
@@ -409,6 +177,56 @@ impl CopperGolemEntity {
         );
     }
 
+    pub fn open_chest(&self, pos: BlockPos, container: Arc<dyn Inventory>) {
+        container.on_open();
+        let previous = self
+            .opened_chest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace((pos, container));
+        if let Some((_, previous)) = previous {
+            previous.on_close();
+        }
+    }
+
+    pub fn close_opened_chest(&self) {
+        let opened = self
+            .opened_chest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((_, container)) = opened {
+            container.on_close();
+        }
+    }
+
+    #[must_use]
+    pub fn has_container_open(&self, pos: &BlockPos) -> bool {
+        let Some(opened) = self
+            .opened_chest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(pos, _)| *pos)
+        else {
+            return false;
+        };
+        if opened == *pos {
+            return true;
+        }
+        let world = self.get_entity().world.load();
+        let (block, state_id) = world.get_block_and_state_id(&opened);
+        if block != &Block::CHEST
+            && block != &Block::TRAPPED_CHEST
+            && !block.has_tag(&tag::Block::MINECRAFT_COPPER_CHESTS)
+        {
+            return false;
+        }
+        let props = ChestLikeProperties::from_state_id(state_id);
+        props.r#type != ChestType::Single
+            && chests::connected_half(&world, block, &opened, props) == Some(*pos)
+    }
+
     #[must_use]
     pub fn step_sound(&self) -> Sound {
         match self.get_weather_state() {
@@ -417,34 +235,111 @@ impl CopperGolemEntity {
             WeatherState::Oxidized => Sound::EntityCopperGolemOxidizedStep,
         }
     }
+
+    fn update_weathering(&self) {
+        let next_tick = self.next_weathering_tick.load(Ordering::Relaxed);
+        if next_tick == IGNORE_WEATHERING_TICK {
+            return;
+        }
+        let entity = self.get_entity();
+        let world = entity.world.load();
+        let game_time = world.get_world_age();
+
+        if next_tick == UNSET_WEATHERING_TICK {
+            let delay = self
+                .get_random()
+                .random_range(WEATHERING_TICK_FROM..=WEATHERING_TICK_TO);
+            self.next_weathering_tick
+                .store(game_time + delay, Ordering::Relaxed);
+            return;
+        }
+
+        let weather_state = self.get_weather_state();
+        let is_fully_oxidized = weather_state == WeatherState::Oxidized;
+        if game_time >= next_tick && !is_fully_oxidized {
+            let new_state = weather_state.next().unwrap_or(weather_state);
+            self.set_weather_state(new_state);
+            let new_next = if new_state == WeatherState::Oxidized {
+                0
+            } else {
+                next_tick
+                    + self
+                        .get_random()
+                        .random_range(WEATHERING_TICK_FROM..=WEATHERING_TICK_TO)
+            };
+            self.next_weathering_tick.store(new_next, Ordering::Relaxed);
+        }
+
+        if is_fully_oxidized && self.can_turn_to_statue(&world) {
+            self.turn_to_statue(&world);
+        }
+    }
+
+    fn can_turn_to_statue(&self, world: &crate::world::World) -> bool {
+        let pos = self.get_entity().block_pos.load();
+        world.get_block_state(&pos).is_air()
+            && self.get_random().random::<f32>() <= TURN_TO_STATUE_CHANCE
+    }
+
+    fn turn_to_statue(&self, world: &Arc<crate::world::World>) {
+        let entity = self.get_entity();
+        let pos = entity.block_pos.load();
+        let pose_idx = self.get_random().random_range(0..STATUE_POSES.len());
+        let mut props =
+            CopperGolemStatueLikeProperties::default(&Block::OXIDIZED_COPPER_GOLEM_STATUE);
+        props.copper_golem_pose = STATUE_POSES[pose_idx];
+        props.facing = entity.get_horizontal_facing();
+
+        world.set_block_state(
+            &pos,
+            props.to_state_id(&Block::OXIDIZED_COPPER_GOLEM_STATUE),
+            BlockFlags::NOTIFY_ALL,
+        );
+
+        let statue_be = world
+            .get_block_entity(&pos)
+            .filter(|be| be.as_any().is::<CopperGolemStatueBlockEntity>())
+            .unwrap_or_else(|| {
+                let be = Arc::new(CopperGolemStatueBlockEntity::new(pos));
+                world.add_block_entity(be.clone());
+                be
+            });
+
+        if let Some(statue) = statue_be
+            .as_any()
+            .downcast_ref::<CopperGolemStatueBlockEntity>()
+        {
+            statue.set_custom_name(entity.custom_name.load().as_ref().clone());
+            self.mob_entity.drop_preserved_equipment();
+            if entity.is_leashed() {
+                if matches!(
+                    world.get_game_rule(&GameRule::EntityDrops),
+                    GameRuleValue::Bool(true)
+                ) {
+                    entity.drop_leash();
+                } else {
+                    entity.remove_leash();
+                }
+            }
+            self.play_entity_sound(Sound::EntityCopperGolemBecomeStatue, 1.0, 1.0);
+            entity.remove();
+        }
+    }
 }
 
 impl Shearable for CopperGolemEntity {
-    fn shear(&self, sound_category: SoundCategory, _tool: &ItemStack) -> bool {
-        // Taking the antenna and emptying the slot in one step keeps two shears from both dropping it.
+    fn shear(&self, category: SoundCategory, _tool: &ItemStack) -> bool {
         let antenna_item = self
             .mob_entity
             .set_item_slot(&EQUIPMENT_SLOT_ANTENNA, ItemStack::EMPTY.clone());
-        if antenna_item.is_empty() || !self.can_drop_item(&antenna_item) {
-            self.mob_entity
-                .set_item_slot(&EQUIPMENT_SLOT_ANTENNA, antenna_item);
+        if antenna_item.is_empty() {
             return false;
         }
-
         let entity = self.get_entity();
         let world = entity.world.load();
         let pos = entity.pos.load();
-        let drop_pos = pumpkin_util::math::vector3::Vector3::new(pos.x, pos.y + 1.5, pos.z);
-        let dropped = world.spawn_entity(Arc::new(crate::entity::item::ItemEntity::new(
-            Entity::new(world.clone(), drop_pos, &EntityType::ITEM),
-            antenna_item.clone(),
-        )));
-        if !dropped {
-            self.mob_entity
-                .set_item_slot(&EQUIPMENT_SLOT_ANTENNA, antenna_item);
-            return false;
-        }
-        world.play_sound(Sound::EntityCopperGolemShear, sound_category, &pos);
+        world.play_sound(Sound::EntityCopperGolemShear, category, &pos);
+        entity.spawn_at_location_with_offset(antenna_item, Vector3::new(0.0, 1.5, 0.0));
         true
     }
 
@@ -457,41 +352,6 @@ impl Shearable for CopperGolemEntity {
             .get(&EQUIPMENT_SLOT_ANTENNA)
             .item
             .has_tag(&tag::Item::MINECRAFT_SHEARABLE_FROM_COPPER_GOLEM)
-    }
-}
-
-impl CopperGolemEntity {
-    fn tick_weathering(&self) {
-        let entity = self.get_entity();
-        let world = entity.world.load();
-        let game_time = world.get_world_age();
-        let mut next_weathering_tick = self.next_weathering_tick.load(Ordering::Relaxed);
-        // -2 means waxed: vanilla skips weathering entirely.
-        if next_weathering_tick == -2 {
-            return;
-        }
-        if next_weathering_tick == -1 {
-            next_weathering_tick = game_time + self.next_weathering_delay();
-            self.next_weathering_tick
-                .store(next_weathering_tick, Ordering::Relaxed);
-        }
-        // Vanilla weathers only once the game time is strictly past the scheduled tick.
-        if game_time <= next_weathering_tick {
-            return;
-        }
-        let weather_state = self.get_weather_state();
-        if weather_state == WeatherState::Oxidized {
-            // Vanilla keeps nextWeatheringTick at 0 so the statue conversion can run.
-            return;
-        }
-        let next_state = weather_state.next();
-        self.set_weather_state(next_state);
-        let next = if next_state == WeatherState::Oxidized {
-            0
-        } else {
-            game_time + self.next_weathering_delay()
-        };
-        self.next_weathering_tick.store(next, Ordering::Relaxed);
     }
 }
 
@@ -514,6 +374,33 @@ impl CustomSound for CopperGolemEntity {
 }
 
 impl Mob for CopperGolemEntity {
+    fn on_removed(&self) {
+        self.close_opened_chest();
+    }
+
+    fn make_brain(&self, packed: &PackedMemories) -> Brain {
+        ai::make_brain(self, packed)
+    }
+
+    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
+        self.mob_entity.tick_brain(self);
+        self.mob_entity.with_brain(self, |brain| {
+            ai::update_activity(brain);
+        });
+    }
+
+    fn as_shearable(&self) -> Option<&dyn Shearable> {
+        Some(self)
+    }
+
+    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
+        false
+    }
+
+    fn get_ambient_sound_interval(&self) -> i32 {
+        ABSTRACT_GOLEM_AMBIENT_INTERVAL
+    }
+
     fn finalize_spawn(
         &self,
         world: &Arc<crate::world::World>,
@@ -523,93 +410,58 @@ impl Mob for CopperGolemEntity {
         self.play_spawn_sound();
         self.default_finalize_spawn(world, group_data)
     }
-    fn make_brain(&self, packed: &PackedMemories) -> Brain {
-        super::copper_golem_ai::make_brain(self, packed)
-    }
-
-    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
-        if self.mob_entity.living_entity.health.load() <= 0.0 {
-            return;
-        }
-        self.mob_entity.tick_brain(self);
-        self.mob_entity.with_brain(self, |brain| {
-            brain.set_active_activity_to_first_valid(&[Activity::Idle]);
-        });
-    }
-
-    fn on_removed(&self) {
-        self.close_container();
-    }
-
-    fn mob_tick(&self, _caller: &dyn EntityBase) {
-        if self.mob_entity.is_no_ai() || self.mob_entity.living_entity.health.load() <= 0.0 {
-            let world = self.get_entity().world.load_full();
-            self.mob_entity.with_brain(self, |brain| {
-                brain.stop_all(&world, self, world.get_world_age());
-            });
-            self.close_container();
-            self.set_state(CopperGolemState::Idle);
-        }
-        self.tick_weathering();
-    }
-
-    fn post_tick(&self) {
-        if self.mob_entity.living_entity.health.load() > 0.0 && self.get_entity().is_alive() {
-            self.update_weathering();
-        }
-    }
-
-    fn on_damage(&self, _damage_type: DamageType, _source: Option<&dyn EntityBase>) {
-        self.set_state(CopperGolemState::Idle);
-        if self.mob_entity.living_entity.health.load() <= 0.0 {
-            self.close_container();
-            self.drop_preserved_equipment();
-        }
-    }
 
     fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
         self.play_entity_sound(self.step_sound(), 1.0, 1.0);
     }
 
-    fn as_shearable(&self) -> Option<&dyn Shearable> {
-        Some(self)
-    }
-
-    fn as_custom_sound(&self) -> Option<&dyn crate::entity::custom_sound::CustomSound> {
+    fn as_custom_sound(&self) -> Option<&dyn CustomSound> {
         Some(self)
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
-        // Vanilla CopperGolem.addAdditionalSaveData writes next_weather_age (long)
         nbt.put_long(
-            NBT_KEY_NEXT_WEATHER_AGE,
+            "next_weather_age",
             self.next_weathering_tick.load(Ordering::Relaxed),
         );
         nbt.put_string(
-            NBT_KEY_WEATHER_STATE,
-            self.get_weather_state().name().to_owned(),
+            "weather_state",
+            self.get_weather_state().as_str().to_string(),
         );
     }
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        // Prefer the vanilla key; next_weathering_tick was written by older Pumpkin builds.
         self.next_weathering_tick.store(
-            nbt.get_long(NBT_KEY_NEXT_WEATHER_AGE)
-                .or_else(|| nbt.get_long("next_weathering_tick"))
+            nbt.get_long("next_weather_age")
                 .unwrap_or(UNSET_WEATHERING_TICK),
             Ordering::Relaxed,
         );
-        if let Some(state) = nbt.get_string(NBT_KEY_WEATHER_STATE) {
-            self.set_weather_state(WeatherState::from_name(state));
-        } else if let Some(state) = nbt.get_int(NBT_KEY_WEATHER_STATE) {
-            self.set_weather_state(WeatherState::from_id(state));
-        } else {
-            self.set_weather_state(WeatherState::Unaffected);
-        }
+        let state = nbt
+            .get_string("weather_state")
+            .and_then(WeatherState::from_name)
+            .or_else(|| {
+                nbt.get_int("weather_state")
+                    .and_then(|id| usize::try_from(id).ok())
+                    .and_then(WeatherState::from_ordinal)
+            })
+            .unwrap_or(WeatherState::Unaffected);
+        self.set_weather_state(state);
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
+    }
+
+    fn mob_tick(&self, _caller: &dyn EntityBase) {
+        self.update_weathering();
+    }
+
+    fn on_damage(
+        &self,
+        _damage_type: pumpkin_data::damage::DamageType,
+        _source: Option<&dyn EntityBase>,
+    ) {
+        self.set_state(CopperGolemState::Idle);
     }
 
     fn mob_on_lightning_strike(
@@ -620,27 +472,19 @@ impl Mob for CopperGolemEntity {
         self.mob_entity
             .living_entity
             .on_lightning_strike(caller, lightning);
-        let uuid = lightning.get_entity().entity_uuid;
-        let is_new_bolt = {
-            let mut last_uuid = self
-                .last_lightning_bolt_uuid
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if *last_uuid == Some(uuid) {
-                false
-            } else {
-                *last_uuid = Some(uuid);
-                true
-            }
-        };
-        if is_new_bolt {
-            // Vanilla CopperGolem.thunderHit steps weathering back one stage
-            // and re-rolls the timer; an unaffected golem is left untouched.
-            let weather = self.get_weather_state();
-            if weather != WeatherState::Unaffected {
+        let bolt_uuid = lightning.get_entity().entity_uuid;
+        let mut last = self
+            .last_lightning_bolt_uuid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last != Some(bolt_uuid) {
+            *last = Some(bolt_uuid);
+            drop(last);
+            let weather_state = self.get_weather_state();
+            if weather_state != WeatherState::Unaffected {
                 self.next_weathering_tick
                     .store(UNSET_WEATHERING_TICK, Ordering::Relaxed);
-                self.set_weather_state(weather.previous());
+                self.set_weather_state(weather_state.previous().unwrap_or(weather_state));
             }
         }
     }
@@ -649,7 +493,7 @@ impl Mob for CopperGolemEntity {
         let entity = self.get_entity();
         entity.set_synced_data(
             pumpkin_data::tracked_data::copper_golem::WEATHER_STATE,
-            VarInt(self.get_weather_state().id()),
+            VarInt(self.get_weather_state() as i32),
         );
         entity.set_synced_data(
             pumpkin_data::tracked_data::copper_golem::COPPER_GOLEM_STATE,
@@ -663,92 +507,74 @@ impl Mob for CopperGolemEntity {
         item_stack: &mut ItemStack,
         hand: Hand,
     ) -> Option<bool> {
-        if item_stack.item.id == Item::SHEARS.id && self.ready_for_shearing() {
-            return Some(shear_by_player_in_hand(self, player, item_stack, hand));
-        }
-        None
+        Some(self.interact_with_hand(player, item_stack, hand))
     }
+}
 
-    fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
-        let entity = self.get_entity();
-        let world = entity.world.load();
-        if item_stack.is_empty() && !self.mob_entity.living_entity.held_item(self).is_empty() {
-            if !self.can_drop_item(&self.mob_entity.living_entity.held_item(self)) {
-                return true;
-            }
-            let held = self
+impl CopperGolemEntity {
+    fn interact_with_hand(
+        &self,
+        player: &Arc<Player>,
+        item_stack: &mut ItemStack,
+        hand: Hand,
+    ) -> bool {
+        if item_stack.is_empty() {
+            let equipped = self
                 .mob_entity
                 .set_item_slot(&EquipmentSlot::MAIN_HAND, ItemStack::EMPTY.clone());
-            if !held.is_empty() {
-                let pos = entity.pos.load();
-                let target = player.get_entity().pos.load();
-                let direction = (target - pos).normalize();
-                let item = ItemEntity::new_with_velocity(
-                    Entity::new(
-                        world.clone(),
-                        Vector3::new(pos.x, entity.get_eye_y() - 0.3, pos.z),
-                        &EntityType::ITEM,
-                    ),
-                    held.clone(),
-                    direction.multiply(0.3, 0.3, 0.3),
-                    ItemEntity::DEFAULT_PICKUP_DELAY,
-                );
-                if !world.spawn_entity(Arc::new(item)) {
-                    self.mob_entity
-                        .set_item_slot(&EquipmentSlot::MAIN_HAND, held);
-                }
+            if !equipped.is_empty() {
+                utils::throw_item(self, equipped, player.position());
                 return true;
             }
         }
 
         if item_stack.item.id == Item::SHEARS.id && self.ready_for_shearing() {
-            return shear_by_player(self, player, item_stack);
+            return shear_by_player_in_hand(self, player, item_stack, hand);
         }
 
-        // Honeycomb waxing
+        let entity = self.get_entity();
+        let world = entity.world.load();
+        let block_pos = entity.block_pos.load();
+
         if item_stack.item.id == Item::HONEYCOMB.id
             && self.next_weathering_tick.load(Ordering::Relaxed) != IGNORE_WEATHERING_TICK
         {
+            world.sync_world_event(WorldEvent::ParticlesWaxOn, block_pos, 0);
+            world.play_sound(
+                Sound::ItemHoneycombWaxOn,
+                SoundCategory::Blocks,
+                &block_pos.to_f64(),
+            );
             self.next_weathering_tick
                 .store(IGNORE_WEATHERING_TICK, Ordering::Relaxed);
-            let pos = entity.pos.load();
-            world.sync_world_event(WorldEvent::ParticlesWaxOn, entity.block_pos.load(), 0);
-            world.play_sound(Sound::ItemHoneycombWaxOn, SoundCategory::Blocks, &pos);
-            item_stack.decrement_unless_creative(player.gamemode.load(), 1);
+            if player.gamemode.load() != GameMode::Creative {
+                item_stack.decrement(1);
+            }
             return true;
         }
+
         if item_stack.item.has_tag(&tag::Item::MINECRAFT_AXES) {
-            let current_next = self.next_weathering_tick.load(Ordering::Relaxed);
-            if current_next == IGNORE_WEATHERING_TICK {
+            if self.next_weathering_tick.load(Ordering::Relaxed) == IGNORE_WEATHERING_TICK {
+                self.play_entity_sound(Sound::ItemAxeScrape, 1.0, 1.0);
+                world.sync_world_event(WorldEvent::ParticlesWaxOff, block_pos, 0);
                 self.next_weathering_tick
                     .store(UNSET_WEATHERING_TICK, Ordering::Relaxed);
-                let pos = entity.pos.load();
-                world.play_sound(Sound::ItemAxeScrape, SoundCategory::Blocks, &pos);
-                world.sync_world_event(WorldEvent::ParticlesWaxOff, entity.block_pos.load(), 0);
-                let _ = player.damage_item_stack(item_stack, 1);
+                let _ = player.damage_held_stack(item_stack, 1, hand);
                 return true;
             }
 
             let weather_state = self.get_weather_state();
             if weather_state != WeatherState::Unaffected {
-                self.set_weather_state(weather_state.previous());
+                self.play_entity_sound(Sound::ItemAxeScrape, 1.0, 1.0);
+                world.sync_world_event(WorldEvent::ParticlesScrape, block_pos, 0);
                 self.next_weathering_tick
                     .store(UNSET_WEATHERING_TICK, Ordering::Relaxed);
-                let pos = entity.pos.load();
-                world.play_sound(Sound::ItemAxeScrape, SoundCategory::Blocks, &pos);
-                world.sync_world_event(WorldEvent::ParticlesScrape, entity.block_pos.load(), 0);
-                let _ = player.damage_item_stack(item_stack, 1);
+                self.set_weather_state(weather_state.previous().unwrap_or(weather_state));
+                let _ = player.damage_held_stack(item_stack, 1, hand);
                 return true;
             }
         }
 
-        self.mob_entity
-            .mob_interact(player, item_stack, self.can_be_leashed())
-    }
-}
-
-impl Drop for CopperGolemEntity {
-    fn drop(&mut self) {
-        self.close_container();
+        false
     }
 }

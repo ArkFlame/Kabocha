@@ -8,7 +8,6 @@ use crate::block::{
     OnStateReplacedArgs, PathComputationType, PlacedArgs,
 };
 use crate::world::World;
-use crate::world::game_event::is_occluded;
 use pumpkin_data::block_properties::{
     CalibratedSculkSensorLikeProperties, HorizontalFacing, SculkSensorLikeProperties,
     SculkSensorPhase,
@@ -18,7 +17,6 @@ use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
 
@@ -29,11 +27,6 @@ impl BlockMetadata for SculkSensorBlock {
         [BlockId::SCULK_SENSOR, BlockId::CALIBRATED_SCULK_SENSOR].into()
     }
 }
-
-/// Vanilla SculkSensorBlockEntity.VibrationUser.getListenerRadius.
-pub const LISTENER_RADIUS: i32 = 8;
-/// Vanilla CalibratedSculkSensorBlockEntity.VibrationUser.getListenerRadius.
-pub const CALIBRATED_LISTENER_RADIUS: i32 = 16;
 
 const fn horizontal_facing_to_dir(facing: HorizontalFacing) -> BlockDirection {
     match facing {
@@ -77,45 +70,8 @@ fn get_calibrated_sculk_sensor_input_strength(
     )
 }
 
-/// Vanilla SculkSensorBlock.getPower(float): the signal weakens with distance
-/// across the listener radius but never drops below 1.
-#[must_use]
-pub fn get_power(distance: f32, radius: i32) -> u8 {
-    let scaled = (15.0 * distance / radius as f32).floor() as i32;
-    15i32.saturating_sub(scaled).clamp(1, 15) as u8
-}
-
 impl SculkSensorBlock {
-    /// Vanilla VibrationSystem.Listener.handleGameEvent for a sculk sensor.
-    pub fn on_vibration(
-        world: &Arc<World>,
-        pos: &BlockPos,
-        event: GameEvent,
-        source_position: Vector3<f64>,
-    ) {
-        let (block, state) = world.get_block_and_state(pos);
-        if sculk_sensor_phase(block, state.id) != SculkSensorPhase::Inactive {
-            return;
-        }
-        if is_occluded(world, source_position, pos.to_centered_f64()) {
-            return;
-        }
-        let radius = if block.id == BlockId::CALIBRATED_SCULK_SENSOR {
-            CALIBRATED_LISTENER_RADIUS
-        } else {
-            LISTENER_RADIUS
-        };
-        let distance = (source_position - pos.to_centered_f64()).length() as f32;
-        Self::trigger(
-            world,
-            pos,
-            block,
-            event.vibration_frequency(),
-            get_power(distance, radius),
-        );
-    }
-
-    pub fn trigger(world: &Arc<World>, pos: &BlockPos, block: &Block, frequency: u8, power: u8) {
+    pub fn trigger(world: &Arc<World>, pos: &BlockPos, block: &Block, power: u8) {
         if block.id == BlockId::SCULK_SENSOR {
             let state = world.get_block_state(pos);
             let mut props = SculkSensorLikeProperties::from_state_id(state.id);
@@ -126,7 +82,7 @@ impl SculkSensorBlock {
                     *sensor_be
                         .last_vibration_frequency
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = i32::from(frequency);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = power as i32;
                 }
 
                 props.sculk_sensor_phase = SculkSensorPhase::Active;
@@ -153,7 +109,7 @@ impl SculkSensorBlock {
                 let calibrated_freq =
                     get_calibrated_sculk_sensor_input_strength(world, pos, props.facing);
 
-                if calibrated_freq > 0 && calibrated_freq != frequency {
+                if calibrated_freq > 0 && calibrated_freq != power {
                     return;
                 }
 
@@ -165,7 +121,7 @@ impl SculkSensorBlock {
                     *cal_be
                         .last_vibration_frequency
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = i32::from(frequency);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = power as i32;
                 }
 
                 props.sculk_sensor_phase = SculkSensorPhase::Active;
@@ -195,11 +151,11 @@ impl BlockBehaviour for SculkSensorBlock {
         if args.block.id == BlockId::CALIBRATED_SCULK_SENSOR {
             let mut props = CalibratedSculkSensorLikeProperties::default(args.block);
             props.facing = args.player.living_entity.entity.get_horizontal_facing();
-            props.waterlogged = args.replacing.is_water();
+            props.waterlogged = args.replacing.water_source();
             props.to_state_id(args.block)
         } else {
             let mut props = SculkSensorLikeProperties::default(args.block);
-            props.waterlogged = args.replacing.is_water();
+            props.waterlogged = args.replacing.water_source();
             props.to_state_id(args.block)
         }
     }
@@ -217,7 +173,7 @@ impl BlockBehaviour for SculkSensorBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -428,14 +384,6 @@ impl BlockBehaviour for SculkSensorBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sculk_sensor_power_falls_with_distance_and_never_reaches_zero() {
-        assert_eq!(get_power(0.0, LISTENER_RADIUS), 15);
-        assert_eq!(get_power(8.0, LISTENER_RADIUS), 1);
-        assert_eq!(get_power(100.0, LISTENER_RADIUS), 1);
-        assert!(get_power(4.0, LISTENER_RADIUS) > get_power(6.0, LISTENER_RADIUS));
-    }
 
     #[test]
     fn sculk_sensor_strong_power_only_directed_downwards() {

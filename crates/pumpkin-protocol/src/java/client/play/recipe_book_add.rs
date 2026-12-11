@@ -1,16 +1,13 @@
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::packet::clientbound::play::RECIPE_BOOK_ADD;
-use pumpkin_data::potion_brewing::BREWING_RECIPES;
 use pumpkin_data::recipes::{
-    CookingRecipeType, CraftingRecipeTypes, RECIPES_COOKING, RECIPES_CRAFTING,
-    RECIPES_SMITHING_TRANSFORM, RECIPES_SMITHING_TRIM, RECIPES_STONECUTTING, RecipeCategoryTypes,
+    CookingRecipeType, CraftingRecipeTypes, RECIPES_COOKING, RECIPES_CRAFTING, RecipeCategoryTypes,
     RecipeIngredientTypes, RecipeResultStruct,
 };
 use pumpkin_macros::java_packet;
 use pumpkin_util::version::JavaMinecraftVersion;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::{collections::HashMap, io::Write};
 
 use crate::codec::item_stack_seralizer::ItemStackTemplateSerializer;
@@ -27,23 +24,6 @@ const SLOT_DISPLAY_ANY_FUEL: u32 = 1;
 const SLOT_DISPLAY_ITEM: u32 = 4;
 const SLOT_DISPLAY_ITEM_STACK: u32 = 5;
 const SLOT_DISPLAY_COMPOSITE: u32 = 10;
-
-/// Slot display type ids of clients up to 1.21.11, indexed by the ids above. The newer types
-/// (potion, component, dyed) were added later and shifted the rest.
-const SLOT_DISPLAY_LEGACY_IDS: [u32; 11] = [0, 1, 0, 0, 2, 3, 4, 0, 5, 6, 7];
-
-fn write_slot_display_id(
-    write: &mut impl Write,
-    id: u32,
-    version: JavaMinecraftVersion,
-) -> Result<(), WritingError> {
-    let id = if version <= JavaMinecraftVersion::V_1_21_11 {
-        SLOT_DISPLAY_LEGACY_IDS[id as usize]
-    } else {
-        id
-    };
-    write.write_var_int(&VarInt(id as i32))
-}
 
 const ENTRY_FLAG_NOTIFICATION: u8 = 0x01;
 const ENTRY_FLAG_HIGHLIGHT: u8 = 0x02;
@@ -62,52 +42,6 @@ const CATEGORY_SMOKER_FOOD: i32 = 9;
 const CATEGORY_CAMPFIRE: i32 = 12;
 
 use crate::codec::recipe::DynamicRecipe;
-
-/// Number of recipe-book display ids assigned to the built-in recipes written first.
-///
-/// Mirrors the skip set in the `write_packet_data` method: special crafting and decorated-pot
-/// recipes have no recipe-book display.
-#[must_use]
-pub fn static_recipe_display_count() -> usize {
-    RECIPES_CRAFTING
-        .iter()
-        .filter(|r| {
-            !matches!(
-                r,
-                CraftingRecipeTypes::CraftingSpecial(_)
-                    | CraftingRecipeTypes::CraftingDecoratedPot { .. }
-            )
-        })
-        .count()
-        + RECIPES_COOKING.len()
-}
-
-/// Whether a dynamic recipe gets a recipe-book display entry, and therefore a display id.
-#[must_use]
-pub const fn dynamic_recipe_has_display(recipe: &DynamicRecipe) -> bool {
-    matches!(
-        recipe,
-        DynamicRecipe::Crafting(_) | DynamicRecipe::Cooking(_)
-    )
-}
-
-/// Maps dynamic recipes to the display ids the `write_packet_data` method assigns them, in
-/// order. `None` for recipes with no recipe-book display (smithing, stonecutting, brewing, special
-/// crafting).
-#[must_use]
-pub fn dynamic_recipe_display_ids(recipes: &[DynamicRecipe]) -> Vec<Option<i32>> {
-    let mut next = static_recipe_display_count() as i32;
-    recipes
-        .iter()
-        .map(|recipe| {
-            dynamic_recipe_has_display(recipe).then(|| {
-                let id = next;
-                next += 1;
-                id
-            })
-        })
-        .collect()
-}
 
 /// Clientbound packet that adds recipes to the client's recipe book.
 /// `replace = true` means the client replaces its current recipe list.
@@ -130,9 +64,9 @@ impl<'a> CRecipeBookAdd<'a> {
 fn write_item_slot_display(
     write: &mut impl Write,
     item: &Item,
-    version: JavaMinecraftVersion,
+    _version: JavaMinecraftVersion,
 ) -> Result<(), WritingError> {
-    write_slot_display_id(write, SLOT_DISPLAY_ITEM, version)?;
+    write.write_var_int(&VarInt(SLOT_DISPLAY_ITEM as i32))?;
     write.write_var_int(&VarInt(item.id as i32))?;
     Ok(())
 }
@@ -150,23 +84,23 @@ fn write_item_stack_slot_display(
     if stack.is_empty() {
         return write_empty_slot_display(write, version);
     }
-    write_slot_display_id(write, SLOT_DISPLAY_ITEM_STACK, version)?;
+    write.write_var_int(&VarInt(SLOT_DISPLAY_ITEM_STACK as i32))?;
     ItemStackTemplateSerializer::from(stack).write_with_version(write, &version)
 }
 
 fn write_empty_slot_display(
     write: &mut impl Write,
-    version: JavaMinecraftVersion,
+    _version: JavaMinecraftVersion,
 ) -> Result<(), WritingError> {
-    write_slot_display_id(write, SLOT_DISPLAY_EMPTY, version)?;
+    write.write_var_int(&VarInt(SLOT_DISPLAY_EMPTY as i32))?;
     Ok(())
 }
 
 fn write_any_fuel_slot_display(
     write: &mut impl Write,
-    version: JavaMinecraftVersion,
+    _version: JavaMinecraftVersion,
 ) -> Result<(), WritingError> {
-    write_slot_display_id(write, SLOT_DISPLAY_ANY_FUEL, version)?;
+    write.write_var_int(&VarInt(SLOT_DISPLAY_ANY_FUEL as i32))?;
     Ok(())
 }
 
@@ -218,7 +152,7 @@ fn write_ingredient_slot_display(
                 if items.len() == 1 {
                     write_item_slot_display(write, items[0], version)?;
                 } else {
-                    write_slot_display_id(write, SLOT_DISPLAY_COMPOSITE, version)?;
+                    write.write_var_int(&VarInt(SLOT_DISPLAY_COMPOSITE as i32))?;
                     write.write_var_int(&VarInt(items.len() as i32))?;
                     for item in &items {
                         write_item_slot_display(write, item, version)?;
@@ -241,7 +175,7 @@ fn write_ingredient_slot_display(
             } else if items.len() == 1 {
                 write_item_slot_display(write, items[0], version)?;
             } else {
-                write_slot_display_id(write, SLOT_DISPLAY_COMPOSITE, version)?;
+                write.write_var_int(&VarInt(SLOT_DISPLAY_COMPOSITE as i32))?;
                 write.write_var_int(&VarInt(items.len() as i32))?;
                 for item in &items {
                     write_item_slot_display(write, item, version)?;
@@ -563,13 +497,23 @@ impl ClientPacket for CRecipeBookAdd<'_> {
         let campfire = Item::from_registry_key("campfire")
             .ok_or_else(|| WritingError::Message("campfire item must exist".into()))?;
 
-        // Entry count: built-in display entries plus dynamic recipes that have a display.
+        // First pass - count and skip CraftingSpecial and CraftingDecoratedPot entries.
+        let crafting_count: usize = RECIPES_CRAFTING
+            .iter()
+            .filter(|r| {
+                !matches!(
+                    r,
+                    CraftingRecipeTypes::CraftingSpecial(_)
+                        | CraftingRecipeTypes::CraftingDecoratedPot { .. }
+                )
+            })
+            .count();
         let dynamic_count = self
             .dynamic_recipes
             .iter()
-            .filter(|r| dynamic_recipe_has_display(r))
+            .filter(|r| matches!(r, DynamicRecipe::Crafting(_) | DynamicRecipe::Cooking(_)))
             .count();
-        let total = static_recipe_display_count() + dynamic_count;
+        let total = crafting_count + RECIPES_COOKING.len() + dynamic_count;
 
         // Entry count (VarInt)
         write.write_var_int(&VarInt(total as i32))?;
@@ -661,10 +605,6 @@ impl ClientPacket for CRecipeBookAdd<'_> {
 
         // Write dynamic recipes
         for recipe in self.dynamic_recipes {
-            if !dynamic_recipe_has_display(recipe) {
-                // Non-crafting/cooking recipes are not displayed in the recipe book
-                continue;
-            }
             match recipe {
                 DynamicRecipe::Crafting(crafting) => {
                     let (group, flags) = match crafting {
@@ -744,8 +684,14 @@ impl ClientPacket for CRecipeBookAdd<'_> {
                         book_category,
                     )?;
                 }
-                // Other variants have no recipe-book display and were skipped above.
-                _ => continue,
+                DynamicRecipe::Brewing(_)
+                | DynamicRecipe::Stonecutting(_)
+                | DynamicRecipe::SmithingTransform(_)
+                | DynamicRecipe::SmithingTrim(_)
+                | DynamicRecipe::SpecialCrafting(_) => {
+                    // Non-crafting/cooking recipes are not displayed in the recipe book
+                    continue;
+                }
             }
             display_id += 1;
         }
@@ -788,7 +734,7 @@ fn write_dynamic_ingredient_slot_display(
                 if items.len() == 1 {
                     write_item_slot_display(write, items[0], version)?;
                 } else {
-                    write_slot_display_id(write, SLOT_DISPLAY_COMPOSITE, version)?;
+                    write.write_var_int(&VarInt(SLOT_DISPLAY_COMPOSITE as i32))?;
                     write.write_var_int(&VarInt(items.len() as i32))?;
                     for item in &items {
                         write_item_slot_display(write, item, version)?;
@@ -812,7 +758,7 @@ fn write_dynamic_ingredient_slot_display(
             } else if items.len() == 1 {
                 write_item_slot_display(write, items[0], version)?;
             } else {
-                write_slot_display_id(write, SLOT_DISPLAY_COMPOSITE, version)?;
+                write.write_var_int(&VarInt(SLOT_DISPLAY_COMPOSITE as i32))?;
                 write.write_var_int(&VarInt(items.len() as i32))?;
                 for item in &items {
                     write_item_slot_display(write, item, version)?;
@@ -1008,238 +954,6 @@ fn write_dynamic_cooking_entry(
     Ok(())
 }
 
-/// Adds the concrete item ids an ingredient accepts to `set`.
-///
-/// Mirrors vanilla `Ingredient#items` so the client can test membership in a `RecipePropertySet`.
-fn add_ingredient_items(
-    set: &mut BTreeSet<i32>,
-    ingredient: &RecipeIngredientTypes,
-    version: JavaMinecraftVersion,
-) {
-    match ingredient {
-        RecipeIngredientTypes::Simple(id) => {
-            if let Some(item) = Item::from_registry_key(id.strip_prefix("minecraft:").unwrap_or(id))
-            {
-                set.insert(item.id as i32);
-            }
-        }
-        RecipeIngredientTypes::OneOf(ids) => {
-            for id in *ids {
-                if let Some(item) =
-                    Item::from_registry_key(id.strip_prefix("minecraft:").unwrap_or(id))
-                {
-                    set.insert(item.id as i32);
-                }
-            }
-        }
-        RecipeIngredientTypes::Tagged(tag) => {
-            if let Some(items) = resolve_item_tag(tag, version) {
-                for item in items {
-                    set.insert(item.id as i32);
-                }
-            }
-        }
-    }
-}
-
-/// Adds the concrete item ids an owned ingredient accepts to `set`.
-fn add_owned_ingredient_items(
-    set: &mut BTreeSet<i32>,
-    ingredient: &crate::codec::recipe::OwnedRecipeIngredient,
-    version: JavaMinecraftVersion,
-) {
-    match ingredient {
-        crate::codec::recipe::OwnedRecipeIngredient::Simple(id) => {
-            if let Some(item) = Item::from_registry_key(id.strip_prefix("minecraft:").unwrap_or(id))
-            {
-                set.insert(item.id as i32);
-            }
-        }
-        crate::codec::recipe::OwnedRecipeIngredient::OneOf(ids) => {
-            for id in ids {
-                if let Some(item) =
-                    Item::from_registry_key(id.strip_prefix("minecraft:").unwrap_or(id))
-                {
-                    set.insert(item.id as i32);
-                }
-            }
-        }
-        crate::codec::recipe::OwnedRecipeIngredient::Tagged(tag) => {
-            if let Some(items) = resolve_item_tag(tag, version) {
-                for item in items {
-                    set.insert(item.id as i32);
-                }
-            }
-        }
-    }
-}
-
-/// Builds the nine vanilla `RecipeManager#RECIPE_PROPERTY_SETS`.
-///
-/// Each station's item set is derived from its recipe ingredients, as
-/// `RecipeManager#finalizeRecipeLoading` does over every loaded recipe, so datapack
-/// recipes extend the same sets the built-in ones fill.
-fn recipe_property_sets(
-    dynamic_recipes: &[DynamicRecipe],
-    version: JavaMinecraftVersion,
-) -> Vec<(&'static str, Vec<i32>)> {
-    let mut furnace = BTreeSet::new();
-    let mut blast_furnace = BTreeSet::new();
-    let mut smoker = BTreeSet::new();
-    let mut campfire = BTreeSet::new();
-    for recipe in RECIPES_COOKING {
-        match recipe {
-            CookingRecipeType::Smelting(r) => {
-                add_ingredient_items(&mut furnace, &r.ingredient, version);
-            }
-            CookingRecipeType::Blasting(r) => {
-                add_ingredient_items(&mut blast_furnace, &r.ingredient, version);
-            }
-            CookingRecipeType::Smoking(r) => {
-                add_ingredient_items(&mut smoker, &r.ingredient, version);
-            }
-            CookingRecipeType::CampfireCooking(r) => {
-                add_ingredient_items(&mut campfire, &r.ingredient, version);
-            }
-        }
-    }
-
-    let mut smithing_base = BTreeSet::new();
-    let mut smithing_template = BTreeSet::new();
-    let mut smithing_addition = BTreeSet::new();
-    let smithing = RECIPES_SMITHING_TRIM
-        .iter()
-        .map(|r| (&r.template, &r.base, &r.addition))
-        .chain(
-            RECIPES_SMITHING_TRANSFORM
-                .iter()
-                .map(|r| (&r.template, &r.base, &r.addition)),
-        );
-    for (template, base, addition) in smithing {
-        add_ingredient_items(&mut smithing_template, template, version);
-        add_ingredient_items(&mut smithing_base, base, version);
-        add_ingredient_items(&mut smithing_addition, addition, version);
-    }
-
-    let mut brewing_input = BTreeSet::new();
-    let mut brewing_reagent = BTreeSet::new();
-    for recipe in BREWING_RECIPES {
-        brewing_input.insert(recipe.from_item().id as i32);
-        brewing_reagent.insert(recipe.reagent().id as i32);
-    }
-
-    for recipe in dynamic_recipes {
-        match recipe {
-            DynamicRecipe::Cooking(crate::codec::recipe::OwnedCookingRecipeType::Smelting(r)) => {
-                add_owned_ingredient_items(&mut furnace, &r.ingredient, version);
-            }
-            DynamicRecipe::Cooking(crate::codec::recipe::OwnedCookingRecipeType::Blasting(r)) => {
-                add_owned_ingredient_items(&mut blast_furnace, &r.ingredient, version);
-            }
-            DynamicRecipe::Cooking(crate::codec::recipe::OwnedCookingRecipeType::Smoking(r)) => {
-                add_owned_ingredient_items(&mut smoker, &r.ingredient, version);
-            }
-            DynamicRecipe::Cooking(
-                crate::codec::recipe::OwnedCookingRecipeType::CampfireCooking(r),
-            ) => {
-                add_owned_ingredient_items(&mut campfire, &r.ingredient, version);
-            }
-            DynamicRecipe::SmithingTransform(r) => {
-                add_owned_ingredient_items(&mut smithing_template, &r.template, version);
-                add_owned_ingredient_items(&mut smithing_base, &r.base, version);
-                add_owned_ingredient_items(&mut smithing_addition, &r.addition, version);
-            }
-            DynamicRecipe::SmithingTrim(r) => {
-                add_owned_ingredient_items(&mut smithing_template, &r.template, version);
-                add_owned_ingredient_items(&mut smithing_base, &r.base, version);
-                add_owned_ingredient_items(&mut smithing_addition, &r.addition, version);
-            }
-            DynamicRecipe::Brewing(r) => {
-                add_owned_ingredient_items(&mut brewing_input, &r.input.ingredient, version);
-                add_owned_ingredient_items(&mut brewing_reagent, &r.reagent.ingredient, version);
-            }
-            DynamicRecipe::Crafting(_)
-            | DynamicRecipe::Stonecutting(_)
-            | DynamicRecipe::SpecialCrafting(_) => {}
-        }
-    }
-
-    [
-        ("minecraft:smithing_base", smithing_base),
-        ("minecraft:smithing_template", smithing_template),
-        ("minecraft:smithing_addition", smithing_addition),
-        ("minecraft:furnace_input", furnace),
-        ("minecraft:blast_furnace_input", blast_furnace),
-        ("minecraft:smoker_input", smoker),
-        ("minecraft:campfire_input", campfire),
-        ("minecraft:brewing_input", brewing_input),
-        ("minecraft:brewing_reagent", brewing_reagent),
-    ]
-    .into_iter()
-    .map(|(key, items)| (key, items.into_iter().collect()))
-    .collect()
-}
-
-/// Writes vanilla's `Map<ResourceKey<RecipePropertySet>, RecipePropertySet>` for `UPDATE_RECIPES`.
-///
-/// The map is a varint size followed by each resource location and its varint item-id list.
-/// Item sets are membership-tested by the client, so their order is irrelevant.
-fn write_recipe_property_sets(
-    write: &mut impl Write,
-    dynamic_recipes: &[DynamicRecipe],
-    version: JavaMinecraftVersion,
-) -> Result<(), WritingError> {
-    let sets = recipe_property_sets(dynamic_recipes, version);
-    write.write_var_int(&VarInt(sets.len() as i32))?;
-    for (key, items) in sets {
-        write.write_string(key)?;
-        write.write_var_int(&VarInt(items.len() as i32))?;
-        for item in items {
-            write.write_var_int(&VarInt(item))?;
-        }
-    }
-    Ok(())
-}
-
-/// Builds the `UPDATE_RECIPES` payload: the item property sets followed by the stonecutter list.
-///
-/// Entry order in the stonecutter list must match `StonecutterScreenHandler::get_available_recipes`,
-/// since the client sends the chosen option as an index into its filtered list.
-pub fn stonecutter_update_recipes_data(
-    dynamic_recipes: &[DynamicRecipe],
-    version: JavaMinecraftVersion,
-) -> Result<Vec<u8>, WritingError> {
-    let mut write = Vec::new();
-    write_recipe_property_sets(&mut write, dynamic_recipes, version)?;
-    let dynamic: Vec<_> = dynamic_recipes
-        .iter()
-        .filter_map(|r| match r {
-            // A tag the server cannot resolve never matches on the server, so listing it would
-            // shift the option indices the client sends back.
-            DynamicRecipe::Stonecutting(r)
-                if !matches!(
-                    &r.ingredient,
-                    crate::codec::recipe::OwnedRecipeIngredient::Tagged(tag)
-                        if resolve_item_tag(tag, version).is_none()
-                ) =>
-            {
-                Some(r)
-            }
-            _ => None,
-        })
-        .collect();
-    write.write_var_int(&VarInt((RECIPES_STONECUTTING.len() + dynamic.len()) as i32))?;
-    for r in RECIPES_STONECUTTING {
-        write_ingredient_holderset(&mut write, &r.ingredient, version)?;
-        write_result_slot_display(&mut write, &r.result, version)?;
-    }
-    for r in dynamic {
-        write_dynamic_ingredient_holderset(&mut write, &r.ingredient, version)?;
-        write_dynamic_result_slot_display(&mut write, &r.result, version)?;
-    }
-    Ok(write)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1259,221 +973,10 @@ mod tests {
     }
 
     #[test]
-    fn slot_display_types_follow_the_client_version() {
-        let result = RecipeResultStruct {
-            id: "minecraft:stone",
-            count: 2,
-            components: &[],
-        };
-        // item_stack is 3 for 1.21.2 and 5 for 26.3
-        for (version, id) in [
-            (JavaMinecraftVersion::V_1_21_2, 3),
-            (JavaMinecraftVersion::V_26_3, 5),
-        ] {
-            let mut bytes = Vec::new();
-            write_result_slot_display(&mut bytes, &result, version).unwrap();
-            assert_eq!(bytes[0], id);
-        }
-    }
-
-    #[test]
     fn vanilla_recipes_serialize_for_every_recipe_book_version() {
         let packet = CRecipeBookAdd::new(true, &[]);
         for version in [JavaMinecraftVersion::V_1_21_2, JavaMinecraftVersion::V_26_3] {
             packet.write_packet_data(Vec::new(), &version).unwrap();
-        }
-    }
-
-    #[test]
-    fn stonecutter_recipes_list_dynamic_entries_after_vanilla_ones_in_order() {
-        use crate::codec::recipe::{
-            OwnedRecipeIngredient, OwnedRecipeResult, OwnedStonecutterRecipe,
-        };
-
-        let recipe = |ingredient: &str, result: &str, count: u8| {
-            DynamicRecipe::Stonecutting(OwnedStonecutterRecipe {
-                recipe_id: format!("test:{result}"),
-                group: None,
-                ingredient: OwnedRecipeIngredient::Simple(ingredient.to_string()),
-                result: OwnedRecipeResult {
-                    item_id: result.to_string(),
-                    count,
-                },
-            })
-        };
-        let recipes = [
-            recipe("minecraft:stone", "minecraft:dirt", 2),
-            recipe("dirt", "minecraft:stone", 3),
-        ];
-        let var = |value: i32| {
-            let mut bytes = Vec::new();
-            VarInt(value).encode(&mut bytes).unwrap();
-            bytes
-        };
-        // ingredient: a single item id (set size + 1 = 2), result: item stack display with
-        // item id, count and no component changes
-        let entry = |ingredient: &Item, result: &Item, count: i32| {
-            [
-                var(2),
-                var(ingredient.id as i32),
-                var(5),
-                var(result.id as i32),
-                var(count),
-                var(0),
-                var(0),
-            ]
-            .concat()
-        };
-        let expected = [
-            entry(&Item::STONE, &Item::DIRT, 2),
-            entry(&Item::DIRT, &Item::STONE, 3),
-        ]
-        .concat();
-
-        let version = JavaMinecraftVersion::V_26_3;
-        let data = stonecutter_update_recipes_data(&recipes, version).unwrap();
-        let vanilla = stonecutter_update_recipes_data(&[], version).unwrap();
-        let mut count_prefix = Vec::new();
-        write_recipe_property_sets(&mut count_prefix, &[], version).unwrap();
-        count_prefix.extend(var(RECIPES_STONECUTTING.len() as i32 + 2));
-        assert!(data.starts_with(&count_prefix));
-        assert!(data.ends_with(&expected));
-        assert_eq!(
-            data.len() - expected.len(),
-            vanilla.len(),
-            "the vanilla entries are written unchanged before the dynamic ones"
-        );
-    }
-
-    #[test]
-    fn stonecutter_recipes_skip_tags_the_server_cannot_resolve() {
-        use crate::codec::recipe::{
-            OwnedRecipeIngredient, OwnedRecipeResult, OwnedStonecutterRecipe,
-        };
-
-        let unknown_tag = DynamicRecipe::Stonecutting(OwnedStonecutterRecipe {
-            recipe_id: "test:unknown_tag".to_string(),
-            group: None,
-            ingredient: OwnedRecipeIngredient::Tagged("test:does_not_exist".to_string()),
-            result: OwnedRecipeResult {
-                item_id: "minecraft:stone".to_string(),
-                count: 1,
-            },
-        });
-        for version in [JavaMinecraftVersion::V_1_21_2, JavaMinecraftVersion::V_26_3] {
-            assert_eq!(
-                stonecutter_update_recipes_data(std::slice::from_ref(&unknown_tag), version)
-                    .unwrap(),
-                stonecutter_update_recipes_data(&[], version).unwrap(),
-            );
-        }
-    }
-
-    #[test]
-    fn dynamic_display_ids_skip_non_displayed_recipes() {
-        use crate::codec::recipe::{
-            OwnedCraftingRecipe, OwnedRecipeIngredient, OwnedRecipeResult, OwnedStonecutterRecipe,
-        };
-
-        let crafting = |id: &str| {
-            DynamicRecipe::Crafting(OwnedCraftingRecipe::Shapeless {
-                recipe_id: Some(id.to_string()),
-                category: RecipeCategoryTypes::Misc,
-                group: None,
-                ingredients: vec![OwnedRecipeIngredient::Simple("minecraft:stone".to_string())],
-                result: OwnedRecipeResult {
-                    item_id: "minecraft:dirt".to_string(),
-                    count: 1,
-                },
-            })
-        };
-        let stonecutting = DynamicRecipe::Stonecutting(OwnedStonecutterRecipe {
-            recipe_id: "test:stone".to_string(),
-            group: None,
-            ingredient: OwnedRecipeIngredient::Simple("minecraft:stone".to_string()),
-            result: OwnedRecipeResult {
-                item_id: "minecraft:dirt".to_string(),
-                count: 1,
-            },
-        });
-
-        let offset = static_recipe_display_count() as i32;
-        let recipes = [crafting("test:a"), stonecutting, crafting("test:b")];
-        assert_eq!(
-            dynamic_recipe_display_ids(&recipes),
-            vec![Some(offset), None, Some(offset + 1)]
-        );
-    }
-
-    #[test]
-    fn update_recipes_includes_vanilla_property_sets() {
-        let version = JavaMinecraftVersion::V_26_3;
-        let data = stonecutter_update_recipes_data(&[], version).unwrap();
-        for key in [
-            "minecraft:smithing_base",
-            "minecraft:smithing_template",
-            "minecraft:smithing_addition",
-            "minecraft:furnace_input",
-            "minecraft:blast_furnace_input",
-            "minecraft:smoker_input",
-            "minecraft:campfire_input",
-            "minecraft:brewing_input",
-            "minecraft:brewing_reagent",
-        ] {
-            assert!(
-                data.windows(key.len()).any(|w| w == key.as_bytes()),
-                "missing property set {key}"
-            );
-        }
-    }
-
-    #[test]
-    fn property_sets_include_datapack_cooking_and_smithing_recipes() {
-        use crate::codec::recipe::{
-            DynamicRecipe, OwnedCookingRecipe, OwnedCookingRecipeType, OwnedRecipeIngredient,
-            OwnedRecipeResult, OwnedSmithingTransformRecipe,
-        };
-
-        let version = JavaMinecraftVersion::V_26_3;
-        let cooking =
-            DynamicRecipe::Cooking(OwnedCookingRecipeType::Smelting(OwnedCookingRecipe {
-                recipe_id: "test:smelt_cobblestone".to_string(),
-                category: RecipeCategoryTypes::Misc,
-                group: None,
-                ingredient: OwnedRecipeIngredient::Simple("minecraft:bedrock".to_string()),
-                cooking_time: 200,
-                experience: 0.1,
-                result: OwnedRecipeResult {
-                    item_id: "minecraft:stone".to_string(),
-                    count: 1,
-                },
-            }));
-        let smithing = DynamicRecipe::SmithingTransform(OwnedSmithingTransformRecipe {
-            recipe_id: "test:smithing".to_string(),
-            template: OwnedRecipeIngredient::Simple("minecraft:bedrock".to_string()),
-            base: OwnedRecipeIngredient::Simple("minecraft:bedrock".to_string()),
-            addition: OwnedRecipeIngredient::Simple("minecraft:bedrock".to_string()),
-            result: OwnedRecipeResult {
-                item_id: "minecraft:stone".to_string(),
-                count: 1,
-            },
-        });
-
-        let sets = recipe_property_sets(&[cooking, smithing], version);
-        let has_item = |key: &str, item: &Item| {
-            sets.iter()
-                .find(|(name, _)| *name == key)
-                .is_some_and(|(_, items)| items.contains(&(item.id as i32)))
-        };
-
-        // Bedrock appears in no built-in recipe, so only the datapack entries can add it.
-        for key in [
-            "minecraft:furnace_input",
-            "minecraft:smithing_template",
-            "minecraft:smithing_base",
-            "minecraft:smithing_addition",
-        ] {
-            assert!(has_item(key, &Item::BEDROCK), "missing {key}");
         }
     }
 }

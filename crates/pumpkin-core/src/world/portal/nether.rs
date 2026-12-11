@@ -6,33 +6,15 @@ use pumpkin_data::{
     tag::Taggable,
 };
 use pumpkin_util::math::{
-    boundingbox::{BoundingBox, EntityDimensions},
-    position::BlockPos,
-    vector2::Vector2,
-    vector3::Vector3,
+    boundingbox::EntityDimensions, position::BlockPos, vector2::Vector2, vector3::Vector3,
 };
-use pumpkin_world::{
-    chunk::ChunkHeightmapType,
-    world::{BlockFlags, fluid_state_from_block_state},
-};
+use pumpkin_world::{chunk::ChunkHeightmapType, world::BlockFlags};
 use std::sync::Arc;
 
-use crate::entity::EntityBase;
 use crate::world::World;
 
 const SEARCH_RADIUS_NETHER: i32 = 16;
 const SEARCH_RADIUS_OVERWORLD: i32 = 128;
-// PortalForcer.createPortal searches a 16 block radius around the target.
-const SEARCH_RADIUS_CREATE_PORTAL: i32 = 16;
-
-/// The allowed exit-centre box from vanilla `PortalShape.findCollisionFreePosition`.
-fn allowed_centers(center: Vector3<f64>, dimensions: &EntityDimensions) -> BoundingBox {
-    let width = f64::from(dimensions.width);
-    // AABB.ofSize(center, width, 0, width).expandTowards(0, 1, 0).inflate(1e-6)
-    BoundingBox::of_size(center, width, 0.0, width)
-        .expand_towards(0.0, 1.0, 0.0)
-        .expand_all(1.0e-6)
-}
 
 #[derive(Debug, Clone)]
 pub struct PortalSearchResult {
@@ -63,14 +45,21 @@ impl PortalSearchResult {
         current_yaw: f32,
         source_axis: Option<HorizontalAxis>,
     ) -> f32 {
-        // Vanilla NetherPortalBlock.getDimensionTransitionFromExit defaults a
-        // missing source axis to X and adds a fixed 90 degree relative rotation
-        // whenever the source and exit portal axes differ.
-        let src_axis = source_axis.unwrap_or(HorizontalAxis::X);
+        let Some(src_axis) = source_axis else {
+            return current_yaw;
+        };
+
         if src_axis == self.axis {
             return current_yaw;
         }
-        current_yaw + 90.0
+
+        // Axis changed, rotate yaw by 90 degrees
+        // X axis portal faces East/West, Z axis portal faces North/South
+        match (src_axis, self.axis) {
+            (HorizontalAxis::X, HorizontalAxis::Z) => current_yaw + 90.0,
+            (HorizontalAxis::Z, HorizontalAxis::X) => current_yaw - 90.0,
+            _ => current_yaw,
+        }
     }
 
     #[must_use]
@@ -105,12 +94,13 @@ impl PortalSearchResult {
             0.0
         };
 
-        // Vanilla PortalShape.getRelativePosition passes this offset through
-        // unclamped; blocked exits are handled by findCollisionFreePosition.
         let perp_offset = match self.axis {
             HorizontalAxis::X => entity_pos.z - (f64::from(lower.z) + 0.5),
             HorizontalAxis::Z => entity_pos.x - (f64::from(lower.x) + 0.5),
         };
+        // Clamp perpendicular offset to keep exit position within portal bounds
+        // (prevents spawning inside solid blocks next to the portal)
+        let perp_offset = perp_offset.clamp(-0.5, 0.5);
 
         Vector3::new(axis_progress, y_progress, perp_offset)
     }
@@ -156,30 +146,75 @@ impl PortalSearchResult {
     pub fn find_open_position(
         &self,
         world: &Arc<World>,
-        source: &dyn EntityBase,
-        bottom_center: Vector3<f64>,
+        fallback: Vector3<f64>,
         dimensions: &EntityDimensions,
     ) -> Vector3<f64> {
-        // Vanilla PortalShape.findCollisionFreePosition leaves oversized
-        // entities at the raw exit position and otherwise returns the closest
-        // collision-free centre inside a small box above the feet.
         if dimensions.width > 4.0 || dimensions.height > 4.0 {
-            return bottom_center;
+            return fallback;
         }
 
-        let width = f64::from(dimensions.width);
-        let height = f64::from(dimensions.height);
-        let half_height = height / 2.0;
-        let center = bottom_center.add_raw(0.0, half_height, 0.0);
+        let half_height = f64::from(dimensions.height) / 2.0;
+        let check_pos = Vector3::new(fallback.x, fallback.y + half_height, fallback.z);
 
-        world
-            .find_free_position(
-                source,
-                &allowed_centers(center, dimensions),
-                center,
-                Vector3::new(width, height, width),
-            )
-            .map_or(bottom_center, |free| free.add_raw(0.0, -half_height, 0.0))
+        if Self::is_position_clear(world, check_pos, dimensions) {
+            return fallback;
+        }
+
+        let search_radius = 1.0;
+        let step = 0.5;
+
+        let mut best_pos = fallback;
+        let mut best_dist = f64::MAX;
+
+        let mut dx = -search_radius;
+        while dx <= search_radius {
+            let mut dz = -search_radius;
+            while dz <= search_radius {
+                let test_pos = Vector3::new(check_pos.x + dx, check_pos.y, check_pos.z + dz);
+                if Self::is_position_clear(world, test_pos, dimensions) {
+                    let dist = dx * dx + dz * dz;
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_pos = Vector3::new(test_pos.x, fallback.y, test_pos.z);
+                    }
+                }
+                dz += step;
+            }
+            dx += step;
+        }
+
+        best_pos
+    }
+
+    fn is_position_clear(
+        world: &Arc<World>,
+        center: Vector3<f64>,
+        dimensions: &EntityDimensions,
+    ) -> bool {
+        let half_width = f64::from(dimensions.width) / 2.0;
+        let height = f64::from(dimensions.height);
+
+        // Calculate the bounding box in block coordinates
+        let min_x = (center.x - half_width).floor() as i32;
+        let max_x = (center.x + half_width).floor() as i32;
+        let min_y = (center.y - height / 2.0).floor() as i32;
+        let max_y = (center.y + height / 2.0).floor() as i32;
+        let min_z = (center.z - half_width).floor() as i32;
+        let max_z = (center.z + half_width).floor() as i32;
+
+        // Check ALL blocks that overlap with the entity bounding box
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                for z in min_z..=max_z {
+                    let block_pos = BlockPos(Vector3::new(x, y, z));
+                    let state = world.get_block_state(&block_pos);
+                    if state.is_solid_block() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -197,6 +232,7 @@ impl NetherPortal {
     const MAX_WIDTH: u32 = 21;
     const MAX_HEIGHT: u32 = 21;
     const MIN_HEIGHT: u32 = 3;
+    const FRAME_BLOCK: Block = Block::OBSIDIAN;
 
     #[must_use]
     pub const fn is_valid(&self) -> bool {
@@ -352,12 +388,13 @@ impl NetherPortal {
             lower_corner = original_lower_corner.offset_dir(negative_dir.to_offset(), i as i32);
             let (block, block_state) = world.get_block_and_state(&lower_corner);
             if !Self::valid_state_inside_portal(block, block_state, axis) {
-                if !Self::is_frame(block) {
+                if &Self::FRAME_BLOCK != block {
                     break;
                 }
                 return i;
             }
-            if !Self::is_frame(world.get_block(&lower_corner.down())) {
+            let block = world.get_block(&lower_corner.down());
+            if &Self::FRAME_BLOCK != block {
                 break;
             }
         }
@@ -400,14 +437,14 @@ impl NetherPortal {
             let mut pos = lower_corner
                 .offset_dir(BlockDirection::Up.to_offset(), i)
                 .offset_dir(negative_dir.to_offset(), -1);
-            if !Self::is_frame(world.get_block(&pos)) {
+            if world.get_block(&pos) != &Self::FRAME_BLOCK {
                 return i as u32;
             }
 
             pos = lower_corner
                 .offset_dir(BlockDirection::Up.to_offset(), i)
                 .offset_dir(negative_dir.to_offset(), width as i32);
-            if !Self::is_frame(world.get_block(&pos)) {
+            if world.get_block(&pos) != &Self::FRAME_BLOCK {
                 return i as u32;
             }
 
@@ -424,7 +461,7 @@ impl NetherPortal {
                 }
             }
         }
-        Self::MAX_HEIGHT
+        21
     }
 
     fn is_horizontal_frame_valid(
@@ -439,37 +476,20 @@ impl NetherPortal {
             pos = lower_corner
                 .offset_dir(BlockDirection::Up.to_offset(), height as i32)
                 .offset_dir(dir.to_offset(), i as i32);
-            if !Self::is_frame(world.get_block(&pos)) {
+            if &Self::FRAME_BLOCK != world.get_block(&pos) {
                 return false;
             }
         }
         true
     }
 
-    /// Vanilla `PortalShape.FRAME` tests the `minecraft:nether_portal_frame`
-    /// tag, so a datapack can swap the frame block.
-    fn is_frame(block: &Block) -> bool {
-        block.has_tag(&tag::Block::MINECRAFT_NETHER_PORTAL_FRAME)
-    }
-
-    /// Vanilla `BlockStateBase#isSolid` (`legacySolid`): the merged collision
-    /// shape is either at least 0.729 average side or a full block tall, so
-    /// slabs and snow layers count while carpets and torches do not.
-    fn is_legacy_solid(state: &BlockState) -> bool {
-        let mut shapes = state.get_block_collision_shapes();
-        let Some(first) = shapes.next() else {
-            return false;
-        };
-        let bounds = shapes.fold(first, |acc, shape| acc.minmax(&shape));
-        bounds.get_average_side_length() >= 0.729_166_666_666_666_6
-            || bounds.max.y - bounds.min.y >= 1.0
-    }
-
-    fn valid_state_inside_portal(block: &Block, state: &BlockState, _axis: HorizontalAxis) -> bool {
-        // Vanilla PortalShape.isEmpty counts any nether portal state, regardless of axis.
-        block == &Block::NETHER_PORTAL
-            || state.is_air()
-            || block.has_tag(&tag::Block::MINECRAFT_FIRE)
+    fn valid_state_inside_portal(block: &Block, state: &BlockState, axis: HorizontalAxis) -> bool {
+        if block == &Block::NETHER_PORTAL {
+            let props = NetherPortalLikeProperties::from_state_id(state.id);
+            props.axis == axis
+        } else {
+            state.is_air() || block.has_tag(&tag::Block::MINECRAFT_FIRE)
+        }
     }
 
     pub async fn search_for_portal(
@@ -605,8 +625,8 @@ impl NetherPortal {
         let mut ideal_pos: Option<(BlockPos, HorizontalAxis, f64)> = None;
         let mut acceptable_pos: Option<(BlockPos, HorizontalAxis, f64)> = None;
 
-        for offset_x in -SEARCH_RADIUS_CREATE_PORTAL..=SEARCH_RADIUS_CREATE_PORTAL {
-            for offset_z in -SEARCH_RADIUS_CREATE_PORTAL..=SEARCH_RADIUS_CREATE_PORTAL {
+        for offset_x in -32..=32 {
+            for offset_z in -32..=32 {
                 let check_x = target_pos.0.x + offset_x;
                 let check_z = target_pos.0.z + offset_z;
 
@@ -620,15 +640,12 @@ impl NetherPortal {
                     continue;
                 }
 
-                // Vanilla `PortalForcer#createPortal` starts at the exclusive
-                // `Level#getHeight(MOTION_BLOCKING, ...)` value; Kabocha's heightmap
-                // stores the top solid block y, so start one higher (#4657).
-                let surface_y = world.get_heightmap_height(
+                let heightmap_y = world.get_heightmap_height(
                     ChunkHeightmapType::MotionBlocking,
                     check_x,
                     check_z,
                 );
-                let start_y = Self::create_portal_start_y(surface_y, top_y_limit);
+                let start_y = heightmap_y.min(top_y_limit);
 
                 let mut y = start_y;
                 while y >= min_y {
@@ -636,13 +653,18 @@ impl NetherPortal {
                     let state = world.get_block_state(&pos);
 
                     if Self::is_valid_portal_air(state) {
-                        let (bottom_y, placeable) =
-                            Self::air_run_bottom(y, min_y, top_y_limit, |below_y| {
-                                Self::is_valid_portal_air(world.get_block_state(&BlockPos(
-                                    Vector3::new(check_x, below_y, check_z),
-                                )))
-                            });
-                        if placeable {
+                        let mut bottom_y = y;
+                        while bottom_y > min_y {
+                            let below = BlockPos(Vector3::new(check_x, bottom_y - 1, check_z));
+                            let below_state = world.get_block_state(&below);
+                            if !Self::is_valid_portal_air(below_state) {
+                                break;
+                            }
+                            bottom_y -= 1;
+                        }
+
+                        let air_height = y - bottom_y;
+                        if air_height >= 3 && bottom_y + 4 <= top_y_limit {
                             let floor_pos = BlockPos(Vector3::new(check_x, bottom_y, check_z));
 
                             for check_axis in [HorizontalAxis::X, HorizontalAxis::Z] {
@@ -686,9 +708,8 @@ impl NetherPortal {
             return Some((pos, result_axis, false));
         }
 
-        // Vanilla: clamp between max(minY + 1, 70) and topYLimit - 9, and return
-        // no destination when the dimension leaves no room for a portal there.
-        let fallback_y = Self::fallback_y(target_pos.0.y, min_y, top_y_limit)?;
+        // Vanilla: clamp between max(bottomY, 70) and topYLimit - 9
+        let fallback_y = target_pos.0.y.clamp(min_y.max(70), top_y_limit - 9);
         let fallback_pos = BlockPos(Vector3::new(
             target_pos.0.x - direction.to_offset().x,
             fallback_y,
@@ -702,57 +723,8 @@ impl NetherPortal {
         ))
     }
 
-    /// Clamps a fallback portal y into the vanilla-safe band
-    /// `max(min_y + 1, 70)..=top_y_limit - 9`, or `None` when the band is empty.
-    /// Vanilla `PortalForcer#createPortal` returns `Optional.empty()` in that case
-    /// (custom datapack dimensions with a small logical height).
-    fn fallback_y(target_y: i32, min_y: i32, top_y_limit: i32) -> Option<i32> {
-        let lower = (min_y + 1).max(70);
-        let upper = top_y_limit - 9;
-        if lower > upper {
-            return None;
-        }
-        Some(target_y.clamp(lower, upper))
-    }
-
-    /// First y of the vanilla `PortalForcer#createPortal` column scan.
-    ///
-    /// `Level#getHeight(MOTION_BLOCKING, ...)` is exclusive (the first air above
-    /// the top solid block), while Kabocha's heightmap stores the solid block y,
-    /// so the scan must start one block higher.
-    const fn create_portal_start_y(inclusive_surface_y: i32, top_y_limit: i32) -> i32 {
-        if inclusive_surface_y + 1 < top_y_limit {
-            inclusive_surface_y + 1
-        } else {
-            top_y_limit
-        }
-    }
-
-    /// Mirrors the per-column downward scan of vanilla `PortalForcer#createPortal`.
-    ///
-    /// Returns the bottom of the contiguous replaceable run starting at `start_y`
-    /// and whether that run can host a portal base. Vanilla skips two- and
-    /// three-block gaps (`deltaY == 1 || deltaY == 2`) but accepts a single
-    /// block (`deltaY <= 0`, the normal surface case) and four or more.
-    fn air_run_bottom(
-        start_y: i32,
-        min_y: i32,
-        top_y_limit: i32,
-        is_free: impl Fn(i32) -> bool,
-    ) -> (i32, bool) {
-        let mut bottom_y = start_y;
-        while bottom_y > min_y && is_free(bottom_y - 1) {
-            bottom_y -= 1;
-        }
-        let air_height = start_y - bottom_y;
-        let placeable = (air_height <= 0 || air_height >= 3) && bottom_y + 4 <= top_y_limit;
-        (bottom_y, placeable)
-    }
-
-    /// Mirrors vanilla `PortalForcer#canPortalReplaceBlock`: any replaceable
-    /// state without a fluid counts as free space in the createPortal scan.
-    fn is_valid_portal_air(state: &BlockState) -> bool {
-        state.replaceable() && fluid_state_from_block_state(state.id).1.is_empty
+    const fn is_valid_portal_air(state: &BlockState) -> bool {
+        state.replaceable() && !state.is_liquid()
     }
 
     fn is_valid_portal_pos(
@@ -782,7 +754,7 @@ impl NetherPortal {
                 let state = world.get_block_state(&pos);
 
                 if height < 0 {
-                    if !Self::is_legacy_solid(state) {
+                    if !state.is_solid_block() {
                         return false;
                     }
                 } else if !Self::is_valid_portal_air(state) {
@@ -827,7 +799,6 @@ impl NetherPortal {
                             .offset_dir(perpendicular.to_offset(), perp)
                             .offset_dir(BlockDirection::Up.to_offset(), height);
 
-                        // Vanilla `createPortal` clears this fallback box with `Block.UPDATE_ALL`.
                         let state = if height < 0 {
                             obsidian_state
                         } else {
@@ -992,144 +963,14 @@ mod tests {
             45.0
         );
 
-        // Cross axis -> vanilla adds a fixed 90 degree rotation either way.
+        // Cross axis -> 90 degree rotation
         assert_eq!(
             z_portal.calculate_teleport_yaw(45.0, Some(HorizontalAxis::X)),
             135.0
         );
         assert_eq!(
             x_portal.calculate_teleport_yaw(45.0, Some(HorizontalAxis::Z)),
-            135.0
+            -45.0
         );
-    }
-
-    #[test]
-    fn surface_air_gap_selects_ground_level_portal_base() {
-        // Constructed column: ground at y=64, one replaceable block at the
-        // heightmap top (y=65), open space above. Vanilla accepts this
-        // `deltaY == 0` case; the old `air_height >= 3` gate rejected it and
-        // pushed the portal into the fixed-Y fallback inside the hill (#4657).
-        let surface = |y: i32| y == 65;
-        assert_eq!(
-            NetherPortal::air_run_bottom(65, -64, 319, surface),
-            (65, true)
-        );
-
-        // Vanilla deliberately skips two- and three-block gaps.
-        let two_gap = |y: i32| y == 64 || y == 65;
-        assert!(!NetherPortal::air_run_bottom(65, -64, 319, two_gap).1);
-        let three_gap = |y: i32| (63..=65).contains(&y);
-        assert!(!NetherPortal::air_run_bottom(65, -64, 319, three_gap).1);
-
-        // Four-block gaps are accepted, with the base at the bottom of the run.
-        let four_gap = |y: i32| (62..=65).contains(&y);
-        assert_eq!(
-            NetherPortal::air_run_bottom(65, -64, 319, four_gap),
-            (62, true)
-        );
-    }
-
-    #[test]
-    fn portal_scan_starts_at_surface_air_not_solid_block() {
-        // Netherrack hill: top solid block at y=92, the only replaceable surface
-        // block at y=93 (#4657). Vanilla `PortalForcer#createPortal` starts its
-        // downward scan at 93; starting at the inclusive 92 saw solid rock and
-        // fell through to the fixed-Y fallback, burying the frame in the hill.
-        let surface_air = |y: i32| y == 93;
-        assert!(!surface_air(92));
-        let start_y = NetherPortal::create_portal_start_y(92, 319);
-        assert_eq!(start_y, 93);
-        assert!(surface_air(start_y));
-        assert_eq!(
-            NetherPortal::air_run_bottom(start_y, -64, 319, surface_air),
-            (93, true)
-        );
-    }
-
-    #[test]
-    fn fallback_y_clamps_into_build_limit() {
-        assert_eq!(NetherPortal::fallback_y(10, -64, 320), Some(70));
-        assert_eq!(NetherPortal::fallback_y(100, -64, 320), Some(100));
-        assert_eq!(NetherPortal::fallback_y(500, -64, 320), Some(311));
-    }
-
-    #[test]
-    fn fallback_y_none_when_no_room() {
-        // Custom datapack dimension with a 60-block logical height.
-        assert_eq!(NetherPortal::fallback_y(10, 0, 60), None);
-    }
-
-    #[test]
-    fn fallback_y_uses_min_y_plus_one() {
-        // Vanilla uses Math.max(getMinY() + 1, 70) as the lower bound.
-        assert_eq!(NetherPortal::fallback_y(1, 80, 320), Some(81));
-    }
-
-    #[test]
-    fn portal_relative_forward_offset_is_not_clamped() {
-        let portal = PortalSearchResult {
-            lower_corner: BlockPos::new(0, 64, 0),
-            axis: HorizontalAxis::X,
-            width: 2,
-            height: 3,
-        };
-        let dimensions = EntityDimensions {
-            width: 0.6,
-            height: 1.8,
-            eye_height: 1.62,
-        };
-        let entity_pos = Vector3::new(11.0, 64.0, 1.3);
-        let rel = portal.entity_pos_in_portal(entity_pos, &dimensions);
-        assert!((rel.z - 0.8).abs() < 1e-6);
-    }
-
-    #[test]
-    fn any_portal_axis_counts_as_empty_inside_shape() {
-        let mut props = NetherPortalLikeProperties::default(&Block::NETHER_PORTAL);
-        props.axis = HorizontalAxis::Z;
-        let state = BlockState::from_id(props.to_state_id(&Block::NETHER_PORTAL));
-        assert!(NetherPortal::valid_state_inside_portal(
-            &Block::NETHER_PORTAL,
-            state,
-            HorizontalAxis::X,
-        ));
-    }
-
-    #[test]
-    fn frame_check_follows_nether_portal_frame_tag() {
-        assert!(NetherPortal::is_frame(&Block::OBSIDIAN));
-        assert!(!NetherPortal::is_frame(&Block::STONE));
-    }
-
-    #[test]
-    fn portal_floor_uses_legacy_solid_collision_shape() {
-        let solid = |block: &Block| {
-            NetherPortal::is_legacy_solid(BlockState::from_id(block.default_state.id))
-        };
-        assert!(solid(&Block::STONE));
-        // Slabs are not full cubes yet still carry a vanilla portal floor.
-        assert!(solid(&Block::STONE_SLAB));
-        assert!(!solid(&Block::WHITE_CARPET));
-        assert!(!solid(&Block::AIR));
-    }
-
-    #[test]
-    fn allowed_exit_centres_box_matches_vanilla() {
-        let dimensions = EntityDimensions {
-            width: 0.6,
-            height: 1.8,
-            eye_height: 1.62,
-        };
-        let center = Vector3::new(10.0, 64.9, 20.0);
-        let allowed = allowed_centers(center, &dimensions);
-        // Vanilla promotes the float width to f64 in AABB.ofSize, so keep that precision.
-        let half_width = f64::from(dimensions.width) / 2.0;
-        // Zero-height box expanded 1 block only towards +Y, then inflated by 1e-6.
-        assert!((allowed.min.x - (center.x - half_width - 1.0e-6)).abs() < 1e-9);
-        assert!((allowed.max.x - (center.x + half_width + 1.0e-6)).abs() < 1e-9);
-        assert!((allowed.min.y - (center.y - 1.0e-6)).abs() < 1e-9);
-        assert!((allowed.max.y - (center.y + 1.0 + 1.0e-6)).abs() < 1e-9);
-        assert!((allowed.min.z - (center.z - half_width - 1.0e-6)).abs() < 1e-9);
-        assert!((allowed.max.z - (center.z + half_width + 1.0e-6)).abs() < 1e-9);
     }
 }

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::enchantment::effects::{DamageEntity, EnchantmentEntityEffectExt};
 use crate::entity::living::{LivingEntity, attribute_modifier_slot_matches};
@@ -413,12 +412,6 @@ impl EnchantmentHelper {
         damage
     }
 
-    fn is_world_thundering(world: &World) -> bool {
-        // Vanilla `Level.isThundering()` already folds `canHaveWeather()` (skylight, no ceiling,
-        // not the End) into its result, so no separate dimension gate is needed here.
-        world.is_raining() && world.is_thundering()
-    }
-
     /// Applies post-attack enchantment effects for a thrown trident hitting `victim`.
     pub fn on_trident_post_attack(
         world: &Arc<World>,
@@ -467,7 +460,7 @@ impl EnchantmentHelper {
         Self::run_iteration_on_item(weapon, |enchantment, level| {
             for conditional_effect in enchantment.effects.hit_block {
                 if *enchantment == Enchantment::CHANNELING {
-                    if Self::is_world_thundering(world)
+                    if world.is_thunderstorm()
                         && world
                             .get_block(&clamped_block_pos)
                             .has_tag(&tag::Block::MINECRAFT_LIGHTNING_RODS)
@@ -533,15 +526,29 @@ impl EnchantmentHelper {
     /// Modifies crossbow charge time using data-driven charge time effects (e.g. Quick Charge).
     #[must_use]
     pub fn modify_crossbow_charge_time(weapon: &ItemStack, base_ticks: i32) -> i32 {
-        // Vanilla `EnchantmentHelper.modifyCrossbowChargeTime` works in seconds and passes the
-        // running value through every effect, so multiply/set effects see the base charge time.
-        let mut charge_seconds = base_ticks as f32 / 20.0;
+        let mut charge_time = base_ticks as f32;
         if let Some(enchantments) = weapon.get_data_component::<EnchantmentsImpl>() {
             for (enchantment, level) in enchantments.enchantment.iter() {
-                enchantment.modify_crossbow_charge_time(*level, &mut charge_seconds);
+                let mut change_sec = 0.0f32;
+                enchantment.modify_crossbow_charge_time(*level, &mut change_sec);
+                charge_time += change_sec * 20.0;
             }
         }
-        ((charge_seconds * 20.0) as i32).max(0)
+        (charge_time as i32).max(0)
+    }
+
+    /// Modifies durability change using data-driven item damage effects (e.g. Unbreaking).
+    #[must_use]
+    pub fn modify_durability_change(item: &ItemStack, base_change: f32) -> f32 {
+        let mut change = base_change;
+        if let Some(enchantments) = item.get_data_component::<EnchantmentsImpl>() {
+            for (enchantment, level) in enchantments.enchantment.iter() {
+                for effect in enchantment.effects.item_damage {
+                    change = effect.effect.process(*level, change);
+                }
+            }
+        }
+        change
     }
 
     /// Modifies block experience using data-driven block experience effects (e.g. Fortune).
@@ -654,18 +661,7 @@ impl EnchantmentHelper {
         position: pumpkin_util::math::vector3::Vector3<f64>,
     ) {
         let world = entity.world.load_full();
-        let frost_walker_allowed = meets_frost_walker_requirements(
-            entity.on_ground.load(Ordering::Relaxed),
-            entity.has_vehicle(),
-        );
         Self::run_iteration_on_item(item, |enchantment, level| {
-            // Vanilla checks each entry requirements before applying it. Generated data drops
-            // them, so Frost Walker own ground plus vehicle gate is applied here.
-            if enchantment.registry_key == Enchantment::FROST_WALKER.registry_key
-                && !frost_walker_allowed
-            {
-                return;
-            }
             for conditional_effect in enchantment.effects.location_changed {
                 conditional_effect
                     .effect
@@ -673,21 +669,24 @@ impl EnchantmentHelper {
             }
         });
     }
-}
 
-/// Vanilla `frost_walker.json` requirements: `is_on_ground` and no vehicle.
-const fn meets_frost_walker_requirements(on_ground: bool, riding: bool) -> bool {
-    on_ground && !riding
-}
-
-#[cfg(test)]
-mod tests {
-    use super::meets_frost_walker_requirements;
-
-    #[test]
-    fn frost_walker_needs_ground_and_no_vehicle() {
-        assert!(meets_frost_walker_requirements(true, false));
-        assert!(!meets_frost_walker_requirements(false, false));
-        assert!(!meets_frost_walker_requirements(true, true));
+    /// Applies hit-block enchantment effects.
+    pub fn on_hit_block(
+        weapon: &ItemStack,
+        projectile_entity: &Entity,
+        position: pumpkin_util::math::vector3::Vector3<f64>,
+    ) {
+        let world = projectile_entity.world.load_full();
+        Self::run_iteration_on_item(weapon, |enchantment, level| {
+            for conditional_effect in enchantment.effects.hit_block {
+                conditional_effect.effect.apply(
+                    &world,
+                    level,
+                    None,
+                    Some(projectile_entity),
+                    position,
+                );
+            }
+        });
     }
 }

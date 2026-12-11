@@ -73,8 +73,11 @@ impl MangrovePropaguleBlock {
         } else {
             use crate::plugin::api::events::world::structure_grow::{StructureGrowEvent, TreeType};
             let mut event = StructureGrowEvent::new(*pos, TreeType::Mangrove, bone_meal);
-            if !world.fire_block_event(pos, block, &mut event) {
-                return;
+            if let Some(server) = world.server.upgrade() {
+                event = server.plugin_manager.fire_blocking(&server, event);
+                if event.cancelled {
+                    return;
+                }
             }
             let mut random =
                 RandomGenerator::Xoroshiro(Xoroshiro::from_seed(rand::random::<u64>()));
@@ -100,7 +103,7 @@ impl BlockBehaviour for MangrovePropaguleBlock {
         props.hanging = false;
         props.age = MAX_AGE;
         props.stage = 0;
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
 
@@ -116,7 +119,7 @@ impl BlockBehaviour for MangrovePropaguleBlock {
             args.world.schedule_fluid_tick(
                 &Fluid::WATER,
                 *args.position,
-                Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -127,7 +130,7 @@ impl BlockBehaviour for MangrovePropaguleBlock {
         let state_id = args.world.get_block_state_id(args.position);
         let mut props = MangrovePropaguleLikeProperties::from_state_id(state_id);
         if !props.hanging {
-            if rand::random_range(0..7) == 0 {
+            if rand::random::<u8>().is_multiple_of(7) {
                 Self::advance_tree(args.world, args.position, args.block, props, false);
             }
         } else if props.age < MAX_AGE {

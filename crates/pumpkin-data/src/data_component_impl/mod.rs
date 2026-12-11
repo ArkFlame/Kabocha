@@ -8,7 +8,6 @@ use crate::sound::Sound;
 use crate::tag::Taggable;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
-use pumpkin_util::Hand;
 use std::any::Any;
 use std::borrow::Cow;
 
@@ -601,15 +600,6 @@ impl EquipmentSlot {
         }
     }
 
-    /// The slot that corresponds to `hand`.
-    #[must_use]
-    pub const fn from_hand(hand: Hand) -> Self {
-        match hand {
-            Hand::Right => Self::MAIN_HAND,
-            Hand::Left => Self::OFF_HAND,
-        }
-    }
-
     #[must_use]
     pub fn to_name(&self) -> &Cow<'static, str> {
         match self {
@@ -920,7 +910,7 @@ mod tests {
             CustomNameImpl::read_data,
         );
 
-        // Styled names must survive as components instead of being coerced to a string.
+        // Styled names must not be modified after being a component, not coerced to a string
         let styled = CustomNameImpl {
             name: TextComponent::text("color me")
                 .color_named(NamedColor::Aqua)
@@ -940,7 +930,7 @@ mod tests {
             LoreImpl::read_data,
         );
 
-        // Styled lines must survive as components instead of becoming a plain string.
+        // Styled lines must not be modified after becoming components instead of becoming a plain string
         let styled = LoreImpl {
             lines: vec![
                 TextComponent::text("hello color!")
@@ -954,12 +944,6 @@ mod tests {
             NbtTag::List(lines) if matches!(lines.as_slice(), [NbtTag::Compound(_)])
         ));
         assert_round_trip(styled, LoreImpl::read_data);
-    }
-
-    #[test]
-    fn lore_rejects_too_many_lines() {
-        let lines = vec![NbtTag::String("line".into()); LoreImpl::MAX_LINES + 1];
-        assert!(LoreImpl::read_data(&NbtTag::List(lines)).is_none());
     }
 
     #[test]
@@ -1088,43 +1072,6 @@ mod tests {
             },
             CustomModelDataImpl::read_data,
         );
-    }
-
-    #[test]
-    fn custom_model_data_reads_snbt_numeric_floats() {
-        // `/give ...[custom_model_data={floats:[1]}]` and `{floats:[1.0]}` use Int/Double.
-        let mut compound = NbtCompound::new();
-        compound.put_list(
-            "floats",
-            vec![NbtTag::Int(1), NbtTag::Double(2.5), NbtTag::Float(3.0)],
-        );
-        compound.put_list("flags", vec![NbtTag::Byte(1)]);
-        compound.put_list("strings", vec![NbtTag::String("model".into())]);
-        compound.put_list(
-            "colors",
-            vec![
-                NbtTag::Int(0x00FF00),
-                NbtTag::List(vec![
-                    NbtTag::Double(1.0),
-                    NbtTag::Double(0.0),
-                    NbtTag::Double(0.0),
-                ]),
-                NbtTag::List(vec![
-                    NbtTag::Double(2.0),
-                    NbtTag::Double(0.0),
-                    NbtTag::Double(0.0),
-                ]),
-                NbtTag::Double(-0.5),
-            ],
-        );
-
-        let parsed = CustomModelDataImpl::read_data(&NbtTag::Compound(compound)).unwrap();
-        assert_eq!(parsed.floats, vec![1.0, 2.5, 3.0]);
-        assert_eq!(parsed.flags, vec![true]);
-        assert_eq!(parsed.strings, vec!["model".to_string()]);
-        // Vectors pack as opaque ARGB with masked (not clamped) channels: [1,0,0] is 0xFFFF0000
-        // and [2,0,0] is 0xFFFE0000. Plain numbers truncate, so -0.5 is 0.
-        assert_eq!(parsed.colors, vec![0x00FF00, -65536, -131_072, 0]);
     }
 
     #[test]
@@ -1393,89 +1340,5 @@ mod tests {
             },
             JukeboxPlayableImpl::read_data,
         );
-    }
-
-    fn sword_modifiers() -> AttributeModifiersImpl {
-        AttributeModifiersImpl {
-            attribute_modifiers: Cow::Owned(vec![
-                Modifier {
-                    r#type: &crate::attributes::Attributes::ATTACK_DAMAGE,
-                    id: Cow::Borrowed("minecraft:base_attack_damage"),
-                    amount: 11.0,
-                    operation: Operation::AddValue,
-                    slot: crate::AttributeModifierSlot::MainHand,
-                    display: ModifierDisplay::Default,
-                },
-                Modifier {
-                    r#type: &crate::attributes::Attributes::MOVEMENT_SPEED,
-                    id: Cow::Borrowed("example:speed"),
-                    amount: 0.1,
-                    operation: Operation::AddMultipliedBase,
-                    slot: crate::AttributeModifierSlot::Any,
-                    display: ModifierDisplay::Default,
-                },
-            ]),
-        }
-    }
-
-    #[test]
-    fn attribute_modifiers_round_trip() {
-        assert_round_trip(sword_modifiers(), AttributeModifiersImpl::read_data);
-        assert_round_trip(
-            AttributeModifiersImpl {
-                attribute_modifiers: Cow::Borrowed(&[]),
-            },
-            AttributeModifiersImpl::read_data,
-        );
-    }
-
-    #[test]
-    fn attribute_modifiers_write_vanilla_format() {
-        // The default `write_data` returns `NbtTag::End`, which breaks the
-        // rest of the player or chunk NBT.
-        let NbtTag::List(list) = sword_modifiers().write_data() else {
-            panic!("attribute_modifiers must be written as a list");
-        };
-        let first = list[0].extract_compound().unwrap();
-        assert_eq!(first.get_string("type"), Some("minecraft:attack_damage"));
-        assert_eq!(first.get_string("id"), Some("minecraft:base_attack_damage"));
-        assert_eq!(first.get_double("amount"), Some(11.0));
-        assert_eq!(first.get_string("operation"), Some("add_value"));
-        assert_eq!(first.get_string("slot"), Some("mainhand"));
-        let second = list[1].extract_compound().unwrap();
-        assert_eq!(second.get_string("slot"), None);
-    }
-
-    #[test]
-    fn attribute_modifiers_read_vanilla_nbt() {
-        // The `minecraft:` prefix is optional, any numeric `amount` works (as
-        // from `/give`), a missing slot means `any`, and unknown attributes
-        // are skipped.
-        let entry = |ty: &str, slot: Option<&str>| {
-            let mut c = NbtCompound::new();
-            c.put_string("type", ty.to_string());
-            c.put_string("id", "example:bonus".to_string());
-            c.put_int("amount", 2);
-            c.put_string("operation", "add_multiplied_total".to_string());
-            if let Some(slot) = slot {
-                c.put_string("slot", slot.to_string());
-            }
-            NbtTag::Compound(c)
-        };
-        let data = NbtTag::List(vec![
-            entry("minecraft:armor", Some("chest")),
-            entry("max_health", None),
-            entry("minecraft:not_an_attribute", Some("head")),
-        ]);
-        let read = AttributeModifiersImpl::read_data(&data).unwrap();
-        let mods = &read.attribute_modifiers;
-        assert_eq!(mods.len(), 2);
-        assert_eq!(mods[0].r#type, &crate::attributes::Attributes::ARMOR);
-        assert_eq!(mods[0].slot, crate::AttributeModifierSlot::Chest);
-        assert_eq!(mods[0].operation, Operation::AddMultipliedTotal);
-        assert_eq!(mods[0].amount, 2.0);
-        assert_eq!(mods[1].r#type, &crate::attributes::Attributes::MAX_HEALTH);
-        assert_eq!(mods[1].slot, crate::AttributeModifierSlot::Any);
-        assert_eq!(mods[1].id, "example:bonus");
     }
 }

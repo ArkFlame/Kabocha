@@ -1,3 +1,4 @@
+use core::f32;
 use std::sync::{
     Arc,
     atomic::{AtomicI32, AtomicU32, Ordering},
@@ -21,16 +22,9 @@ use crate::{
 
 use super::{Entity, EntityBase, living::LivingEntity, player::Player, weak_slot::WeakSlot};
 
-fn apply_water_buoyancy(mut velocity: Vector3<f64>) -> Vector3<f64> {
-    velocity.x *= 0.99;
-    velocity.y = (velocity.y + 5.0e-4).min(0.06);
-    velocity.z *= 0.99;
-    velocity
-}
-
 pub struct ExperienceOrbEntity {
     entity: Entity,
-    amount: AtomicU32,
+    amount: u32,
     health: AtomicI32,
     orb_age: AtomicU32,
     following_player: WeakSlot<Player>,
@@ -44,7 +38,7 @@ impl ExperienceOrbEntity {
         entity.yaw.store(rand::random::<f32>() * 360.0);
         Self {
             entity,
-            amount: AtomicU32::new(amount),
+            amount,
             health: AtomicI32::new(Self::DEFAULT_HEALTH),
             orb_age: AtomicU32::new(0),
             following_player: WeakSlot::new(),
@@ -116,45 +110,19 @@ impl ExperienceOrbEntity {
         }
     }
 
-    /// Vanilla `ExperienceOrb.awardWithDirection`: split, then merge into equal-valued orbs.
     pub fn spawn_with_direction(
         world: &Arc<World>,
         position: Vector3<f64>,
         direction: Vector3<f64>,
         amount: u32,
     ) {
-        for size in Self::orb_sizes(amount) {
-            if !Self::try_merge_to_existing(world, position, size) {
-                let orb = Arc::new(Self::new_with_direction(world, position, direction, size));
-                world.spawn_entity(orb);
-            }
-        }
-    }
-
-    fn orb_sizes(mut amount: u32) -> Vec<u32> {
-        let mut sizes = Vec::new();
+        let mut amount = amount;
         while amount > 0 {
-            let size = Self::round_to_orb_size(amount);
-            amount -= size;
-            sizes.push(size);
+            let i = Self::round_to_orb_size(amount);
+            amount -= i;
+            let orb = Arc::new(Self::new_with_direction(world, position, direction, i));
+            world.spawn_entity(orb);
         }
-        sizes
-    }
-
-    /// Vanilla `tryMergeToExisting`: an equal-valued orb in a 1x1x1 box absorbs the amount.
-    fn try_merge_to_existing(world: &Arc<World>, position: Vector3<f64>, value: u32) -> bool {
-        let half = Vector3::new(0.5, 0.5, 0.5);
-        let search_box = BoundingBox::new(position.sub(&half), position.add(&half));
-        for entity in world.get_entities_at_box(&search_box) {
-            if let Some(orb) = entity.cast_any().downcast_ref::<Self>()
-                && orb.amount.load(Ordering::Relaxed) == value
-            {
-                orb.amount.fetch_add(value, Ordering::Relaxed);
-                orb.orb_age.store(0, Ordering::Relaxed);
-                return true;
-            }
-        }
-        false
     }
 
     /// Vanilla `ExperienceOrb.followNearbyPlayer`
@@ -319,9 +287,8 @@ impl EntityBase for ExperienceOrbEntity {
             .load()
             .is_space_empty(bounding_box.expand(-1.0e-7, -1.0e-7, -1.0e-7));
         self.entity.no_physics.store(no_physics, Ordering::Relaxed);
-        if entity.touching_water.load(Ordering::SeqCst) && entity.water_height.load() > 0.1 {
-            velo = apply_water_buoyancy(velo);
-        } else if !no_physics {
+        // TODO: isSubmergedIn
+        if !no_physics {
             velo.y -= self.get_gravity();
         }
 
@@ -373,13 +340,15 @@ impl EntityBase for ExperienceOrbEntity {
             return false;
         }
 
+        let event_world = self.entity.world.load_full();
         let mut event = crate::plugin::api::events::entity::entity_damage::EntityDamageEvent::new(
+            event_world.clone(),
             self.entity.entity_id,
             damage_type,
             amount,
         );
-        if let Some(server) = self.entity.world.load().server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
+        if let Some(server) = event_world.server.upgrade() {
+            event = server.plugin_manager.fire_blocking(&server, event);
         }
         if event.cancelled {
             return false;
@@ -421,7 +390,7 @@ impl EntityBase for ExperienceOrbEntity {
         if can_pickup {
             player.living_entity.pickup(&self.entity, 1);
             self.entity.remove();
-            let amount = self.amount.load(Ordering::Relaxed) as i32;
+            let amount = i32::try_from(self.amount).unwrap_or(i32::MAX);
             let remaining = player.apply_mending_from_xp(amount);
             if remaining > 0 {
                 player.add_experience_points(remaining);
@@ -444,29 +413,6 @@ impl EntityBase for ExperienceOrbEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn water_buoyancy_lifts_sinking_orb_and_adds_horizontal_drag() {
-        let velocity = apply_water_buoyancy(Vector3::new(0.2, -0.03, -0.4));
-
-        assert!((velocity.x - 0.198).abs() < 1.0e-12);
-        assert!((velocity.y - -0.0295).abs() < 1.0e-12);
-        assert!((velocity.z - -0.396).abs() < 1.0e-12);
-    }
-
-    #[test]
-    fn water_buoyancy_stops_accelerating_at_upward_threshold() {
-        let velocity = apply_water_buoyancy(Vector3::new(0.0, 0.0598, 0.0));
-
-        assert_eq!(velocity.y, 0.06);
-    }
-
-    #[test]
-    fn award_splits_amount_into_vanilla_orb_sizes() {
-        assert_eq!(ExperienceOrbEntity::orb_sizes(0), Vec::<u32>::new());
-        assert_eq!(ExperienceOrbEntity::orb_sizes(11), vec![7, 3, 1]);
-        assert_eq!(ExperienceOrbEntity::orb_sizes(14), vec![7, 7]);
-    }
 
     #[test]
     fn unstuck_selects_nearest_free_center_and_leaves_enclosed_orbs_in_place() {

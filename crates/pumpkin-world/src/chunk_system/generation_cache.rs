@@ -21,11 +21,7 @@ pub struct Cache {
     pub x: i32,
     pub z: i32,
     pub size: i32,
-    pub seed: u64,
     pub chunks: Vec<Chunk>,
-    /// The center chunk failed to read from disk. Its placeholder must not spawn entities that
-    /// would then be saved in place of the unreadable chunk.
-    pub read_failed: bool,
     surface_biomes: Option<Box<SurfaceBiomeNeighborhood>>,
 }
 
@@ -216,10 +212,6 @@ impl BlockAccessor for Cache {
 }
 
 impl GenerationCache for Cache {
-    fn world_seed(&self) -> u64 {
-        self.seed
-    }
-
     fn get_chunk_mut(&mut self, chunk_x: i32, chunk_z: i32) -> Option<&mut ProtoChunk> {
         let dx = chunk_x - self.x;
         let dz = chunk_z - self.z;
@@ -272,31 +264,8 @@ impl GenerationCache for Cache {
         self.chunks[mid].get_proto_chunk_mut()
     }
 
-    fn get_fluid_and_fluid_state(&self, pos: &Vector3<i32>) -> (Fluid, FluidState) {
-        let id = GenerationCache::get_block_state(self, pos);
-
-        let Some(fluid) = Fluid::from_state_id(id) else {
-            let fluid = if id.is_waterlogged()
-                || matches!(
-                    id.to_block_id(),
-                    pumpkin_data::BlockId::KELP
-                        | pumpkin_data::BlockId::KELP_PLANT
-                        | pumpkin_data::BlockId::SEAGRASS
-                        | pumpkin_data::BlockId::TALL_SEAGRASS
-                        | pumpkin_data::BlockId::BUBBLE_COLUMN
-                ) {
-                Fluid::WATER
-            } else {
-                Fluid::EMPTY
-            };
-
-            let state = fluid.states[0].clone();
-            return (fluid, state);
-        };
-
-        let state = fluid.states[0].clone();
-
-        (fluid.clone(), state)
+    fn get_fluid_and_fluid_state(&self, pos: &Vector3<i32>) -> (&'static Fluid, FluidState) {
+        Fluid::fluid_state_of(GenerationCache::get_block_state(self, pos))
     }
 
     fn get_block_state(&self, pos: &Vector3<i32>) -> BlockStateId {
@@ -482,6 +451,12 @@ impl GenerationCache for Cache {
         }
     }
 
+    fn get_sky_light_level(&self, pos: &BlockPos) -> u8 {
+        crate::lighting::engine::cache_sky_light(self, pos)
+    }
+    fn get_block_light_level(&self, pos: &BlockPos) -> u8 {
+        crate::lighting::engine::cache_block_light(self, pos)
+    }
     fn get_biome_for_terrain_gen(&self, x: i32, y: i32, z: i32) -> &'static Biome {
         let biome_pos = self.get_center_chunk().get_terrain_gen_biome_pos(x, y, z);
         let dx = (biome_pos.x >> 2) - self.x;
@@ -565,9 +540,7 @@ impl Cache {
             Chunk::Proto(_) => {}
         }
         match stage {
-            StagedChunkEnum::Empty => {
-                tracing::warn!("advance called with empty stage");
-            }
+            StagedChunkEnum::Empty => panic!("empty stage"),
             StagedChunkEnum::StructureStart => match generator {
                 generator::WorldGenerator::Noise(noise_gen) => {
                     self.chunks[index]
@@ -613,9 +586,7 @@ impl Cache {
             x,
             z,
             size,
-            seed: 0,
             chunks: Vec::with_capacity((size * size) as usize),
-            read_failed: false,
             surface_biomes: None,
         }
     }
@@ -662,9 +633,7 @@ impl Cache {
             Chunk::Proto(_) => {}
         }
         match stage {
-            StagedChunkEnum::Empty => {
-                tracing::warn!("advance called with empty stage");
-            }
+            StagedChunkEnum::Empty => panic!("empty stage"),
             StagedChunkEnum::StructureStart => match generator {
                 generator::WorldGenerator::Noise(noise_gen) => {
                     self.chunks[mid]
@@ -723,13 +692,13 @@ impl Cache {
             },
             StagedChunkEnum::Surface => match generator {
                 generator::WorldGenerator::Noise(noise_gen) => {
-                    if let Some(surface_biomes) = self.surface_biomes.take() {
-                        self.chunks[mid]
-                            .get_proto_chunk_mut()
-                            .step_to_surface(noise_gen, &surface_biomes);
-                    } else {
-                        tracing::warn!("surface stage requires a complete biome neighborhood");
-                    }
+                    let surface_biomes = self
+                        .surface_biomes
+                        .take()
+                        .expect("surface stage requires a complete biome neighborhood");
+                    self.chunks[mid]
+                        .get_proto_chunk_mut()
+                        .step_to_surface(noise_gen, &surface_biomes);
                 }
                 generator::WorldGenerator::Flat(flat_gen) => {
                     flat_gen.step_to_surface(self.chunks[mid].get_proto_chunk_mut());
@@ -753,16 +722,14 @@ impl Cache {
             },
             StagedChunkEnum::Features => match generator {
                 generator::WorldGenerator::Noise(noise_gen) => {
-                    self.seed = noise_gen.random_config.seed;
                     ProtoChunk::generate_features_and_structure(
                         self,
                         block_registry,
                         &noise_gen.random_config,
                     );
                 }
-                generator::WorldGenerator::Flat(flat_gen) => {
-                    self.seed = flat_gen.seed;
-                    ProtoChunk::generate_flat_features(self, block_registry, flat_gen);
+                generator::WorldGenerator::Flat(_) => {
+                    self.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::Features;
                 }
                 generator::WorldGenerator::Custom(custom_gen) => {
                     custom_gen.step_to_features(self, block_registry);
@@ -788,11 +755,7 @@ impl Cache {
                 }
             }
             StagedChunkEnum::Spawn => {
-                if self.read_failed {
-                    self.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::Spawn;
-                } else {
-                    ProtoChunk::spawn_mobs(self, block_registry);
-                }
+                ProtoChunk::spawn_mobs(self, block_registry);
             }
             StagedChunkEnum::Full => {
                 let chunk = self.chunks[mid].get_proto_chunk_mut();

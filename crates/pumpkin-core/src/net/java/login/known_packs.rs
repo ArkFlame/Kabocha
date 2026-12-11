@@ -8,11 +8,8 @@ impl PendingConnection {
         let version = CURRENT_MC_VERSION;
         let synced = server.datapack_manager.get_all_synced_registries();
         for reg in &synced {
-            self.send_packet_now(&CRegistryData::new(
-                &reg.registry_id,
-                reg.entries.as_slice(),
-            ))
-            .await;
+            self.send_packet_now(&CRegistryData::new(&reg.registry_id, &reg.registry_entries))
+                .await;
         }
         let mut tags = Vec::new();
         for &key in pumpkin_data::tag::RegistryKey::NETWORK_KEYS {
@@ -22,9 +19,7 @@ impl PendingConnection {
                 tags.push(key);
             }
         }
-        let block_tags = server.datapack_manager.resolved_block_tags();
-        self.send_packet_now(&CUpdateTags::new(&tags).with_block_tags(&block_tags))
-            .await;
+        self.send_packet_now(&CUpdateTags::new(&tags)).await;
         self.send_packet_now(&CFinishConfig).await;
     }
 }

@@ -314,7 +314,7 @@ macro_rules! squid_mob_hooks {
         fn as_custom_sound(&self) -> Option<&dyn $crate::entity::custom_sound::CustomSound> { Some(self) }
         fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> { Some($crate::entity::passive::squid::Squid::ambient_sound(self)) }
         fn get_ambient_sound_interval(&self) -> i32 { $crate::entity::passive::water_animal::AMBIENT_SOUND_INTERVAL }
-        fn base_tick(&self, caller: &dyn $crate::entity::EntityBase) { $crate::entity::passive::squid::Squid::squid_base_tick(self, caller); }
+        fn base_tick(&self) { $crate::entity::passive::squid::Squid::squid_base_tick(self, self); }
         fn travel(&self, caller: &dyn $crate::entity::EntityBase) -> bool {
             let entity = &self.mob_entity.living_entity.entity;
             entity.move_entity(caller, entity.velocity.load());
@@ -322,8 +322,8 @@ macro_rules! squid_mob_hooks {
         }
         fn mob_is_pushed_by_fluids(&self) -> bool { false }
         fn get_mob_gravity(&self) -> f64 { $crate::entity::passive::squid::DEFAULT_GRAVITY }
-        fn check_spawn_obstruction(&self, world: &$crate::world::World) -> bool {
-            $crate::entity::passive::ageable_water_creature::AgeableWaterCreature::water_creature_spawn_obstruction(self, world)
+        fn check_spawn_obstruction(&self, level: &dyn $crate::entity::mob::spawn::SpawnRuleLevel) -> bool {
+            $crate::entity::passive::ageable_water_creature::AgeableWaterCreature::water_creature_spawn_obstruction(self, level)
         }
         fn get_base_experience_reward(&self) -> u32 {
             $crate::entity::passive::ageable_water_creature::AgeableWaterCreature::water_creature_experience_reward(self)

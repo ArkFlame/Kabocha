@@ -23,7 +23,7 @@ use crate::command::argument_types::resource_or_tag::{
     STRUCTURE_REGISTRY,
 };
 use crate::command::context::command_context::CommandContext;
-use crate::command::errors::error_types::CommandErrorType;
+use crate::command::errors::error_types::{CommandErrorType, LiteralCommandErrorType};
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
 
@@ -35,10 +35,9 @@ const ARG_STRUCTURE: &str = "structure";
 const ARG_BIOME: &str = "biome";
 const ARG_POI: &str = "poi";
 
-/// Vanilla's `LocateCommand` asks `findNearestMapStructure` for a structure
-/// 100 region rings out: `ChunkGenerator` walks region offsets `-100..=100`
-/// around the source region, so the reach grows with the set's spacing.
-const STRUCTURE_SEARCH_RADIUS_REGIONS: i32 = 100;
+/// The maximum structure search radius in chunk regions, matching vanilla's
+/// `findNearestMapStructure` call in `LocateCommand`.
+const STRUCTURE_SEARCH_RADIUS: i32 = 100;
 
 /// Biome search parameters from vanilla's `LocateCommand`: a 6400 block
 /// radius probed every 32 blocks horizontally and every 64 blocks vertically.
@@ -57,6 +56,11 @@ static STRUCTURE_INVALID_ERROR_TYPE: CommandErrorType<1> = CommandErrorType::new
 static STRUCTURE_NOT_FOUND_ERROR_TYPE: CommandErrorType<1> = CommandErrorType::new(
     translation::java::COMMANDS_LOCATE_STRUCTURE_NOT_FOUND,
     translation::bedrock::COMMANDS_LOCATE_STRUCTURE_FAIL_NOSTRUCTUREFOUND,
+);
+
+// The stronghold rings are computed in the background and a command can't wait for them.
+static STRUCTURE_PENDING_ERROR_TYPE: LiteralCommandErrorType = LiteralCommandErrorType::new(
+    "Stronghold positions are still being calculated, try again shortly",
 );
 
 static BIOME_NOT_FOUND_ERROR_TYPE: CommandErrorType<1> = CommandErrorType::new(
@@ -138,19 +142,15 @@ fn wanted_structures(searched: &ResourceOrTag) -> Option<Vec<StructureKeys>> {
     }
 }
 
-/// Indices into [`StructureSet::ALL`] of every set a structure belongs to; each
-/// set's placement decides where it may generate. Vanilla keeps this as a prepared
-/// reverse map (`ChunkGeneratorStructureState.placementsForStructure`): one
-/// structure can appear in several sets, so all of them must be searched. There
-/// are ~21 sets, so a scan is cheap enough for a command. Indices rather than
-/// references because the sets are consts, whose addresses are not stable.
-fn structure_sets_containing(key: StructureKeys) -> Vec<usize> {
+/// Index into [`StructureSet::ALL`] of the set a structure belongs to, whose
+/// placement decides where it may generate. Vanilla keeps this as a prepared
+/// reverse map (`ChunkGeneratorStructureState.placementsForStructure`); there
+/// are ~21 sets, so a scan is cheap enough for a command. An index rather than
+/// a reference because the sets are consts, whose addresses are not stable.
+fn structure_set_containing(key: StructureKeys) -> Option<usize> {
     StructureSet::ALL
         .iter()
-        .enumerate()
-        .filter(|(_, set)| set.structures.iter().any(|entry| entry.structure == key))
-        .map(|(index, _)| index)
-        .collect()
+        .position(|set| set.structures.iter().any(|entry| entry.structure == key))
 }
 
 /// Unfloored horizontal distance, for picking the nearest of several hits
@@ -161,23 +161,17 @@ fn horizontal_distance_exact(origin: &BlockPos, target: &BlockPos) -> f64 {
     dx.hypot(dz)
 }
 
-/// Vanilla reports the horizontal block distance for structures and POIs as
-/// `Mth.floor((float) Math.hypot(dx, dz))`, so round through `f32`.
+/// Vanilla reports the horizontal block distance for structures and POIs.
 fn horizontal_distance(origin: &BlockPos, target: &BlockPos) -> i32 {
-    (horizontal_distance_exact(origin, target) as f32)
-        .floor()
-        .max(0.0) as i32
+    horizontal_distance_exact(origin, target).floor().max(0.0) as i32
 }
 
-/// ... and biomes use `Mth.floor(Mth.sqrt((float) distSqr))`.
+/// ... and the full 3D block distance for biomes.
 fn absolute_distance(origin: &BlockPos, target: &BlockPos) -> i32 {
     let dx = f64::from(target.0.x - origin.0.x);
     let dy = f64::from(target.0.y - origin.0.y);
     let dz = f64::from(target.0.z - origin.0.z);
-    ((dx * dx + dy * dy + dz * dz) as f32)
-        .sqrt()
-        .floor()
-        .max(0.0) as i32
+    (dx * dx + dy * dy + dz * dz).sqrt().floor().max(0.0) as i32
 }
 
 fn send_success(
@@ -189,37 +183,18 @@ fn send_success(
     absolute_y: bool,
     distance: i32,
 ) {
-    // Bedrock's success lines take different positional arguments (structure: name, x, z,
-    // distance; biome: name, x, y, z, distance), so the two editions need their own lists.
-    let message = TextComponent::translate_cross_with(
-        java_key,
-        bedrock_key,
-        [
-            TextComponent::text(name.clone()),
-            coordinates_text(target, absolute_y),
-            TextComponent::text(distance.to_string()),
-        ],
-        bedrock_success_args(name, target, absolute_y, distance),
+    context.source.send_feedback(
+        TextComponent::translate_cross(
+            java_key,
+            bedrock_key,
+            [
+                TextComponent::text(name),
+                coordinates_text(target, absolute_y),
+                TextComponent::text(distance.to_string()),
+            ],
+        ),
+        false,
     );
-    context.source.send_feedback(message, false);
-}
-
-/// Bedrock `commands.locate.structure.success` is (name, x, z, distance) and
-/// `commands.locate.biome.success` is (name, x, y, z, distance).
-fn bedrock_success_args(
-    name: String,
-    target: &BlockPos,
-    absolute_y: bool,
-    distance: i32,
-) -> Vec<TextComponent> {
-    let mut args = vec![TextComponent::text(name)];
-    args.push(TextComponent::text(target.0.x.to_string()));
-    if absolute_y {
-        args.push(TextComponent::text(target.0.y.to_string()));
-    }
-    args.push(TextComponent::text(target.0.z.to_string()));
-    args.push(TextComponent::text(distance.to_string()));
-    args
 }
 
 struct LocateStructureExecutor;
@@ -244,15 +219,16 @@ impl CommandExecutor for LocateStructureExecutor {
 
         let mut scans: Vec<(usize, Vec<StructureKeys>)> = Vec::new();
         for key in wanted {
-            for set_index in structure_sets_containing(key) {
-                if !world_gen.can_locate_structure(set_index, key) {
-                    continue;
-                }
-                if let Some((_, keys)) = scans.iter_mut().find(|(index, _)| *index == set_index) {
-                    keys.push(key);
-                } else {
-                    scans.push((set_index, vec![key]));
-                }
+            let Some(set_index) = structure_set_containing(key) else {
+                continue;
+            };
+            if !world_gen.can_locate_structure(set_index, key) {
+                continue;
+            }
+            if let Some((_, keys)) = scans.iter_mut().find(|(index, _)| *index == set_index) {
+                keys.push(key);
+            } else {
+                scans.push((set_index, vec![key]));
             }
         }
 
@@ -261,9 +237,6 @@ impl CommandExecutor for LocateStructureExecutor {
         let mut found: Option<(BlockPos, StructureKeys)> = None;
         for (set_index, keys) in scans {
             let set = &StructureSet::ALL[set_index];
-            // Concentric-ring placements come from the stronghold cache, which
-            // ignores the radius.
-            let search_radius = STRUCTURE_SEARCH_RADIUS_REGIONS;
             let nearest = match &set.placement.placement_type {
                 // Strongholds come out of the pre-computed ring cache, which
                 // already holds positions they really occupy. A concentric-ring
@@ -273,24 +246,15 @@ impl CommandExecutor for LocateStructureExecutor {
                         find_nearest_structure(
                             origin,
                             &[&set.placement],
-                            search_radius,
+                            STRUCTURE_SEARCH_RADIUS,
                             seed as i64,
                             global_cache,
                         )
                     });
                     match search {
                         Some(StructureSearch::Found(pos)) => Some((pos, keys[0])),
-                        // Canvas behaviour: the ring cache fills in the background,
-                        // so the command acknowledges the search and reports no result.
                         Some(StructureSearch::Pending) => {
-                            context.source.send_feedback(
-                                TextComponent::text(format!(
-                                    "Searching for {}...",
-                                    searched.printable()
-                                )),
-                                false,
-                            );
-                            return Ok(0);
+                            return Err(STRUCTURE_PENDING_ERROR_TYPE.create_without_context());
                         }
                         Some(StructureSearch::NotFound) | None => None,
                     }
@@ -299,9 +263,13 @@ impl CommandExecutor for LocateStructureExecutor {
                 // are only *possible* sites: the biome at a candidate can still
                 // reject every structure in the set. Resolving the start makes
                 // sure the reported position actually holds one, and says which.
-                StructurePlacementType::RandomSpread(_) => {
-                    find_nearest_structure_start(origin, set, &keys, search_radius, &world_gen)
-                }
+                StructurePlacementType::RandomSpread(_) => find_nearest_structure_start(
+                    origin,
+                    set,
+                    &keys,
+                    STRUCTURE_SEARCH_RADIUS,
+                    &world_gen,
+                ),
             };
 
             if let Some((pos, key)) = nearest
@@ -395,17 +363,6 @@ impl CommandExecutor for LocateBiomeExecutor {
     }
 }
 
-/// Paper's `PoiAccess.findNearestPoiRecords` bounds candidates by a 3D sphere
-/// of squared radius `POI_SEARCH_RADIUS²`, not the enclosing square, so a poi
-/// far above or below the source is not locatable.
-fn poi_within_radius(origin: &BlockPos, target: &BlockPos) -> bool {
-    let dx = i64::from(target.0.x - origin.0.x);
-    let dy = i64::from(target.0.y - origin.0.y);
-    let dz = i64::from(target.0.z - origin.0.z);
-    let radius = i64::from(POI_SEARCH_RADIUS);
-    dx * dx + dy * dy + dz * dz <= radius * radius
-}
-
 struct LocatePoiExecutor;
 
 impl CommandExecutor for LocatePoiExecutor {
@@ -439,8 +396,8 @@ impl CommandExecutor for LocatePoiExecutor {
                 .portal_poi
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            poi_storage.find_closest_where(origin, POI_SEARCH_RADIUS, |poi_type, pos| {
-                targets.contains(poi_type) && poi_within_radius(&origin, &pos)
+            poi_storage.find_closest_matching(origin, POI_SEARCH_RADIUS, |poi_type| {
+                targets.contains(poi_type)
             })
         };
 
@@ -510,14 +467,6 @@ mod tests {
     /// The reported bug: both nether structures share `nether_complexes`, so
     /// resolving by set made `/locate structure minecraft:fortress` either
     /// fail or report a bastion.
-    /// Bedrock structure success has four positional args (no y), biome has five.
-    #[test]
-    fn bedrock_success_args_match_bedrock_arity() {
-        let pos = BlockPos::new(1, 64, 2);
-        assert_eq!(bedrock_success_args("n".into(), &pos, false, 5).len(), 4);
-        assert_eq!(bedrock_success_args("n".into(), &pos, true, 5).len(), 5);
-    }
-
     #[test]
     fn nether_structures_resolve_separately_within_one_set() {
         assert_eq!(
@@ -529,8 +478,8 @@ mod tests {
             Some(vec![StructureKeys::BastionRemnant])
         );
 
-        let fortress_set = structure_sets_containing(StructureKeys::Fortress)[0];
-        let bastion_set = structure_sets_containing(StructureKeys::BastionRemnant)[0];
+        let fortress_set = structure_set_containing(StructureKeys::Fortress).unwrap();
+        let bastion_set = structure_set_containing(StructureKeys::BastionRemnant).unwrap();
         assert_eq!(fortress_set, bastion_set);
         assert_eq!(StructureSet::NAMES[fortress_set], "nether_complexes");
     }
@@ -551,27 +500,6 @@ mod tests {
         assert!(members.contains(&StructureKeys::VillageTaiga));
     }
 
-    /// Vanilla computes the biome distance as `Mth.floor(Mth.sqrt((float)
-    /// distSqr))`; this 4137.9997 block distance rounds up through `f32`.
-    #[test]
-    fn biome_distance_rounds_through_f32() {
-        let origin = BlockPos::new(0, 0, 0);
-        assert_eq!(
-            absolute_distance(&origin, &BlockPos::new(1, 2871, 2980)),
-            4138
-        );
-    }
-
-    /// Paper bounds poi candidates by the 3D radius, so a poi 250 blocks up
-    /// and 250 blocks out stays outside the search even though it is inside
-    /// the x/z square.
-    #[test]
-    fn poi_search_is_bounded_by_3d_radius() {
-        let origin = BlockPos::new(0, 64, 0);
-        assert!(poi_within_radius(&origin, &BlockPos::new(250, 64, 0)));
-        assert!(!poi_within_radius(&origin, &BlockPos::new(250, 314, 0)));
-    }
-
     /// Every structure the command can name must belong to a set, or it has no
     /// placement to search and would silently never be found.
     #[test]
@@ -579,23 +507,9 @@ mod tests {
         for name in StructureKeys::all_names() {
             let key = StructureKeys::from_name(name).expect("known structure name");
             assert!(
-                !structure_sets_containing(key).is_empty(),
+                structure_set_containing(key).is_some(),
                 "{name} is in no structure set"
             );
-        }
-    }
-
-    /// Every set that lists a structure must be returned for it: the reverse
-    /// lookup has to cover all of a structure's placements, not just the first.
-    #[test]
-    fn all_sets_containing_a_structure_are_returned() {
-        for (index, set) in StructureSet::ALL.iter().enumerate() {
-            for entry in set.structures {
-                assert!(
-                    structure_sets_containing(entry.structure).contains(&index),
-                    "set {index} lists a structure whose reverse lookup omits it"
-                );
-            }
         }
     }
 }

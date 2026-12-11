@@ -175,7 +175,6 @@ impl RedstoneGateBlock<ComparatorLikeProperties> for ComparatorBlock {
         let props = ComparatorLikeProperties::from_state_id(state.id);
 
         if i != j || props.powered != self.has_power(world, pos, state, block) {
-            // Vanilla ComparatorBlock: shouldPrioritize ? HIGH : NORMAL (DiodeBlock.java:207-211).
             let priority =
                 if RedstoneGateBlock::is_target_not_aligned(self, world, pos, state, block) {
                     TickPriority::High
@@ -220,10 +219,7 @@ impl RedstoneGateBlock<ComparatorLikeProperties> for ComparatorBlock {
         let mut target_pos = pos.offset(facing.to_offset());
         let (target_block, target_state) = world.get_block_and_state(&target_pos);
 
-        // Vanilla DaylightDetectorBlock is a signal source with analog output, but the
-        // generated HAS_ANALOG_OUTPUT_SIGNAL flag is missing for it. Accept it explicitly
-        // so a comparator reads its POWER instead of the block behind it.
-        if target_state.has_analog_output_signal() || target_block == &Block::DAYLIGHT_DETECTOR {
+        if target_state.has_analog_output_signal() {
             result_signal = world
                 .block_registry
                 .get_pumpkin_block(target_block.id)
@@ -276,7 +272,7 @@ impl RedstoneGateBlock<ComparatorLikeProperties> for ComparatorBlock {
         result_signal
     }
 
-    fn get_update_delay_internal(&self, _state_id: BlockStateId, _block: &Block) -> u32 {
+    fn get_update_delay_internal(&self, _state_id: BlockStateId, _block: &Block) -> u8 {
         2 // Vanilla Delay
     }
 }

@@ -663,14 +663,7 @@ mod tests {
             "tower_top",
         ] {
             let template = get_template(&format!("end_city/{name}")).unwrap();
-            let states: std::collections::HashSet<
-                &crate::generation::structure::template::PaletteEntry,
-            > = template
-                .blocks()
-                .iter()
-                .map(|block| &*block.state)
-                .collect();
-            for palette in states {
+            for palette in &template.palette {
                 for rotation in [
                     Rotation::None,
                     Rotation::Clockwise90,

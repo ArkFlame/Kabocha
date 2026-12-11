@@ -278,6 +278,11 @@ fn replace_entity_slots(
                     .put(&eq, item_stack.clone());
                 living.send_equipment_changes(&[(eq, item_stack.clone())]);
                 used_items.push(item_stack);
+            } else if entity
+                .get_mob()
+                .is_some_and(|mob| mob.set_inventory_slot(mojang_slot, item_stack.clone()))
+            {
+                used_items.push(item_stack);
             }
         }
     }
@@ -385,7 +390,6 @@ impl CommandExecutor for LootExecutor {
                         f64::from(pos.0.z) + 0.5,
                     )),
                     tool: Some(tool_stack.unwrap_or_else(|| ItemStack::EMPTY.clone())),
-                    block_entity: context.world().get_block_entity(&pos),
                     ..Default::default()
                 };
                 let seed: i64 = rand::random();
@@ -446,13 +450,7 @@ impl CommandExecutor for LootExecutor {
                                 .as_ref()
                                 .map(|player| player.as_ref() as &dyn crate::entity::EntityBase),
                             position: Some(entity.get_entity().pos.load()),
-                            is_on_fire: Some(
-                                entity
-                                    .get_entity()
-                                    .fire_ticks
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                    > 0,
-                            ),
+                            is_on_fire: Some(entity.is_on_fire()),
                             ..params.clone()
                         };
                         let seed: i64 = rand::random();

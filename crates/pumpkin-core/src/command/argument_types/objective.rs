@@ -7,7 +7,7 @@ use crate::command::{
     string_reader::StringReader,
     suggestion::suggestions::{Suggestions, SuggestionsBuilder},
 };
-use crate::world::scoreboard::{Scoreboard, ScoreboardObjective, resolve_criterion};
+use crate::world::scoreboard::{Scoreboard, ScoreboardObjective};
 use pumpkin_data::translation;
 use pumpkin_util::text::TextComponent;
 
@@ -20,10 +20,6 @@ pub(crate) const OBJECTIVE_READ_ONLY_ERROR: CommandErrorType<1> = CommandErrorTy
     translation::java::ARGUMENTS_OBJECTIVE_READONLY,
     translation::java::ARGUMENTS_OBJECTIVE_READONLY,
 );
-
-pub(crate) fn criterion_is_read_only(criterion: &str) -> bool {
-    resolve_criterion(criterion).is_some_and(|resolved| resolved.read_only)
-}
 
 /// Represents an argument type parsing a scoreboard objective name.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -46,26 +42,19 @@ impl ArgumentType<CommandSource> for ObjectiveArgumentType {
         context: &CommandContext,
         mut builder: SuggestionsBuilder,
     ) -> Suggestions {
-        // Vanilla suggests nothing when the source is not a server command
-        // source; a source without a world has no scoreboard to read either.
-        let Some(world) = context.source.world.as_ref() else {
-            return builder.build();
-        };
-        let scoreboard = world
+        let scoreboard = context
+            .world()
             .scoreboard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for objective_name in scoreboard.get_objectives().keys() {
-            // Vanilla filters these names with `SharedSuggestionProvider.suggest`,
-            // which matches per segment (`.`/`_`/`/`), not a plain prefix.
             builder = builder.filter_and_suggest_one(objective_name.as_str());
         }
         builder.build()
     }
 
     fn examples(&self) -> Vec<String> {
-        // Vanilla `ObjectiveArgument.EXAMPLES`.
-        vec!["foo".to_string(), "*".to_string(), "012".to_string()]
+        vec!["objective".to_string(), "trigger_obj".to_string()]
     }
 }
 
@@ -94,7 +83,11 @@ impl ObjectiveArgumentType {
     ) -> Result<&'a ScoreboardObjective, CommandSyntaxError> {
         let objective = Self::objective_or_error(scoreboard, name)?;
         // These are the six criteria registered as read-only by vanilla ObjectiveCriteria.
-        if criterion_is_read_only(&objective.criterion) {
+        let read_only = matches!(
+            objective.criterion.as_str(),
+            "health" | "food" | "air" | "armor" | "xp" | "level"
+        );
+        if read_only {
             return Err(OBJECTIVE_READ_ONLY_ERROR
                 .create_without_context(TextComponent::text(name.to_string())));
         }

@@ -126,6 +126,22 @@ impl BlockEntity for ChiseledBookshelfBlockEntity {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn apply_item_components(&self, stack: &ItemStack) {
+        let mut items = self
+            .items
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::apply_container_items_to_slice(stack, &mut *items);
+    }
+
+    fn collect_pick_item_components(&self, stack: &mut ItemStack) {
+        let items = self
+            .items
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::collect_container_items_from_slice(&*items, stack);
+    }
 }
 
 impl ChiseledBookshelfBlockEntity {
@@ -246,16 +262,6 @@ impl ChiseledBookshelfBlockEntity {
         self.mark_dirty();
         res
     }
-
-    /// Vanilla reads occupancy from the block-entity stack, not the blockstate slot flags.
-    #[must_use]
-    pub fn has_book(&self, slot: usize) -> bool {
-        let items = self
-            .items
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        items.get(slot).is_some_and(|stack| !stack.is_empty())
-    }
 }
 
 impl Inventory for ChiseledBookshelfBlockEntity {
@@ -294,23 +300,8 @@ impl Inventory for ChiseledBookshelfBlockEntity {
         removed
     }
 
-    fn remove_stack_specific(&self, slot: usize, amount: u8) -> ItemStack {
-        let removed = {
-            let mut items = self
-                .items
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !items[slot].is_empty() && amount > 0 {
-                items[slot].split(amount)
-            } else {
-                ItemStack::EMPTY.clone()
-            }
-        };
-        if !removed.is_empty() {
-            self.sync_state_if_attached(slot);
-        }
-        self.mark_dirty();
-        removed
+    fn remove_stack_specific(&self, slot: usize, _amount: u8) -> ItemStack {
+        self.remove_stack(slot)
     }
 
     fn set_stack(&self, slot: usize, stack: ItemStack) {
@@ -386,60 +377,5 @@ impl Clearable for ChiseledBookshelfBlockEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         items.fill_with(|| ItemStack::EMPTY.clone());
         self.mark_dirty();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pumpkin_data::item::Item;
-
-    #[test]
-    fn has_book_tracks_slot_and_respects_amount() {
-        let shelf = ChiseledBookshelfBlockEntity::new(BlockPos::new(0, 64, 0));
-        assert!(!shelf.has_book(0));
-
-        shelf.set_book(0, ItemStack::new(1, &Item::BOOK));
-        assert!(shelf.has_book(0));
-
-        // amount == 0 is a no-op (vanilla split(0) yields an empty stack).
-        assert!(shelf.remove_book(0, 0).is_empty());
-        assert!(shelf.has_book(0));
-
-        let removed = shelf.remove_book(0, 1);
-        assert_eq!(removed.item_count, 1);
-        assert!(!shelf.has_book(0));
-
-        // Removing again from the now-empty slot stays empty (vanilla PASS).
-        assert!(shelf.remove_book(0, 1).is_empty());
-        assert!(!shelf.has_book(0));
-    }
-
-    #[test]
-    fn has_book_is_false_for_out_of_range_slot() {
-        let shelf = ChiseledBookshelfBlockEntity::new(BlockPos::new(0, 64, 0));
-        assert!(!shelf.has_book(ChiseledBookshelfBlockEntity::INVENTORY_SIZE));
-    }
-
-    #[test]
-    fn set_stack_and_hopper_validity_follow_bookshelf_rules() {
-        let shelf = ChiseledBookshelfBlockEntity::new(BlockPos::new(0, 64, 0));
-        let book = ItemStack::new(1, &Item::BOOK);
-
-        // Only bookshelf-books may enter an empty, in-range slot (vanilla setStack tag gate).
-        assert!(shelf.is_valid_slot_for(0, &book));
-        assert!(!shelf.is_valid_slot_for(0, &ItemStack::new(1, &Item::STICK)));
-        assert!(!shelf.is_valid_slot_for(ChiseledBookshelfBlockEntity::INVENTORY_SIZE, &book));
-
-        shelf.set_stack(0, book.clone());
-        assert!(shelf.has_book(0));
-        assert_eq!(shelf.get_stack(0).item.id, book.item.id);
-        // An occupied slot is no longer a valid hopper target.
-        assert!(!shelf.is_valid_slot_for(0, &book));
-
-        // setStack(EMPTY) clears the slot, matching vanilla's empty-stack removal.
-        shelf.set_stack(0, ItemStack::EMPTY.clone());
-        assert!(!shelf.has_book(0));
-        assert!(shelf.is_valid_slot_for(0, &book));
     }
 }

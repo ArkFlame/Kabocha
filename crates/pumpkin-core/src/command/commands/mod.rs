@@ -16,7 +16,7 @@ mod clear;
 mod clone;
 mod compute;
 mod damage;
-pub(crate) mod data;
+mod data;
 mod datapack;
 mod debug;
 pub mod defaultgamemode;
@@ -54,8 +54,6 @@ mod playsound;
 mod plugin;
 mod plugins;
 mod posteffect;
-#[cfg(profiler)]
-mod profiler;
 mod pumpkin;
 mod raid;
 mod random;
@@ -116,8 +114,6 @@ pub fn default_dispatcher(
     banlist::register(&mut dispatcher, registry);
     difficulty::register(&mut dispatcher, registry);
     debug::register(&mut dispatcher, registry);
-    #[cfg(profiler)]
-    profiler::register(&mut dispatcher, registry);
     dialog::register(&mut dispatcher, registry);
     execute::register(&mut dispatcher, registry);
     fillbiome::register(&mut dispatcher, registry);
@@ -305,13 +301,11 @@ fn resolve_permission_node(
 
 fn register_permissions(registry: &PermissionRegistry) {
     // Register our entity selector permission as well.
-    // Vanilla only lets permission level 2 use `@a`/`@e`/`@r`, so a regular player can't
-    // target everyone with `/msg @a`; console and command blocks are at least level 2.
     registry
         .register_permission(Permission::new(
             "minecraft:command.selector",
             "Allows a player to use selector variables",
-            PermissionDefault::Op(PermissionLvl::Two),
+            PermissionDefault::Allow,
         ))
         .unwrap_or_else(|e| tracing::warn!("{e}"));
     // Checked with vanilla's isOp mapped to level One, see `NBT_PLACE_PERMISSION`.

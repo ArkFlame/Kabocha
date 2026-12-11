@@ -7,11 +7,11 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use pumpkin_world::level::SyncChunk;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     num::NonZero,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -35,7 +35,6 @@ pub use chunk_sender::{ChunkSendOutcome, ChunkSender};
 pub mod java;
 pub mod lan_broadcast;
 pub mod packet_limiter;
-pub mod rate_limit;
 pub use packet_limiter::PacketRateLimiter;
 pub mod management;
 mod proxy;
@@ -103,32 +102,6 @@ pub struct PlayerConfig {
     pub server_listing: bool,
 }
 
-impl PlayerConfig {
-    /// The transient configuration used before the client reports its own settings.
-    ///
-    /// Vanilla starts with `modelCustomisation = 0` (`ClientInformation.createDefault()`) and
-    /// the server's configured view distance, so seed both instead of hardcoded placeholders.
-    #[must_use]
-    pub fn for_server(server: &Server) -> Self {
-        Self {
-            view_distance: server.advanced_config.networking.java.view_distance,
-            ..Self::default()
-        }
-    }
-}
-
-/// Smallest view distance vanilla's chunk map uses for a player.
-pub const MIN_CLIENT_VIEW_DISTANCE: i8 = 2;
-
-/// Converts the signed byte a client sends in `ClientInformation` into a view distance.
-///
-/// Vanilla keeps the raw signed byte and clamps the effective distance to at least 2.
-/// Casting the raw value straight to `u8` would wrap negative values into large distances.
-#[must_use]
-pub fn client_view_distance(raw: i8) -> NonZero<u8> {
-    NonZero::new(raw.max(MIN_CLIENT_VIEW_DISTANCE) as u8).unwrap_or(NonZero::<u8>::MIN)
-}
-
 impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
@@ -136,8 +109,7 @@ impl Default for PlayerConfig {
             view_distance: NonZero::new(8).unwrap_or(NonZero::<u8>::MIN),
             chat_mode: ChatMode::Enabled,
             chat_colors: true,
-            // Vanilla ClientInformation.createDefault() uses modelCustomisation = 0.
-            skin_parts: 0,
+            skin_parts: 0x7F,
             main_hand: Hand::Right,
             text_filtering: false,
             server_listing: false,
@@ -153,17 +125,6 @@ pub enum PacketHandlerResult {
 /// Maximum payload bytes that may be queued for a client before it is considered stalled/overflowing and disconnected.
 pub const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024; // 64 MB
 
-/// Vanilla clamps a client supplied position to these bounds in its movement
-/// handlers before using it, so every handler that accepts one does the same.
-pub(crate) const fn clamp_horizontal_position(pos: f64) -> f64 {
-    pos.clamp(-3.0E7, 3.0E7)
-}
-
-/// See [`clamp_horizontal_position`].
-pub(crate) const fn clamp_vertical_position(pos: f64) -> f64 {
-    pos.clamp(-2.0E7, 2.0E7)
-}
-
 /// Defensively decrement an atomic pending byte counter without underflowing.
 #[inline]
 pub fn decrement_pending_bytes(pending_bytes: &AtomicUsize, bytes: usize) {
@@ -172,35 +133,63 @@ pub fn decrement_pending_bytes(pending_bytes: &AtomicUsize, bytes: usize) {
     });
 }
 
-/// Locks a mutex that is held for a moment at a time and that many tick threads take at
-/// once: retrying briefly is far cheaper than parking the thread.
-pub(crate) fn lock_briefly<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    const SPINS: u32 = 64;
-    for _ in 0..SPINS {
-        match mutex.try_lock() {
-            Ok(guard) => return guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
-        }
-    }
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Server-side connection state for a simulated player.
+#[derive(Default)]
+pub struct SimulatedPlayerClient {
+    list_visible: AtomicBool,
+    persistent: bool,
 }
 
-/// This is just a Wrapper for both Java & Bedrock connections
+/// The connection used by a player.
 #[expect(clippy::large_enum_variant)]
 #[repr(C)]
 pub enum ClientPlatform {
     Java(JavaClient),
     Bedrock(Arc<BedrockClient>),
+    SimulatedPlayer(SimulatedPlayerClient),
 }
 
 impl ClientPlatform {
+    pub(crate) fn simulated_player(persistent: bool) -> Self {
+        Self::SimulatedPlayer(SimulatedPlayerClient {
+            persistent,
+            ..SimulatedPlayerClient::default()
+        })
+    }
+
+    pub(crate) const fn should_persist_player_data(&self) -> bool {
+        match self {
+            Self::SimulatedPlayer(client) => client.persistent,
+            Self::Java(_) | Self::Bedrock(_) => true,
+        }
+    }
+
+    pub(crate) fn visible_in_list(&self) -> bool {
+        match self {
+            Self::SimulatedPlayer(client) => client.list_visible.load(Ordering::Relaxed),
+            Self::Java(_) | Self::Bedrock(_) => true,
+        }
+    }
+
+    pub(crate) fn set_simulated_player_list_visible(&self, visible: bool) {
+        if let Self::SimulatedPlayer(client) = self {
+            client.list_visible.store(visible, Ordering::Relaxed);
+        }
+    }
+
     pub fn address(&self) -> SocketAddr {
         match self {
             Self::Java(java) => java.address,
             Self::Bedrock(bedrock) => bedrock.address,
+            Self::SimulatedPlayer(_) => SocketAddr::from(([127, 0, 0, 1], 0)),
+        }
+    }
+
+    /// Returns the client's network IP, if it has a connection.
+    pub(crate) fn remote_ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::SimulatedPlayer(_) => None,
+            Self::Java(_) | Self::Bedrock(_) => Some(self.address().ip()),
         }
     }
 
@@ -229,27 +218,29 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.is_closed(),
             Self::Bedrock(bedrock) => bedrock.is_closed(),
+            Self::SimulatedPlayer(_) => false,
         }
     }
 
     pub fn java_version(&self) -> JavaMinecraftVersion {
         match self {
             Self::Java(java) => java.version.load(),
-            Self::Bedrock(_) => JavaMinecraftVersion::Unknown,
+            Self::Bedrock(_) | Self::SimulatedPlayer(_) => JavaMinecraftVersion::Unknown,
         }
     }
 
     pub fn bedrock_version(&self) -> BedrockMinecraftVersion {
         match self {
-            Self::Java(_) => BedrockMinecraftVersion::Unknown,
+            Self::Java(_) | Self::SimulatedPlayer(_) => BedrockMinecraftVersion::Unknown,
             Self::Bedrock(bedrock) => bedrock.version.load(),
         }
     }
 
-    pub fn set_player(&self, player: &Arc<Player>) {
+    pub fn set_player(&self, player: Arc<Player>) {
         match self {
             Self::Java(java) => java.set_player(player),
             Self::Bedrock(bedrock) => bedrock.set_player(player),
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -257,6 +248,7 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.clear_player(),
             Self::Bedrock(bedrock) => bedrock.clear_player(),
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -265,6 +257,7 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.pending_bytes.load(Ordering::Relaxed),
             Self::Bedrock(bedrock) => bedrock.pending_bytes.load(Ordering::Relaxed),
+            Self::SimulatedPlayer(_) => 0,
         }
     }
 
@@ -276,6 +269,7 @@ impl ClientPlatform {
             Self::Bedrock(bedrock) => {
                 bedrock.try_enqueue_packet_data(packet_data);
             }
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -289,6 +283,7 @@ impl ClientPlatform {
             Self::Bedrock(bedrock) => {
                 bedrock.try_enqueue_packet_data_unobserved(packet_data);
             }
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -296,6 +291,7 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.await_close_interrupt().await,
             Self::Bedrock(bedrock) => bedrock.await_close_interrupt().await,
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -307,6 +303,7 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.spawn_task(task),
             Self::Bedrock(bedrock) => bedrock.spawn_task(task),
+            Self::SimulatedPlayer(_) => None,
         }
     }
 
@@ -326,6 +323,7 @@ impl ClientPlatform {
                     bedrock.enqueue_packet(data).await;
                 }
             }
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -334,28 +332,22 @@ impl ClientPlatform {
         je_packet: &J,
         be_packet: &B,
     ) {
-        let _ = self.try_enqueue_packet_editioned_result(je_packet, be_packet);
+        self.try_queue_packet_editioned(je_packet, be_packet);
     }
-    /// Queues one packet per client edition. `Err(())` when encoding fails for the client's
-    /// edition, `Ok(false)` when the outgoing queue rejected the packet.
-    #[expect(
-        clippy::result_unit_err,
-        reason = "Err(()) only signals a failed encode; callers ignore the payload"
-    )]
-    pub fn try_enqueue_packet_editioned_result<J: ClientPacket, B: BClientPacket>(
+
+    pub(crate) fn try_queue_packet_editioned<J: ClientPacket, B: BClientPacket>(
         &self,
         je_packet: &J,
         be_packet: &B,
-    ) -> Result<bool, ()> {
+    ) -> bool {
         match self {
-            Self::Java(java) => {
-                let data = java.serialize_packet(je_packet).map_err(|_| ())?;
-                Ok(java.try_enqueue_packet_data(data))
-            }
-            Self::Bedrock(bedrock) => {
-                let data = bedrock.serialize_packet(be_packet).map_err(|_| ())?;
-                Ok(bedrock.try_enqueue_packet_data(data))
-            }
+            Self::Java(java) => java
+                .serialize_packet(je_packet)
+                .is_ok_and(|data| java.try_enqueue_packet_data(data)),
+            Self::Bedrock(bedrock) => bedrock
+                .serialize_packet(be_packet)
+                .is_ok_and(|data| bedrock.try_queue_packet_data(data)),
+            Self::SimulatedPlayer(_) => false,
         }
     }
 
@@ -363,6 +355,7 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.enqueue_packet(packet_data).await,
             Self::Bedrock(bedrock) => bedrock.enqueue_packet(packet_data).await,
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -370,13 +363,19 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.try_enqueue_packet(packet_data),
             Self::Bedrock(bedrock) => bedrock.try_enqueue_packet(packet_data),
+            Self::SimulatedPlayer(_) => {}
         }
+    }
+
+    pub fn try_enqueue_spawn_packet(&self, entity: &Arc<dyn crate::entity::EntityBase>) {
+        self.enqueue_spawn_packet(entity);
     }
 
     pub fn enqueue_spawn_packet(&self, entity: &Arc<dyn crate::entity::EntityBase>) {
         match self {
             Self::Java(java) => entity.send_java_spawn_packet(java),
             Self::Bedrock(bedrock) => entity.send_bedrock_spawn_packet(bedrock),
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -385,6 +384,7 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.send_chunks(chunks).await,
             Self::Bedrock(bedrock) => bedrock.send_chunks(chunks, None).await,
+            Self::SimulatedPlayer(_) => ChunkSendOutcome::default(),
         }
     }
 
@@ -392,6 +392,7 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.send_packet_now(packet_data).await,
             Self::Bedrock(bedrock) => bedrock.send_game_packet(packet_data).await,
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -411,6 +412,7 @@ impl ClientPlatform {
                     bedrock.send_game_packet(data).await;
                 }
             }
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -422,6 +424,7 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.try_kick(message),
             Self::Bedrock(bedrock) => bedrock.try_kick(reason, message.clone().get_text()),
+            Self::SimulatedPlayer(_) => {}
         }
     }
 
@@ -429,74 +432,43 @@ impl ClientPlatform {
         match self {
             Self::Java(java) => java.kick(message).await,
             Self::Bedrock(bedrock) => bedrock.kick(reason, message.get_text()).await,
+            Self::SimulatedPlayer(_) => {}
         }
     }
-}
-
-/// Vanilla uses SimpleDateFormat("yyyy-MM-dd 'at' HH:mm:ss z") in the system zone;
-/// the time crate has no named zones, so a zero offset renders as UTC and other offsets stay numeric.
-fn format_ban_expiration(expires: time::OffsetDateTime, local_offset: time::UtcOffset) -> String {
-    const FORMAT_DATE_TIME: &[time::format_description::FormatItem<'static>] =
-        time::macros::format_description!("[year]-[month]-[day] at [hour]:[minute]:[second]");
-    const FORMAT_OFFSET: &[time::format_description::FormatItem<'static>] =
-        time::macros::format_description!("[offset_hour sign:mandatory]:[offset_minute]");
-
-    let local = expires.to_offset(local_offset);
-    let date_time = local.format(FORMAT_DATE_TIME).unwrap_or_default();
-    let zone = if local_offset == time::UtcOffset::UTC {
-        "UTC".to_string()
-    } else {
-        local.format(FORMAT_OFFSET).unwrap_or_default()
-    };
-    format!("{date_time} {zone}")
 }
 
 pub async fn can_not_join(
     profile: &GameProfile,
     address: &SocketAddr,
-    server: &Arc<Server>,
+    server: &Server,
 ) -> Option<TextComponent> {
-    let local_offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    const FORMAT_DESCRIPTION: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
+        "[year]-[month]-[day] at [hour]:[minute]:[second] [offset_hour sign:mandatory]:[offset_minute]"
+    );
 
-    let ban_entry = server
+    let mut banned_players = server
         .data
         .banned_player_list
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_entry(profile)
-        .map(|entry| (entry.reason.clone(), entry.expires));
-    if let Some((reason, expires)) = ban_entry {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = banned_players.get_entry(profile) {
         let text = TextComponent::translate_cross(
             translation::java::MULTIPLAYER_DISCONNECT_BANNED_REASON,
             translation::java::MULTIPLAYER_DISCONNECT_BANNED_REASON,
-            [TextComponent::text(reason)],
+            [TextComponent::text(entry.reason.clone())],
         );
-        let kick_message = match expires {
+        return Some(match entry.expires {
             Some(expires) => text.add_child(TextComponent::translate_cross(
                 translation::java::MULTIPLAYER_DISCONNECT_BANNED_EXPIRATION,
                 translation::java::MULTIPLAYER_DISCONNECT_BANNED_EXPIRATION,
-                [TextComponent::text(format_ban_expiration(
-                    expires,
-                    local_offset,
-                ))],
+                [TextComponent::text(
+                    expires.format(FORMAT_DESCRIPTION).unwrap_or_default(),
+                )],
             )),
             None => text,
-        };
-        let mut event =
-            crate::plugin::api::events::player::banned_player_join::BannedPlayerJoinEvent {
-                player_name: profile.name.clone(),
-                player_uuid: profile.id,
-                ip_address: *address,
-                kick_message,
-                cancelled: false,
-            };
-        server.plugin_manager.fire(server, &mut event).await;
-        if event.cancelled {
-            // The plugin ignored the ban (e.g. unbanned the player), allow the join.
-            return None;
-        }
-        return Some(event.kick_message);
+        });
     }
+    drop(banned_players);
 
     if server.white_list.load(Ordering::Relaxed) {
         let ops = server
@@ -535,10 +507,9 @@ pub async fn can_not_join(
             Some(expires) => text.add_child(TextComponent::translate_cross(
                 translation::java::MULTIPLAYER_DISCONNECT_BANNED_IP_EXPIRATION,
                 translation::java::MULTIPLAYER_DISCONNECT_BANNED_IP_EXPIRATION,
-                [TextComponent::text(format_ban_expiration(
-                    expires,
-                    local_offset,
-                ))],
+                [TextComponent::text(
+                    expires.format(FORMAT_DESCRIPTION).unwrap_or_default(),
+                )],
             )),
             None => text,
         });
@@ -563,13 +534,11 @@ pub enum EncryptionError {
     VerifyTokenMismatch,
 }
 
-/// Vanilla's `StringUtil.isValidPlayerName`: at most 16 characters, each from `!` to `~`.
-/// Non-ASCII names pass a length check but vanilla rejects them, so the byte scan doubles as
-/// the length and charset check (a valid name is ASCII, so bytes equal characters).
 fn is_valid_player_name(name: &str) -> bool {
-    // Vanilla treats an absent or empty name as invalid (StringUtil.isNullOrEmpty), and so does
-    // Paper's PlayerProfile#isValidName; only then is the length/character check applied.
-    !name.is_empty() && name.len() <= 16 && name.as_bytes().iter().all(u8::is_ascii_graphic)
+    if name.len() > 16 {
+        return false;
+    }
+    !name.chars().any(|c| c.is_control() || c == ' ')
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -726,40 +695,7 @@ pub enum DisconnectReason {
 
 #[cfg(test)]
 mod tests {
-    use crate::net::{client_view_distance, is_valid_player_name, offline_uuid};
-
-    /// Boundary values for the client view distance byte. Negative and zero values
-    /// must clamp to vanilla's minimum of 2 instead of wrapping through `as u8`.
-    #[test]
-    fn client_view_distance_clamps_signed_byte() {
-        for (raw, expected) in [
-            (i8::MIN, 2),
-            (-1, 2),
-            (0, 2),
-            (1, 2),
-            (2, 2),
-            (8, 8),
-            (i8::MAX, 127),
-        ] {
-            assert_eq!(client_view_distance(raw).get(), expected, "raw {raw}");
-        }
-    }
-
-    /// Vanilla ban-expiration z field renders UTC for a zero offset and the date/time in the
-    /// system zone; named zones beyond UTC need tz data that the time crate does not carry.
-    #[test]
-    fn ban_expiration_renders_utc_name_and_local_time() {
-        let expires = time::macros::datetime!(2027-01-15 05:20:00 UTC);
-        assert_eq!(
-            super::format_ban_expiration(expires, time::UtcOffset::UTC),
-            "2027-01-15 at 05:20:00 UTC"
-        );
-        let plus_one = time::UtcOffset::from_hms(1, 0, 0).unwrap_or(time::UtcOffset::UTC);
-        assert_eq!(
-            super::format_ban_expiration(expires, plus_one),
-            "2027-01-15 at 06:20:00 +01:00"
-        );
-    }
+    use crate::net::{is_valid_player_name, offline_uuid};
 
     /// Expected values come from vanilla `UUIDUtil.createOfflinePlayerUUID`.
     #[test]
@@ -807,23 +743,23 @@ mod tests {
         );
     }
 
-    /// Vanilla's `StringUtil.isValidPlayerName` only accepts `!` to `~`, so CJK is rejected.
+    /// Test case for allowed high-codepoint Unicode characters (like Chinese/CJK).
     #[test]
-    fn invalid_unicode_chinese() {
+    fn valid_unicode_chinese() {
         let name = "玩家一号"; // 4 characters, 12 bytes
         assert!(
-            !is_valid_player_name(name),
-            "Chinese characters should be invalid"
+            is_valid_player_name(name),
+            "Chinese characters should be valid"
         );
     }
 
-    /// A mix of ASCII and non-ASCII is rejected too.
+    /// Test case for a mix of valid ASCII and Unicode characters.
     #[test]
-    fn invalid_mixed_chars() {
+    fn valid_mixed_chars() {
         let name = "Player_玩家"; // 9 characters
         assert!(
-            !is_valid_player_name(name),
-            "Mixed ASCII and Unicode should be invalid"
+            is_valid_player_name(name),
+            "Mixed ASCII and Unicode should be valid"
         );
     }
 
@@ -857,11 +793,14 @@ mod tests {
         );
     }
 
-    /// Vanilla rejects a null or empty name (StringUtil.isNullOrEmpty) before any length or
-    /// character check, so an empty login name must never produce a profile.
+    /// Test case for an empty string (length 0, but included for completeness).
     #[test]
     fn invalid_empty_string() {
-        assert!(!is_valid_player_name(""), "Empty string should be invalid");
+        let name = "";
+        assert!(
+            is_valid_player_name(name),
+            "Empty string should be valid (length <= 16 and no invalid chars)"
+        );
     }
 
     /// Test case for a name containing a control character (e.g., Null, codepoint 0).

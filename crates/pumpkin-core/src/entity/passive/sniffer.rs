@@ -1,12 +1,9 @@
-mod ai;
-
 use std::sync::{
     Arc,
-    atomic::{AtomicI32, Ordering::Relaxed},
+    atomic::{AtomicI32, Ordering},
 };
 
 use pumpkin_data::BlockState;
-use pumpkin_data::attributes::Attributes;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::{EntityStatus, EntityType};
 use pumpkin_data::game_event::GameEvent;
@@ -14,7 +11,6 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
-use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_util::math::boundingbox::EntityDimensions;
@@ -28,44 +24,24 @@ use crate::entity::{
     ai::{
         brain::{
             Brain, BrainState,
-            memory::{NearestVisibleLivingEntities, PackedMemories, global_pos::GlobalPos, types},
+            memory::{GlobalPos, PackedMemories, types},
         },
-        pathfinder::{
-            GroundPathNavigation, Navigator, PathNavigationTrait, node::PathType,
-            node_evaluator::MobData, path::Path,
-        },
+        pathfinder::node::PathType,
         util::land_random_pos,
     },
     item::ItemEntity,
-    living::LivingEntity,
-    mob::{Mob, MobEntity},
+    mob::{Mob, MobEntity, drop_from_gift_loot_table},
     passive::animal::Animal,
     player::Player,
-};
-use crate::plugin::api::events::{
-    entity::{entity_drop_item::EntityDropItemEvent, entity_spawn::EntitySpawnEvent},
-    world::generic_game::GenericGameEvent,
+    r#type::from_type,
 };
 use crate::world::game_event::GameEventContext;
-use crate::world::loot::{LootContextParameters, generate_loot_from_handle};
 
+pub(crate) mod ai;
+
+const SNIFFER_DIGGING_LOOT_TABLE: &str = "minecraft:gameplay/sniffer_digging";
 pub const SNIFFER_BABY_START_AGE: i32 = -48000;
 pub const DIGGING_DROP_SEED_OFFSET_TICKS: i32 = 120;
-const DIGGING_BB_HEIGHT_OFFSET: f32 = 0.4;
-const DIGGING_DIMENSIONS_EYE_HEIGHT: f32 = 0.81;
-const MAX_EXPLORED_POSITIONS: usize = 20;
-const HEAD_DISTANCE: f64 = 2.25;
-
-/// Vanilla `storeExploredPosition` keeps at most 20 previous entries and then prepends the new
-/// one, so the memory settles at 21 positions rather than 20.
-fn prepend_capped<T: Copy>(newest: T, previous: impl Iterator<Item = T>, limit: usize) -> Vec<T> {
-    let mut out = Vec::with_capacity(limit + 1);
-    out.push(newest);
-    out.extend(previous.take(limit));
-    out
-}
-const MAX_HEAD_Y_ROT: f32 = 50.0;
-const DIGGING_LOOT_TABLE: &str = "minecraft:gameplay/sniffer_digging";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(i32)]
@@ -98,38 +74,11 @@ impl SnifferState {
     pub const fn id(self) -> i32 {
         self as i32
     }
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Idling => "idling",
-            Self::FeelingHappy => "feeling_happy",
-            Self::Scenting => "scenting",
-            Self::Sniffing => "sniffing",
-            Self::Searching => "searching",
-            Self::Digging => "digging",
-            Self::Rising => "rising",
-        }
-    }
-
-    #[must_use]
-    pub fn from_name(name: &str) -> Self {
-        match name {
-            "feeling_happy" => Self::FeelingHappy,
-            "scenting" => Self::Scenting,
-            "sniffing" => Self::Sniffing,
-            "searching" => Self::Searching,
-            "digging" => Self::Digging,
-            "rising" => Self::Rising,
-            _ => Self::Idling,
-        }
-    }
-
-    const fn can_mate(self) -> bool {
-        matches!(self, Self::Idling | Self::Scenting | Self::FeelingHappy)
-    }
 }
 
+/// Represents a Sniffer, a large passive mob that digs up ancient seeds.
+///
+/// Wiki: <https://minecraft.wiki/w/Sniffer>
 pub struct SnifferEntity {
     pub mob_entity: MobEntity,
     pub ageable_data: AgeableData,
@@ -139,265 +88,236 @@ pub struct SnifferEntity {
 
 impl SnifferEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let mut mob_entity = MobEntity::new(entity);
-        let mut navigation = GroundPathNavigation::new();
-        navigation.set_can_float(true);
-        navigation.set_pathfinding_malus(PathType::Water, -1.0);
-        navigation.set_pathfinding_malus(PathType::DangerPowderSnow, -1.0);
-        navigation.set_pathfinding_malus(PathType::DamageCautious, -1.0);
-        navigation.inner.on_pathfinding_start = Some(Self::on_pathfinding_start);
-        mob_entity.navigator = std::sync::Mutex::new(Navigator::new(navigation));
-        Arc::new(Self {
+        let mob_entity = MobEntity::new(entity);
+        let sniffer = Self {
             mob_entity,
             ageable_data: AgeableData::default(),
-            state: AtomicI32::new(SnifferState::Idling as i32),
+            state: AtomicI32::new(SnifferState::Idling.id()),
             drop_seed_at_tick: AtomicI32::new(0),
-        })
-    }
+        };
+        let mob_arc = Arc::new(sniffer);
 
-    pub(in crate::entity) fn on_pathfinding_start(entity: &LivingEntity, data: &mut MobData) {
-        if entity.entity.fire_ticks.load(Relaxed) > 0 || entity.is_in_water() {
-            data.set_pathfinding_malus(PathType::Water, 0.0);
-        }
+        {
+            let mut navigator = mob_arc
+                .mob_entity
+                .navigator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            navigator.set_can_float(true);
+            navigator.set_pathfinding_malus(PathType::Water, -1.0);
+            navigator.set_pathfinding_malus(PathType::DangerPowderSnow, -1.0);
+            navigator.set_pathfinding_malus(PathType::DamageCautious, -1.0);
+            navigator.set_on_pathfinding_start(Some(|living, nav| {
+                if living.is_in_water() || living.entity.is_on_fire() {
+                    nav.set_pathfinding_malus(PathType::Water, 0.0);
+                }
+            }));
+            navigator.set_on_pathfinding_done(Some(|_living, nav| {
+                nav.set_pathfinding_malus(PathType::Water, -1.0);
+            }));
+        };
+
+        mob_arc
     }
 
     #[must_use]
     pub fn get_state(&self) -> SnifferState {
-        SnifferState::from_id(self.state.load(Relaxed))
+        SnifferState::from_id(self.state.load(Ordering::Relaxed))
     }
 
-    fn retained_path_entities(brain: &BrainState) -> impl Iterator<Item = &dyn EntityBase> {
-        let visible = brain
-            .get(types::NEAREST_VISIBLE_LIVING_ENTITIES)
-            .into_iter()
-            .flat_map(NearestVisibleLivingEntities::nearby)
-            .filter(|entity| {
-                let entity_type = entity.get_entity().entity_type;
-                entity_type == &EntityType::SNIFFER || entity_type == &EntityType::PLAYER
-            });
-        let look = brain
-            .get(types::LOOK_TARGET)
-            .and_then(|look| look.tracked_entity());
-        let walk = brain
-            .get(types::WALK_TARGET)
-            .and_then(|walk| walk.target().tracked_entity());
-        visible
-            .chain(brain.get(types::BREED_TARGET))
-            .chain(look)
-            .chain(walk)
-            .map(Arc::as_ref)
-            .chain(
-                brain
-                    .get(types::TEMPTING_PLAYER)
-                    .map(|player| player.as_ref() as &dyn EntityBase),
-            )
-    }
-
-    fn refresh_state_dimensions(&self) {
+    pub fn set_state(&self, state: SnifferState) {
+        self.state.store(state.id(), Ordering::Relaxed);
         let entity = self.get_entity();
-        let mut dimensions = Entity::age_dimensions(entity.entity_type, self.is_baby());
-        if self.get_state() == SnifferState::Digging {
-            let age_scale = dimensions.width / entity.entity_type.dimension[0];
-            dimensions = EntityDimensions {
-                width: dimensions.width,
-                height: (entity.entity_type.dimension[1] - DIGGING_BB_HEIGHT_OFFSET) * age_scale,
-                eye_height: DIGGING_DIMENSIONS_EYE_HEIGHT * age_scale,
-            };
-        }
+        entity.set_synced_data(
+            pumpkin_data::tracked_data::sniffer::STATE,
+            VarInt(state.id()),
+        );
+        self.update_dimensions();
+    }
+
+    /// Vanilla `Sniffer.getDefaultDimensions`: 0.4 lower while digging, by age otherwise.
+    fn update_dimensions(&self) {
+        let entity = self.get_entity();
+        let baby = entity.age.load(Ordering::Relaxed) < 0;
+        let dimensions = if self.get_state() == SnifferState::Digging {
+            let size = Entity::type_dimensions(&EntityType::SNIFFER);
+            let digging = EntityDimensions::new(size.width, size.height - 0.4, 0.81);
+            if baby { digging.scale(0.5) } else { digging }
+        } else {
+            Entity::age_dimensions(&EntityType::SNIFFER, baby)
+        };
         entity.set_default_dimensions(dimensions);
     }
 
     pub fn transition_to(&self, state: SnifferState) {
         match state {
+            SnifferState::Idling => {
+                self.set_state(SnifferState::Idling);
+            }
             SnifferState::FeelingHappy => {
                 self.play_entity_sound(Sound::EntitySnifferHappy, 1.0, 1.0);
+                self.set_state(SnifferState::FeelingHappy);
+            }
+            SnifferState::Scenting => {
+                self.set_state(SnifferState::Scenting);
+                self.on_scenting_start();
             }
             SnifferState::Sniffing => {
                 self.play_entity_sound(Sound::EntitySnifferSniffing, 1.0, 1.0);
+                self.set_state(SnifferState::Sniffing);
+            }
+            SnifferState::Searching => {
+                self.set_state(SnifferState::Searching);
+            }
+            SnifferState::Digging => {
+                self.set_state(SnifferState::Digging);
+                self.on_digging_start();
             }
             SnifferState::Rising => {
                 self.play_entity_sound(Sound::EntitySnifferDiggingStop, 1.0, 1.0);
+                self.set_state(SnifferState::Rising);
             }
-            SnifferState::Searching => {
-                self.play_entity_sound(Sound::EntitySnifferSearching, 1.0, 1.0);
-            }
-            _ => {}
         }
+    }
+
+    fn on_scenting_start(&self) {
+        let pitch = if self.is_baby() { 1.3 } else { 1.0 };
+        self.play_entity_sound(Sound::EntitySnifferScenting, 1.0, pitch);
+    }
+
+    fn on_digging_start(&self) {
         let entity = self.get_entity();
-        if self.state.swap(state as i32, Relaxed) != state as i32 {
-            entity.set_synced_data(
-                pumpkin_data::tracked_data::sniffer::STATE,
-                VarInt(state as i32),
-            );
-            self.refresh_state_dimensions();
-        }
-        match state {
-            SnifferState::Scenting => self.play_entity_sound(
-                Sound::EntitySnifferScenting,
-                1.0,
-                if self.is_baby() { 1.3 } else { 1.0 },
-            ),
-            SnifferState::Digging => {
-                let drop_tick = entity
-                    .tick_count
-                    .load(Relaxed)
-                    .wrapping_add(DIGGING_DROP_SEED_OFFSET_TICKS);
-                self.drop_seed_at_tick.store(drop_tick, Relaxed);
-                entity.set_synced_data(
-                    pumpkin_data::tracked_data::sniffer::DROP_SEED_AT_TICK,
-                    VarInt(drop_tick),
-                );
-                entity.world.load().send_entity_status(
-                    entity,
-                    EntityStatus::SnifferDiggingSound,
-                    ActorEventID::None,
-                );
-            }
-            _ => {}
-        }
+        let current_ticks = entity.tick_count.load(Ordering::Relaxed);
+        let drop_tick = current_ticks + DIGGING_DROP_SEED_OFFSET_TICKS;
+        self.drop_seed_at_tick.store(drop_tick, Ordering::Relaxed);
+        entity.set_synced_data(
+            pumpkin_data::tracked_data::sniffer::DROP_SEED_AT_TICK,
+            VarInt(drop_tick),
+        );
+        let world = entity.world.load();
+        world.send_entity_status(
+            entity,
+            EntityStatus::SnifferDiggingSound,
+            ActorEventID::None,
+        );
     }
 
     #[must_use]
     pub fn get_head_position(&self) -> Vector3<f64> {
         let entity = self.get_entity();
-        entity.pos.load() + entity.rotation().to_f64() * HEAD_DISTANCE
+        let pos = entity.pos.load();
+        let forward =
+            Vector3::rotation_vector(f64::from(entity.pitch.load()), f64::from(entity.yaw.load()));
+        pos + forward * 2.25
     }
 
     #[must_use]
     pub fn get_head_block(&self) -> BlockPos {
+        let head_pos = self.get_head_position();
         let entity = self.get_entity();
-        let head = self.get_head_position();
-        BlockPos::floored(head.x, entity.pos.load().y + f64::from(0.2f32), head.z)
+        let pos = entity.pos.load();
+        BlockPos::floored(head_pos.x, pos.y + 0.2, head_pos.z)
     }
 
-    fn can_sniff(&self, brain: &BrainState) -> bool {
+    #[must_use]
+    pub fn is_tempted(&self) -> bool {
+        self.mob_entity
+            .brain_has_memory_value(types::TEMPTING_PLAYER.id())
+    }
+
+    #[must_use]
+    pub fn can_sniff_with_brain(&self, state: &BrainState) -> bool {
         let entity = self.get_entity();
-        !brain.has_memory_value(types::TEMPTING_PLAYER.id())
-            && !brain.has_memory_value(types::IS_PANICKING.id())
-            && !entity.is_in_water()
+        !state.has_memory_value(types::TEMPTING_PLAYER.id())
+            && !state.has_memory_value(types::IS_PANICKING.id())
+            && !self.mob_entity.living_entity.is_in_water()
             && !self.mob_entity.is_in_love()
-            && entity.on_ground.load(Relaxed)
-            && !entity.has_vehicle()
+            && entity.on_ground.load(Ordering::Relaxed)
+            && !entity.is_passenger()
             && !entity.is_leashed()
     }
 
-    fn can_dig(&self, brain: &BrainState) -> bool {
+    #[must_use]
+    pub fn can_dig_with_brain(&self, state: &BrainState) -> bool {
         let entity = self.get_entity();
-        !brain.has_memory_value(types::IS_PANICKING.id())
-            && !brain.has_memory_value(types::TEMPTING_PLAYER.id())
-            && !self.is_baby()
-            && !entity.is_in_water()
-            && entity.on_ground.load(Relaxed)
-            && !entity.has_vehicle()
-            && self.can_dig_at(brain, self.get_head_block().down())
+        !state.has_memory_value(types::IS_PANICKING.id())
+            && !state.has_memory_value(types::TEMPTING_PLAYER.id())
+            && !self.mob_entity.living_entity.is_baby()
+            && !self.mob_entity.living_entity.is_in_water()
+            && entity.on_ground.load(Ordering::Relaxed)
+            && !entity.is_passenger()
+            && self.can_dig_at_with_brain(state, self.get_head_block().down())
     }
 
-    fn can_dig_at(&self, brain: &BrainState, pos: BlockPos) -> bool {
+    #[must_use]
+    pub fn can_dig_at_with_brain(&self, state: &BrainState, pos: BlockPos) -> bool {
         let entity = self.get_entity();
         let world = entity.world.load();
-        if !world
-            .get_block(&pos)
-            .has_tag(&tag::Block::MINECRAFT_SNIFFER_DIGGABLE_BLOCK)
-            || brain
-                .get(types::SNIFFER_EXPLORED_POSITIONS)
-                .is_some_and(|explored| {
-                    explored
-                        .iter()
-                        .any(|past| past.dimension.id == world.dimension.id && past.pos == pos)
-                })
-        {
+        let block_state = world.get_block_state(&pos);
+        let block = pumpkin_data::Block::from_state_id(block_state.id);
+
+        if !block.has_tag(&tag::Block::MINECRAFT_SNIFFER_DIGGABLE_BLOCK) {
             return false;
         }
-        self.mob_entity
-            .steered()
+
+        if let Some(explored) = state.get(types::SNIFFER_EXPLORED_POSITIONS)
+            && let Some(dimension) = Dimension::from_name(world.dimension.minecraft_name)
+        {
+            let global_pos = GlobalPos::new(dimension, pos);
+            if explored.contains(&global_pos) {
+                return false;
+            }
+        }
+
+        let mob_entity = self.get_mob_entity();
+        let steered = mob_entity.steered();
+        steered
             .navigator()
-            .create_path(&self.mob_entity.living_entity, pos.0.to_f64(), 1)
-            .is_some_and(|path| path.can_reach())
+            .create_path(&mob_entity.living_entity, pos.0.to_f64(), 1)
+            .is_some_and(|p| p.can_reach())
     }
 
-    fn calculate_dig_position(&self, brain: &BrainState) -> Option<BlockPos> {
+    #[must_use]
+    pub fn calculate_dig_position(&self, state: &BrainState) -> Option<BlockPos> {
         let world = self.get_entity().world.load();
-        for index in 0..5 {
-            let Some(pos) = land_random_pos::get_pos(self, 10 + 2 * index, 3) else {
-                continue;
-            };
-            let pos = BlockPos::floored_v(pos);
-            let within_border = world
-                .worldborder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(f64::from(pos.0.x), f64::from(pos.0.z));
-            if within_border && self.can_dig_at(brain, pos.down()) {
-                return Some(pos.down());
+        let border = world
+            .worldborder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for idx in 0..5 {
+            if let Some(target_vec) = land_random_pos::get_pos(self, 10 + 2 * idx, 3) {
+                let containing = BlockPos::floored_v(target_vec);
+                if border.contains(f64::from(containing.0.x), f64::from(containing.0.z)) {
+                    let below = containing.down();
+                    if self.can_dig_at_with_brain(state, below) {
+                        return Some(below);
+                    }
+                }
             }
         }
         None
     }
 
-    fn on_digging_complete(&self, brain: &mut BrainState, success: bool) {
-        if !success {
-            return;
-        }
-        let entity = self.get_entity();
-        let world = entity.world.load();
-        let Some(dimension) = Dimension::from_name(world.dimension.minecraft_name) else {
-            return;
-        };
-        let pos = entity.get_supporting_block_pos().unwrap_or_else(|| {
-            let pos = entity.pos.load();
-            BlockPos::floored(pos.x, pos.y - f64::from(1.0e-5f32), pos.z)
-        });
-        let explored = prepend_capped(
-            GlobalPos::new(dimension, pos),
-            brain
-                .get(types::SNIFFER_EXPLORED_POSITIONS)
-                .into_iter()
-                .flatten()
-                .copied(),
-            MAX_EXPLORED_POSITIONS,
-        );
-        brain.set(types::SNIFFER_EXPLORED_POSITIONS, explored);
-    }
-
     pub fn drop_seed(&self) {
         let entity = self.get_entity();
-        if self.drop_seed_at_tick.load(Relaxed) != entity.tick_count.load(Relaxed) {
-            return;
+        let current_tick = entity.tick_count.load(Ordering::Relaxed);
+
+        if self.drop_seed_at_tick.load(Ordering::Relaxed) == current_tick {
+            let world = entity.world.load();
+            let head_block = self.get_head_block();
+            let head_pos = Vector3::new(
+                f64::from(head_block.0.x),
+                f64::from(head_block.0.y),
+                f64::from(head_block.0.z),
+            );
+            drop_from_gift_loot_table(self, SNIFFER_DIGGING_LOOT_TABLE, |item_stack| {
+                let item_entity = Entity::new(world.clone(), head_pos, &EntityType::ITEM);
+                let item_arc = Arc::new(ItemEntity::new(item_entity, item_stack));
+                world.spawn_entity_non_save(item_arc as Arc<dyn EntityBase>);
+            });
+
+            self.play_entity_sound(Sound::EntitySnifferDropSeed, 1.0, 1.0);
         }
-        let world = entity.world.load_full();
-        if let Some(table) = world.get_loot_table(DIGGING_LOOT_TABLE) {
-            let params = LootContextParameters {
-                world: Some(&world),
-                position: Some(entity.pos.load()),
-                this_entity: Some(self),
-                ..Default::default()
-            };
-            let head = self.get_head_block().0.to_f64();
-            for mut stack in generate_loot_from_handle(&table, self.get_random().random(), &params)
-            {
-                let mut event = EntityDropItemEvent::new(
-                    entity.entity_id,
-                    format!("minecraft:{}", stack.item.registry_key),
-                    stack.item_count,
-                );
-                if let Some(server) = world.server.upgrade() {
-                    server.plugin_manager.fire_blocking(&server, &mut event);
-                }
-                if event.cancelled {
-                    continue;
-                }
-                if event.count != stack.item_count {
-                    stack.set_count(event.count.min(stack.get_max_stack_size()));
-                }
-                if !stack.is_empty() {
-                    world.spawn_entity(Arc::new(ItemEntity::new(
-                        Entity::new(world.clone(), head, &EntityType::ITEM),
-                        stack,
-                    )));
-                }
-            }
-        }
-        self.play_entity_sound(Sound::EntitySnifferDropSeed, 1.0, 1.0);
     }
 }
 
@@ -411,20 +331,14 @@ impl AgeableMob for SnifferEntity {
     }
 
     fn age_boundary_reached(&self) {
-        self.refresh_state_dimensions();
-        self.age_boundary_reached_super();
+        self.update_dimensions();
     }
 }
 
 impl Animal for SnifferEntity {
     fn play_eating_sound(&self) {
-        for _ in 0..2 {
-            self.play_entity_sound(
-                Sound::EntitySnifferEat,
-                1.0,
-                0.8 + self.get_random().random::<f32>() * 0.4,
-            );
-        }
+        let pitch = 0.8 + self.get_random().random::<f32>() * 0.4;
+        self.play_entity_sound(Sound::EntitySnifferEat, 1.0, pitch);
     }
 
     fn is_food(&self, item_stack: &ItemStack) -> bool {
@@ -432,36 +346,100 @@ impl Animal for SnifferEntity {
     }
 
     fn can_mate(&self, partner: &dyn EntityBase) -> bool {
-        partner
-            .cast_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|partner| self.get_state().can_mate() && partner.get_state().can_mate())
+        let is_valid_state = |state: SnifferState| {
+            matches!(
+                state,
+                SnifferState::Idling | SnifferState::Scenting | SnifferState::FeelingHappy
+            )
+        };
+        partner.get_entity().entity_id != self.get_entity().entity_id
+            && self.mob_entity.is_in_love()
+            && is_valid_state(self.get_state())
+            && partner
+                .cast_any()
+                .downcast_ref::<Self>()
+                .is_some_and(|partner_sniffer| {
+                    partner_sniffer.mob_entity.is_in_love()
+                        && is_valid_state(partner_sniffer.get_state())
+                })
     }
 
     fn spawns_offspring(&self) -> bool {
         false
     }
 
-    fn on_bred_without_offspring(&self, _brain: Option<&mut BrainState>) {
+    fn on_bred_without_offspring(&self, _brain: Option<&mut crate::entity::ai::brain::BrainState>) {
         let entity = self.get_entity();
-        let world = entity.world.load_full();
-        let egg = Arc::new(ItemEntity::new(
-            Entity::new(world.clone(), entity.pos.load(), &EntityType::ITEM),
-            ItemStack::new(1, &Item::SNIFFER_EGG),
-        ));
-        let mut random = self.get_random();
-        self.play_entity_sound(
-            Sound::BlockSnifferEggPlop,
-            1.0,
-            (random.random::<f32>() - random.random::<f32>()) * 0.2 + 0.5,
-        );
-        world.spawn_entity(egg);
+        let world = entity.world.load();
+        let pos = entity.pos.load();
+
+        let item_stack = ItemStack::new(1, &Item::SNIFFER_EGG);
+        let egg_entity = Entity::new(world.clone(), pos, &EntityType::ITEM);
+        let egg_arc = Arc::new(ItemEntity::new(egg_entity, item_stack));
+        world.spawn_entity_non_save(egg_arc as Arc<dyn EntityBase>);
+
+        let mut rng = self.get_random();
+        let pitch = 0.2f32.mul_add(rng.random::<f32>() - rng.random::<f32>(), 0.5);
+        self.play_entity_sound(Sound::BlockSnifferEggPlop, 1.0, pitch);
+    }
+
+    fn get_breed_offspring(&self, _partner: &dyn EntityBase) -> Arc<dyn EntityBase> {
+        let entity = self.get_entity();
+        from_type(
+            &EntityType::SNIFFER,
+            entity.pos.load(),
+            &entity.world.load(),
+            uuid::Uuid::new_v4(),
+        )
     }
 }
 
 impl Mob for SnifferEntity {
-    fn get_mob_entity(&self) -> &MobEntity {
-        &self.mob_entity
+    fn make_brain(&self, packed: &PackedMemories) -> Brain {
+        ai::make_brain(self, packed)
+    }
+
+    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
+        self.mob_entity.tick_brain(self);
+        self.mob_entity.with_brain(self, |brain| {
+            ai::update_activity(brain);
+        });
+    }
+
+    fn mob_support_quad_leash(&self) -> bool {
+        true
+    }
+
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntitySnifferStep, 0.15, 1.0);
+    }
+
+    fn get_max_head_rotation(&self) -> f32 {
+        50.0
+    }
+
+    fn on_jump_from_ground(&self) {
+        let entity = self.get_entity();
+        let steered = self.mob_entity.steered();
+        let speed = steered.move_control().get_speed_modifier();
+        if speed > 0.0 && entity.velocity.load().horizontal_length_squared() < 0.01 {
+            entity.update_velocity_from_input(Vector3::new(0.0, 0.0, 1.0), 0.1);
+        }
+    }
+
+    fn on_die(&self, _killer: Option<&dyn EntityBase>) {
+        self.transition_to(SnifferState::Idling);
+    }
+
+    fn get_ambient_sound(&self) -> Option<Sound> {
+        if matches!(
+            self.get_state(),
+            SnifferState::Digging | SnifferState::Searching
+        ) {
+            None
+        } else {
+            Some(Sound::EntitySnifferIdle)
+        }
     }
 
     fn as_ageable(&self) -> Option<&dyn AgeableMob> {
@@ -472,172 +450,23 @@ impl Mob for SnifferEntity {
         Some(self)
     }
 
-    fn make_brain(&self, packed: &PackedMemories) -> Brain {
-        ai::make_brain(self, packed)
-    }
-
-    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
-        self.mob_entity.tick_brain(self);
-        self.mob_entity.with_brain(self, |brain| {
-            brain.set_active_activity_to_first_valid(&[
-                pumpkin_data::environment_attribute::Activity::Dig,
-                pumpkin_data::environment_attribute::Activity::Sniff,
-                pumpkin_data::environment_attribute::Activity::Idle,
-            ]);
-        });
-    }
-
-    fn tick_links(&self) -> Vec<i32> {
-        let mut links: Vec<_> = self
-            .mob_entity
-            .living_entity
-            .recent_damage_attacker_id()
-            .into_iter()
-            .collect();
-        let mate_breeder = self
-            .mob_entity
-            .read_brain(|brain| {
-                links.extend(
-                    Self::retained_path_entities(brain).map(|entity| entity.get_entity().entity_id),
-                );
-                links.extend(
-                    brain
-                        .get(types::HURT_BY_ENTITY)
-                        .map(|attacker| attacker.get_entity().entity_id),
-                );
-                brain
-                    .get(types::BREED_TARGET)
-                    .and_then(|mate| mate.get_mob())
-                    .and_then(|mate| mate.get_mob_entity().breeder.load())
-            })
-            .flatten();
-
-        let world = self.get_entity().world.load();
-        let breeder = self.mob_entity.breeder.load().filter(|_| self.is_in_love());
-        for breeder in [breeder, mate_breeder].into_iter().flatten() {
-            if let Some(player) = world.get_player_by_uuid(breeder) {
-                links.push(player.entity_id());
-            }
-        }
-        links
-    }
-
-    fn player_tick_range(&self) -> f64 {
-        self.mob_entity
-            .living_entity
-            .get_attribute_value(&Attributes::TEMPT_RANGE)
-    }
-
-    fn has_global_tick_reach(&self) -> bool {
-        let entity = self.get_entity();
-        let world = entity.world.load();
-        let Some(server) = world.server.upgrade() else {
-            return false;
-        };
-        let plugins = &server.plugin_manager;
-        if plugins.has_handlers::<GenericGameEvent>()
-            || plugins.has_handlers::<EntityDropItemEvent>()
-            || plugins.has_handlers::<EntitySpawnEvent>()
-        {
-            return true;
-        }
-
-        // Ground navigation reads the target's block column before bounding the path search.
-        let range = server.advanced_config.world.entity_islands.unaudited_reach
-            + self
-                .mob_entity
-                .living_entity
-                .get_attribute_value(&Attributes::FOLLOW_RANGE)
-                .max(0.0);
-        if self.player_tick_range() > range {
-            return true;
-        }
-        let origin = entity.block_pos.load().0;
-        let outside = |pos: BlockPos| {
-            f64::from(origin.x.abs_diff(pos.0.x).max(origin.z.abs_diff(pos.0.z))) > range
-        };
-        if self
-            .mob_entity
-            .read_brain(|brain| {
-                brain
-                    .get(types::WALK_TARGET)
-                    .is_some_and(|walk| outside(walk.target().current_block_position()))
-                    || Self::retained_path_entities(brain)
-                        .any(|target| outside(target.get_entity().block_pos.load()))
-            })
-            .unwrap_or(false)
-        {
-            return true;
-        }
-
-        let steered = self.mob_entity.steered();
-        // A controlling rider can drive a second navigator while its own still ticks.
-        if !std::ptr::eq(steered.mob_entity(), &raw const self.mob_entity) {
-            return true;
-        }
-        let navigator = steered.navigator();
-        navigator.recompute_target().is_some_and(outside)
-            || navigator
-                .get_path()
-                .and_then(Path::get_next_node_pos)
-                .is_some_and(outside)
-    }
-
-    fn mob_support_quad_leash(&self) -> bool {
-        true
-    }
-
-    fn get_max_head_rotation(&self) -> f32 {
-        MAX_HEAD_Y_ROT
-    }
-
-    fn on_jump_from_ground(&self) {
-        let speed = self
-            .mob_entity
-            .steered()
-            .move_control()
-            .get_speed_modifier();
-        let entity = self.get_entity();
-        let mut velocity = entity.velocity.load();
-        if speed > 0.0 && velocity.x * velocity.x + velocity.z * velocity.z < 0.01 {
-            let yaw = f64::from(entity.yaw.load()).to_radians();
-            velocity.x -= yaw.sin() * f64::from(0.1f32);
-            velocity.z += yaw.cos() * f64::from(0.1f32);
-            entity.velocity.store(velocity);
-        }
-    }
-
-    fn on_die(&self, _source: Option<&dyn EntityBase>) {
-        self.transition_to(SnifferState::Idling);
-    }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        (!matches!(
-            self.get_state(),
-            SnifferState::Digging | SnifferState::Searching
-        ))
-        .then_some(Sound::EntitySnifferIdle)
-    }
-
-    fn get_ambient_sound_interval(&self) -> i32 {
-        // Sniffer inherits Animal's 120-tick interval, not Mob's 80.
-        120
-    }
-
-    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
-        self.play_entity_sound(Sound::EntitySnifferStep, 0.15, 1.0);
+    fn get_mob_entity(&self) -> &MobEntity {
+        &self.mob_entity
     }
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
-        if self.get_state() == SnifferState::Digging {
+        let state = self.get_state();
+        if state == SnifferState::Digging {
             let entity = self.get_entity();
-            if entity.tick_count.load(Relaxed) % 10 == 0 {
-                // Vanilla emits ENTITY_ACTION at the center of the head block, not the entity.
-                entity.world.load().emit_game_event_with_context(
+            if entity.tick_count.load(Ordering::Relaxed) % 10 == 0 {
+                let head_block = self.get_head_block();
+                let world = entity.world.load();
+                let source: &dyn EntityBase = self;
+                world.emit_game_event_with_context(
                     GameEvent::EntityAction.name(),
-                    self.get_head_block().to_centered_f64(),
+                    head_block.to_centered_f64(),
                     &GameEventContext {
-                        source_entity: Some(self),
+                        source_entity: Some(source),
                     },
                 );
             }
@@ -645,169 +474,227 @@ impl Mob for SnifferEntity {
         }
     }
 
-    fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
-        self.animal_interact(player, item_stack)
-    }
-
-    fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
-        nbt.put_string("State", self.get_state().name().to_string());
-        nbt.put_int("DropSeedAtTick", self.drop_seed_at_tick.load(Relaxed));
-    }
-
-    fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        if let Some(name) = nbt.get_string("State") {
-            let state = SnifferState::from_name(name);
-            self.state.store(state.id(), Relaxed);
-            self.get_entity().set_synced_data(
-                pumpkin_data::tracked_data::sniffer::STATE,
-                VarInt(state.id()),
-            );
-            self.refresh_state_dimensions();
-        }
-        if let Some(tick) = nbt.get_int("DropSeedAtTick") {
-            self.drop_seed_at_tick.store(tick, Relaxed);
-            self.get_entity().set_synced_data(
-                pumpkin_data::tracked_data::sniffer::DROP_SEED_AT_TICK,
-                VarInt(tick),
-            );
-        }
-    }
-
     fn mob_init_data_tracker(&self) {
         let entity = self.get_entity();
-        entity.set_synced_data(pumpkin_data::tracked_data::sniffer::BABY_ID, self.is_baby());
+        let is_baby = entity.age.load(Ordering::Relaxed) < 0;
+        if is_baby {
+            entity.set_synced_data(pumpkin_data::tracked_data::sniffer::BABY_ID, true);
+        }
         entity.set_synced_data(
             pumpkin_data::tracked_data::sniffer::STATE,
-            VarInt(self.state.load(Relaxed)),
+            VarInt(self.get_state().id()),
         );
         entity.set_synced_data(
             pumpkin_data::tracked_data::sniffer::DROP_SEED_AT_TICK,
-            VarInt(self.drop_seed_at_tick.load(Relaxed)),
+            VarInt(self.drop_seed_at_tick.load(Ordering::Relaxed)),
         );
+    }
+
+    fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
+        self.animal_interact(player, item_stack)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn explored_positions_keep_newest_within_cap() {
-        let out = prepend_capped(99, 0..MAX_EXPLORED_POSITIONS as u32, MAX_EXPLORED_POSITIONS);
-        // Vanilla limits the previous list to 20 and then prepends, so 21 survive.
-        assert_eq!(out.len(), MAX_EXPLORED_POSITIONS + 1);
-        assert_eq!(out[0], 99);
-        assert_eq!(out.last(), Some(&(MAX_EXPLORED_POSITIONS as u32 - 1)));
-    }
     use crate::entity::ai::test_support::world;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    #[tokio::test]
+    async fn sniffer_can_mate_requires_valid_states() {
+        let folder = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let world = world(&folder);
 
-    fn sniffer(world: &Arc<crate::world::World>) -> Arc<SnifferEntity> {
-        SnifferEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(8.5, 64.0, 8.5),
-            &EntityType::SNIFFER,
-        ))
+        let entity1 = Entity::new(world.clone(), Vector3::default(), &EntityType::SNIFFER);
+        let sniffer1 = SnifferEntity::new(entity1);
+
+        let entity2 = Entity::new(world, Vector3::default(), &EntityType::SNIFFER);
+        let sniffer2 = SnifferEntity::new(entity2);
+
+        // Neither in love -> cannot mate
+        assert!(!sniffer1.can_mate(sniffer2.as_ref()));
+
+        // Only one in love -> cannot mate
+        sniffer1.mob_entity.set_love_ticks(600, None);
+        assert!(!sniffer1.can_mate(sniffer2.as_ref()));
+
+        // Both in love and Idling -> can mate
+        sniffer2.mob_entity.set_love_ticks(600, None);
+        assert!(sniffer1.can_mate(sniffer2.as_ref()));
+
+        // Cannot mate with self
+        assert!(!sniffer1.can_mate(sniffer1.as_ref()));
+
+        // When partner is in Scenting or FeelingHappy -> can mate
+        sniffer2.set_state(SnifferState::Scenting);
+        assert!(sniffer1.can_mate(sniffer2.as_ref()));
+        sniffer2.set_state(SnifferState::FeelingHappy);
+        assert!(sniffer1.can_mate(sniffer2.as_ref()));
+
+        // When partner is Digging or Searching -> cannot mate
+        sniffer2.set_state(SnifferState::Digging);
+        assert!(!sniffer1.can_mate(sniffer2.as_ref()));
+        sniffer2.set_state(SnifferState::Searching);
+        assert!(!sniffer1.can_mate(sniffer2.as_ref()));
+
+        // When self is Digging -> cannot mate
+        sniffer1.set_state(SnifferState::Digging);
+        sniffer2.set_state(SnifferState::Idling);
+        assert!(!sniffer1.can_mate(sniffer2.as_ref()));
     }
 
     #[tokio::test]
-    async fn retained_mate_and_walk_target_link_distant_sniffers() -> TestResult {
-        let folder = tempfile::tempdir()?;
+    async fn sniffer_ambient_sound_suppressed_while_digging_or_searching() {
+        let folder = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let world = world(&folder);
-        let sniffer = sniffer(&world);
-        let mate = SnifferEntity::new(Entity::new(
-            world.clone(),
-            Vector3::new(256.5, 64.0, 8.5),
-            &EntityType::SNIFFER,
-        ));
-        let mate_id = mate.get_entity().entity_id;
+
+        let entity = Entity::new(world, Vector3::default(), &EntityType::SNIFFER);
+        let sniffer = SnifferEntity::new(entity);
+
+        sniffer.set_state(SnifferState::Idling);
+        assert_eq!(sniffer.get_ambient_sound(), Some(Sound::EntitySnifferIdle));
+
+        sniffer.set_state(SnifferState::Digging);
+        assert_eq!(sniffer.get_ambient_sound(), None);
+
+        sniffer.set_state(SnifferState::Searching);
+        assert_eq!(sniffer.get_ambient_sound(), None);
+
+        sniffer.set_state(SnifferState::FeelingHappy);
+        assert_eq!(sniffer.get_ambient_sound(), Some(Sound::EntitySnifferIdle));
+    }
+
+    #[tokio::test]
+    async fn sniffer_on_bred_without_offspring_drops_egg() {
+        let folder = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let world = world(&folder);
+
+        let entity = Entity::new(world.clone(), Vector3::default(), &EntityType::SNIFFER);
+        let sniffer = SnifferEntity::new(entity);
+
+        assert_eq!(world.entities.load().len(), 0);
+        assert!(!sniffer.spawns_offspring());
+
+        sniffer.on_bred_without_offspring(None);
+        let entities = world.entities.load();
+        assert_eq!(entities.len(), 1);
+        let item_entity = entities[0].get_item_entity().expect("expected item entity");
+        assert_eq!(
+            item_entity
+                .get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .item,
+            &pumpkin_data::item::Item::SNIFFER_EGG
+        );
+    }
+
+    #[tokio::test]
+    async fn sniffer_reset_sniffing_resets_memories_and_state() {
+        let folder = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let world = world(&folder);
+
+        let entity = Entity::new(world, Vector3::default(), &EntityType::SNIFFER);
+        let sniffer = SnifferEntity::new(entity);
+
+        sniffer.set_state(SnifferState::Digging);
         sniffer.mob_entity.with_brain(sniffer.as_ref(), |brain| {
-            brain.set(types::BREED_TARGET, mate.clone());
+            brain.set(types::SNIFFER_DIGGING, true);
+            brain.set(types::SNIFFER_SNIFFING_TARGET, BlockPos::new(10, 64, 10));
+            ai::reset_sniffing(brain, sniffer.as_ref());
+
+            assert_eq!(sniffer.get_state(), SnifferState::Idling);
+            assert!(!brain.has_memory_value(types::SNIFFER_DIGGING.id()));
+            assert!(!brain.has_memory_value(types::SNIFFER_SNIFFING_TARGET.id()));
         });
-        assert_eq!(sniffer.tick_links(), [mate_id]);
+    }
+
+    #[tokio::test]
+    async fn sniffer_brain_activity_transitions() {
+        use crate::entity::ai::brain::memory::walk_target::WalkTarget;
+        use pumpkin_data::environment_attribute::Activity;
+
+        let folder = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let world = world(&folder);
+
+        let entity = Entity::new(world, Vector3::default(), &EntityType::SNIFFER);
+        let sniffer = SnifferEntity::new(entity);
 
         sniffer.mob_entity.with_brain(sniffer.as_ref(), |brain| {
-            use crate::entity::ai::brain::behavior::utils::set_walk_and_look_target_memories_to_entity;
+            // Initial state defaults to Idle
+            ai::update_activity(brain);
+            assert_eq!(brain.get_active_non_core_activity(), Some(Activity::Idle));
 
-            brain.erase(types::BREED_TARGET.id());
-            set_walk_and_look_target_memories_to_entity(brain, mate, 1.0, 2);
+            // With sniffing target and walk target -> Sniff activity
+            let target_pos = BlockPos::new(5, 64, 5);
+            brain.set(types::SNIFFER_SNIFFING_TARGET, target_pos);
+            brain.set(
+                types::WALK_TARGET,
+                WalkTarget::from_block_pos(target_pos, 1.25, 0),
+            );
+            ai::update_activity(brain);
+            assert_eq!(brain.get_active_non_core_activity(), Some(Activity::Sniff));
+
+            // With digging memory and no walk target -> Dig activity
+            brain.erase(types::WALK_TARGET.id());
+            brain.erase(types::SNIFFER_SNIFFING_TARGET.id());
+            brain.set(types::SNIFFER_DIGGING, true);
+            ai::update_activity(brain);
+            assert_eq!(brain.get_active_non_core_activity(), Some(Activity::Dig));
+
+            // While panicking -> sniffing is reset, Dig and Sniff are rejected, falls back to Idle
+            ai::reset_sniffing(brain, sniffer.as_ref());
+            brain.set(types::IS_PANICKING, true);
+            ai::update_activity(brain);
+            assert_eq!(brain.get_active_non_core_activity(), Some(Activity::Idle));
         });
-        assert!(sniffer.tick_links().contains(&mate_id));
-        world.level.shutdown().await;
-        Ok(())
     }
 
     #[tokio::test]
-    async fn digging_drops_gift_loot_at_the_head_on_the_entity_clock() -> TestResult {
-        let folder = tempfile::tempdir()?;
+    async fn sniffer_store_explored_position_limits_to_21() {
+        let folder = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let world = world(&folder);
-        let sniffer = sniffer(&world);
-        sniffer.get_entity().tick_count.store(50, Relaxed);
-        sniffer.transition_to(SnifferState::Digging);
-        for tick in [169, 170, 171] {
-            sniffer.get_entity().tick_count.store(tick, Relaxed);
-            sniffer.mob_tick(sniffer.as_ref());
-            let entities = world.entities.load_full();
-            assert_eq!(entities.len(), usize::from(tick >= 170));
-        }
-        let entities = world.entities.load_full();
-        let item = entities[0]
-            .cast_any()
-            .downcast_ref::<ItemEntity>()
-            .ok_or("missing dig loot")?;
-        let head = sniffer.get_head_block().0.to_f64();
-        assert_eq!(item.get_entity().pos.load(), head);
-        assert_eq!(item.get_pickup_delay(), ItemEntity::DEFAULT_PICKUP_DELAY);
-        world.level.shutdown().await;
-        Ok(())
-    }
 
-    #[tokio::test]
-    async fn completed_digs_keep_explored_sites_and_cooldown_after_nbt_reload() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
-        let original = sniffer(&world);
-        let entity = original.get_entity();
-        entity.on_ground.store(true, Relaxed);
-        original.mob_entity.with_brain(original.as_ref(), |brain| {
-            for x in 0..23 {
-                entity
-                    .supporting_block_pos
-                    .store(Some(BlockPos::new(x, 63, 8)));
-                original.on_digging_complete(brain, true);
+        let entity = Entity::new(world, Vector3::default(), &EntityType::SNIFFER);
+        let sniffer = SnifferEntity::new(entity);
+
+        sniffer.mob_entity.with_brain(sniffer.as_ref(), |brain| {
+            for i in 0..25 {
+                ai::store_explored_position(brain, sniffer.as_ref(), BlockPos::new(i, 64, 0));
             }
-            brain.set_with_expiry(types::SNIFF_COOLDOWN, (), 9137);
-        });
-        original.transition_to(SnifferState::Digging);
-        original.drop_seed_at_tick.store(4321, Relaxed);
 
-        let mut nbt = pumpkin_nbt::compound::NbtCompound::new();
-        original.write_custom_nbt(&mut nbt);
-        let restored = sniffer(&world);
-        restored.read_custom_nbt(&nbt);
-        assert_eq!(restored.get_state(), SnifferState::Digging);
-        assert_eq!(restored.drop_seed_at_tick.load(Relaxed), 4321);
-        restored.mob_entity.with_brain(restored.as_ref(), |brain| {
             let positions = brain
                 .get(types::SNIFFER_EXPLORED_POSITIONS)
-                .ok_or("missing explored positions")?;
-            assert_eq!(positions.len(), MAX_EXPLORED_POSITIONS + 1);
-            assert_eq!(
-                positions[0],
-                GlobalPos::new(&Dimension::OVERWORLD, BlockPos::new(22, 63, 8))
-            );
-            assert_eq!(
-                positions[MAX_EXPLORED_POSITIONS].pos,
-                BlockPos::new(2, 63, 8)
-            );
-            assert_eq!(
-                brain.time_until_expiry(types::SNIFF_COOLDOWN.id()),
-                Some(9137)
-            );
-            Ok::<(), Box<dyn std::error::Error>>(())
-        })?;
-        world.level.shutdown().await;
-        Ok(())
+                .unwrap_or_else(|| panic!("missing explored positions"));
+            assert_eq!(positions.len(), 21);
+            assert_eq!(positions[0].pos, BlockPos::new(24, 64, 0));
+        });
+    }
+
+    #[tokio::test]
+    async fn sniffer_can_sniff_and_can_dig_predicates() {
+        let folder = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let world = world(&folder);
+
+        let entity = Entity::new(world, Vector3::default(), &EntityType::SNIFFER);
+        let sniffer = SnifferEntity::new(entity);
+
+        sniffer.mob_entity.with_brain(sniffer.as_ref(), |brain| {
+            // Grounded, not panicking, not in water, not baby -> can sniff
+            sniffer
+                .get_entity()
+                .on_ground
+                .store(true, Ordering::Relaxed);
+            assert!(sniffer.can_sniff_with_brain(brain));
+
+            // Panicking -> cannot sniff
+            brain.set(types::IS_PANICKING, true);
+            assert!(!sniffer.can_sniff_with_brain(brain));
+            brain.erase(types::IS_PANICKING.id());
+
+            // Baby cannot dig
+            sniffer.get_entity().age.store(-100, Ordering::Relaxed);
+            assert!(!sniffer.can_dig_with_brain(brain));
+        });
     }
 }

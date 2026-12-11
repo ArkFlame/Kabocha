@@ -56,7 +56,7 @@ impl BlockBehaviour for LeavesBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = OakLeavesLikeProperties::from_state_id(args.block.default_state.id);
         props.persistent = true;
-        props.waterlogged = args.replacing.is_water();
+        props.waterlogged = args.replacing.water_source();
         props = update_distance(args.world, args.position, props);
         props.to_state_id(args.block)
     }
@@ -70,7 +70,7 @@ impl BlockBehaviour for LeavesBlock {
             args.world.schedule_fluid_tick(
                 &pumpkin_data::fluid::Fluid::WATER,
                 *args.position,
-                pumpkin_data::fluid::Fluid::WATER.flow_speed,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
                 TickPriority::Normal,
             );
         }
@@ -102,15 +102,16 @@ impl BlockBehaviour for LeavesBlock {
         let state_id = args.world.get_block_state_id(args.position);
         let props = OakLeavesLikeProperties::from_state_id(state_id);
         if !props.persistent && props.distance == DECAY_DISTANCE {
-            let mut event = crate::plugin::api::events::block::leaves_decay::LeavesDecayEvent::new(
-                *args.position,
-                args.world.clone(),
-            );
-            if !args
-                .world
-                .fire_block_event(args.position, args.block, &mut event)
-            {
-                return;
+            if let Some(server) = args.world.server.upgrade() {
+                let mut event =
+                    crate::plugin::api::events::block::leaves_decay::LeavesDecayEvent::new(
+                        *args.position,
+                        args.world.clone(),
+                    );
+                event = server.plugin_manager.fire_blocking(&server, event);
+                if event.cancelled {
+                    return;
+                }
             }
             let params = LootContextParameters {
                 block_state: Some(BlockState::from_id(state_id)),
@@ -118,7 +119,7 @@ impl BlockBehaviour for LeavesBlock {
                 ..Default::default()
             };
             // loot is dropped
-            drop_loot(args.world, args.block, args.position, None, true, &params);
+            drop_loot(args.world, args.block, args.position, true, &params);
             let new_state_id = if args.block.is_waterlogged(state_id) {
                 Block::WATER.default_state.id
             } else {

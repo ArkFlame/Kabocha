@@ -88,7 +88,7 @@ fn read_var_i32_array_from_slice(
     position: &mut usize,
     len: usize,
 ) -> Result<Vec<i32>> {
-    let mut values = Vec::with_capacity(len.min(4096));
+    let mut values = Vec::with_capacity(len);
     for _ in 0..len {
         let value = read_var_u32(|| {
             let byte = data.get(*position).copied().ok_or_else(unexpected_eof)?;
@@ -105,7 +105,7 @@ fn read_var_i64_array_from_slice(
     position: &mut usize,
     len: usize,
 ) -> Result<Vec<i64>> {
-    let mut values = Vec::with_capacity(len.min(4096));
+    let mut values = Vec::with_capacity(len);
     for _ in 0..len {
         let value = read_var_u64(|| {
             let byte = data.get(*position).copied().ok_or_else(unexpected_eof)?;
@@ -122,22 +122,6 @@ pub struct NbtStreamReader<R>(
     /// Wrapped input stream.
     pub R,
 );
-
-impl<R: Read> NbtStreamReader<R> {
-    /// Reads exactly `len` bytes without preallocating an untrusted length.
-    fn read_payload(&mut self, len: usize) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        self.0
-            .by_ref()
-            .take(len as u64)
-            .read_to_end(&mut buf)
-            .map_err(Error::Incomplete)?;
-        if buf.len() != len {
-            return Err(unexpected_eof());
-        }
-        Ok(buf)
-    }
-}
 
 impl<'a, R: Read + Seek> NbtDataSource<'a> for NbtStreamReader<R> {
     fn read_u8(&mut self) -> Result<u8> {
@@ -158,13 +142,15 @@ impl<'a, R: Read + Seek> NbtDataSource<'a> for NbtStreamReader<R> {
     }
 
     fn read_string(&mut self, len: usize) -> Result<Cow<'a, str>> {
-        let buf = self.read_payload(len)?;
+        let mut buf = vec![0u8; len];
+        self.0.read_exact(&mut buf).map_err(Error::Incomplete)?;
         let string = crate::cesu8::from_java_cesu8(&buf)?;
         Ok(Cow::Owned(string.into_owned()))
     }
 
     fn read_byte_array(&mut self, len: usize) -> Result<Cow<'a, [i8]>> {
-        let buf = self.read_payload(len)?;
+        let mut buf = vec![0u8; len];
+        self.0.read_exact(&mut buf).map_err(Error::Incomplete)?;
         let i8_buf: Vec<i8> = buf.into_iter().map(|b| b as i8).collect();
         Ok(Cow::Owned(i8_buf))
     }
@@ -557,14 +543,6 @@ impl<'a, D: NbtDataSource<'a>> NbtReadHelper<'a> for NbtReadHelperBedrock<D> {
         &mut self.reader
     }
 
-    fn skip_i32(&mut self) -> Result<()> {
-        self.get_var_u32().map(|_| ())
-    }
-
-    fn skip_i64(&mut self) -> Result<()> {
-        self.get_var_u64().map(|_| ())
-    }
-
     fn skip_string(&mut self) -> Result<()> {
         let len = self.get_string_len()? as i64;
         self.skip_bytes(len)
@@ -604,26 +582,9 @@ impl<'a, D: NbtDataSource<'a>> NbtReadHelper<'a> for NbtReadHelperBedrock<D> {
         Ok(f64::from_le_bytes(buf))
     }
 
-    /// Reads a UTF-8 string, borrowing its payload when the data source permits.
     fn get_string(&mut self) -> Result<Cow<'a, str>> {
         let len = self.get_string_len()? as usize;
-        match self.reader.read_byte_array(len)? {
-            Cow::Borrowed(bytes) => {
-                // SAFETY: i8 and u8 have identical size and alignment, and all bit
-                // patterns are valid. The shared slice keeps the source lifetime.
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len()) };
-                std::str::from_utf8(bytes)
-                    .map(Cow::Borrowed)
-                    .map_err(|_| Error::Utf8DecodingError)
-            }
-            Cow::Owned(bytes) => {
-                let bytes = bytes.into_iter().map(|byte| byte as u8).collect();
-                String::from_utf8(bytes)
-                    .map(Cow::Owned)
-                    .map_err(|_| Error::Utf8DecodingError)
-            }
-        }
+        self.reader.read_string(len)
     }
 
     fn get_byte_array(&mut self, len: usize) -> Result<Cow<'a, [i8]>> {
@@ -633,208 +594,11 @@ impl<'a, D: NbtDataSource<'a>> NbtReadHelper<'a> for NbtReadHelperBedrock<D> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::io::Cursor;
 
     use crate::serializer::{NbtWriteHelper, NbtWriteHelperBedrock};
 
     use super::{NbtReadHelper, NbtReadHelperBedrock, NbtReadHelperJava};
-
-    /// Checks byte-exact UTF-8 decoding and ownership across NBT data sources.
-    #[test]
-    fn bedrock_strings_preserve_utf8_and_null_bytes() {
-        // VarUInt byte length, UTF-8 payload, then a separate byte.
-        let bytes = b"\x08a\0\xf0\x9f\x98\x80\xc3\xa9\x2a";
-        let expected = "a\0\u{1f600}\u{e9}";
-        let mut borrowed = NbtReadHelperBedrock::new(Cursor::new(bytes.as_slice()));
-        let decoded = borrowed.get_string().unwrap();
-        assert!(matches!(decoded, Cow::Borrowed(_)));
-        assert_eq!(decoded.as_ptr(), bytes[1..].as_ptr());
-        assert_eq!(decoded, expected);
-        assert_eq!(borrowed.get_u8().unwrap(), 42);
-
-        let mut owned = NbtReadHelperBedrock::new(Cursor::new(bytes.to_vec()));
-        let decoded = owned.get_string().unwrap();
-        assert!(matches!(decoded, Cow::Owned(_)));
-        assert_eq!(decoded, expected);
-        assert_eq!(owned.get_u8().unwrap(), 42);
-
-        let mut stream = NbtReadHelperBedrock::new(super::NbtStreamReader(Cursor::new(bytes)));
-        let decoded = stream.get_string().unwrap();
-        assert!(matches!(decoded, Cow::Owned(_)));
-        assert_eq!(decoded, expected);
-        assert_eq!(stream.get_u8().unwrap(), 42);
-
-        let mut encoded = Vec::new();
-        NbtWriteHelperBedrock::new(&mut encoded)
-            .write_string(expected)
-            .unwrap();
-        assert_eq!(encoded, bytes[..bytes.len() - 1]);
-    }
-
-    /// Rejects Java modified UTF-8 encodings in Bedrock string payloads.
-    #[test]
-    fn bedrock_strings_reject_modified_utf8() {
-        for bytes in [
-            b"\x02\xc0\x80".as_slice(),
-            b"\x06\xed\xa0\xbd\xed\xb8\x80".as_slice(),
-        ] {
-            let mut reader = NbtReadHelperBedrock::new(Cursor::new(bytes));
-            assert!(matches!(
-                reader.get_string(),
-                Err(crate::Error::Utf8DecodingError)
-            ));
-            let mut owned = NbtReadHelperBedrock::new(Cursor::new(bytes.to_vec()));
-            assert!(matches!(
-                owned.get_string(),
-                Err(crate::Error::Utf8DecodingError)
-            ));
-            let mut stream = NbtReadHelperBedrock::new(super::NbtStreamReader(Cursor::new(bytes)));
-            assert!(matches!(
-                stream.get_string(),
-                Err(crate::Error::Utf8DecodingError)
-            ));
-        }
-    }
-
-    struct ShortReader<'a> {
-        cursor: Cursor<&'a [u8]>,
-        largest_read: usize,
-        interrupted: bool,
-    }
-
-    impl<'a> ShortReader<'a> {
-        fn new(bytes: &'a [u8]) -> Self {
-            Self {
-                cursor: Cursor::new(bytes),
-                largest_read: 0,
-                interrupted: false,
-            }
-        }
-    }
-
-    impl std::io::Read for ShortReader<'_> {
-        /// Records buffer sizes while exercising short reads and an interruption.
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.largest_read = self.largest_read.max(buf.len());
-            if !self.interrupted {
-                self.interrupted = true;
-                return Err(std::io::ErrorKind::Interrupted.into());
-            }
-            let len = buf.len().min(1);
-            std::io::Read::read(&mut self.cursor, &mut buf[..len])
-        }
-    }
-
-    impl std::io::Seek for ShortReader<'_> {
-        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-            std::io::Seek::seek(&mut self.cursor, pos)
-        }
-    }
-
-    /// Rejects truncated payloads without preparing a declared-length buffer.
-    #[test]
-    fn stream_payloads_do_not_preallocate_declared_length() {
-        use super::{NbtDataSource, NbtStreamReader};
-
-        let declared_len = 1024 * 1024;
-        for string in [true, false] {
-            let mut reader = NbtStreamReader(ShortReader::new(b"ab"));
-            let result = if string {
-                reader.read_string(declared_len).map(|_| ())
-            } else {
-                reader.read_byte_array(declared_len).map(|_| ())
-            };
-            assert!(matches!(result, Err(crate::Error::Incomplete(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof));
-            assert_eq!(reader.0.cursor.position(), 2);
-            assert!(reader.0.largest_read < declared_len);
-        }
-    }
-
-    /// Preserves encoding and field boundaries across short and interrupted reads.
-    #[test]
-    fn stream_payloads_preserve_encoding_and_boundaries() {
-        use super::{NbtDataSource, NbtStreamReader};
-
-        let mut string = NbtStreamReader(ShortReader::new(b"a\xc0\x80\xc3\xa9\x2a"));
-        assert_eq!(string.read_string(0).unwrap(), "");
-        assert_eq!(string.0.cursor.position(), 0);
-        assert_eq!(string.read_string(5).unwrap(), "a\0\u{e9}");
-        assert_eq!(string.read_u8().unwrap(), 42);
-
-        let mut bytes = NbtStreamReader(ShortReader::new(&[0, 127, 128, 255, 42]));
-        assert!(bytes.read_byte_array(0).unwrap().is_empty());
-        assert_eq!(
-            bytes.read_byte_array(4).unwrap().as_ref(),
-            &[0, 127, -128, -1]
-        );
-        assert_eq!(bytes.read_u8().unwrap(), 42);
-    }
-
-    /// Skips complete Bedrock payloads without consuming the following field.
-    #[test]
-    fn bedrock_skips_preserve_field_boundaries() {
-        use crate::tag::NbtTag;
-        use crate::{COMPOUND_ID, END_ID, INT_ARRAY_ID, INT_ID, LIST_ID, LONG_ARRAY_ID, LONG_ID};
-
-        // Fixed wire fixtures include short and maximum-length ZigZag varints.
-        for (tag, payload) in [
-            (INT_ID, vec![0x02]),
-            (INT_ID, vec![0xfe, 0xff, 0xff, 0xff, 0x0f]),
-            (INT_ID, vec![0xff, 0xff, 0xff, 0xff, 0x0f]),
-            (LONG_ID, vec![0x01]),
-            (
-                LONG_ID,
-                vec![0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
-            ),
-            (
-                LONG_ID,
-                vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
-            ),
-            (INT_ARRAY_ID, vec![0x04, 0x02, 0x04]),
-            (LONG_ARRAY_ID, vec![0x04, 0x02, 0x04]),
-            (
-                LIST_ID,
-                vec![INT_ID, 0x04, 0x02, 0xfe, 0xff, 0xff, 0xff, 0x0f],
-            ),
-            (COMPOUND_ID, vec![INT_ID, 0x01, b'x', 0x02, END_ID]),
-        ] {
-            let len = payload.len();
-            let mut bytes = payload;
-            bytes.push(42);
-            let mut reader = NbtReadHelperBedrock::new(Cursor::new(bytes.as_slice()));
-            NbtTag::deserialize_data(&mut reader, tag).unwrap();
-            assert_eq!(reader.reader().position(), len as u64);
-
-            let mut reader = NbtReadHelperBedrock::new(Cursor::new(bytes.as_slice()));
-            NbtTag::skip_data(&mut reader, tag).unwrap();
-            assert_eq!(reader.reader().position(), len as u64, "tag {tag}");
-            assert_eq!(reader.get_u8().unwrap(), 42);
-        }
-    }
-
-    /// Rejects incomplete and unterminated varints when skipping Bedrock numbers.
-    #[test]
-    fn bedrock_skips_reject_malformed_varints() {
-        use crate::{Error, INT_ID, LONG_ID, tag::NbtTag};
-
-        for tag in [INT_ID, LONG_ID] {
-            let mut reader = NbtReadHelperBedrock::new(Cursor::new(&[0x80][..]));
-            assert!(matches!(NbtTag::skip_data(&mut reader, tag),
-                Err(Error::Incomplete(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof));
-        }
-        let mut int = NbtReadHelperBedrock::new(Cursor::new(&[0x80; 5][..]));
-        assert!(matches!(
-            NbtTag::skip_data(&mut int, INT_ID),
-            Err(Error::VarIntTooLarge)
-        ));
-        let mut long = NbtReadHelperBedrock::new(Cursor::new(&[0x80; 10][..]));
-        assert!(matches!(
-            NbtTag::skip_data(&mut long, LONG_ID),
-            Err(Error::VarLongTooLarge)
-        ));
-    }
 
     #[test]
     fn java_numeric_arrays_decode_big_endian_values() {

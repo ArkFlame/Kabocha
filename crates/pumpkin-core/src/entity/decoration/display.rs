@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicI8, AtomicI32, AtomicU8, Ordering},
 };
 
-use pumpkin_data::{Block, BlockStateId, damage::DamageType, item_stack::ItemStack};
+use pumpkin_data::{damage::DamageType, item_stack::ItemStack};
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_protocol::{
     codec::{item_stack_seralizer::ItemStackSerializer, var_int::VarInt},
@@ -11,15 +11,11 @@ use pumpkin_protocol::{
     ser::{NetworkWriteExt, WritingError},
 };
 use pumpkin_util::{math::vector3::Vector3, text::TextComponent};
-use pumpkin_world::generation::structure::template::PaletteEntry;
 
 use crate::{
     entity::{Entity, EntityBase, living::LivingEntity},
     server::Server,
 };
-
-/// Vanilla `Display.setPosRotInterpolationDuration` clamps the teleport duration to 0..=59.
-const TELEPORT_DURATION_MAX: i32 = 59;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Vector3fSerializer(pub f32, pub f32, pub f32);
@@ -50,35 +46,6 @@ impl MetadataSerializer for QuaternionfSerializer {
         writer.write_f32(self.2)?;
         writer.write_f32(self.3)
     }
-}
-
-/// Packs a display brightness override the way vanilla's `Brightness.pack` does,
-/// through `LightCoordsUtil.pack`: block light in bits 4-7, sky light in bits 20-23.
-const fn pack_brightness(block: i32, sky: i32) -> i32 {
-    (block << 4) | (sky << 20)
-}
-
-const fn brightness_block(packed: i32) -> i32 {
-    (packed >> 4) & 15
-}
-
-const fn brightness_sky(packed: i32) -> i32 {
-    (packed >> 20) & 15
-}
-
-/// Reads a fixed-length float list such as a transformation vector/quaternion
-/// field. Vanilla codec requires every element, so a missing, short or
-/// non-numeric list invalidates the whole transformation.
-fn float_list<const N: usize>(compound: &NbtCompound, key: &str) -> Option<[f32; N]> {
-    let list = compound.get_list(key)?;
-    if list.len() != N {
-        return None;
-    }
-    let mut values = [0.0; N];
-    for (value, tag) in values.iter_mut().zip(list) {
-        *value = tag.extract_float()?;
-    }
-    Some(values)
 }
 
 pub struct DisplayEntity {
@@ -130,7 +97,9 @@ impl DisplayEntity {
     pub fn set_interpolation_start_delta_ticks(&self, ticks: i32) {
         self.interpolation_start_delta_ticks
             .store(ticks, Ordering::Relaxed);
-        self.entity.set_synced_data(
+        // Forced like vanilla `setTransformationInterpolationDelay`: resending the same delay is
+        // what restarts the client's interpolation for a new transformation.
+        self.entity.set_synced_data_forced(
             pumpkin_data::tracked_data::display::START_INTERPOLATION,
             VarInt(ticks),
         );
@@ -154,7 +123,6 @@ impl DisplayEntity {
     }
 
     pub fn set_teleport_duration(&self, duration: i32) {
-        let duration = duration.clamp(0, TELEPORT_DURATION_MAX);
         self.teleport_duration.store(duration, Ordering::Relaxed);
         self.entity.set_synced_data(
             pumpkin_data::tracked_data::display::TELEPORT_DURATION,
@@ -259,24 +227,11 @@ impl DisplayEntity {
     }
 
     pub fn set_brightness(&self, brightness: i32) {
-        // -1 is the "no override" sentinel; anything else is re-packed from its
-        // two 4-bit light fields so a garbage value cannot leak into the bits.
-        let brightness = if brightness == -1 {
-            -1
-        } else {
-            pack_brightness(brightness_block(brightness), brightness_sky(brightness))
-        };
         self.brightness.store(brightness, Ordering::Relaxed);
         self.entity.set_synced_data(
             pumpkin_data::tracked_data::display::BRIGHTNESS,
             VarInt(brightness),
         );
-    }
-
-    /// Sets a brightness override from independent block and sky light levels,
-    /// matching vanilla's `setBrightnessOverride(Brightness(block, sky))`.
-    pub fn set_brightness_override(&self, block: i32, sky: i32) {
-        self.set_brightness(pack_brightness(block.clamp(0, 15), sky.clamp(0, 15)));
     }
 
     pub fn get_view_range(&self) -> f32 {
@@ -540,8 +495,8 @@ impl DisplayEntity {
 
         let brightness = self.brightness.load(Ordering::Relaxed);
         if brightness != -1 {
-            let block = brightness_block(brightness);
-            let sky = brightness_sky(brightness);
+            let block = brightness & 0xF;
+            let sky = (brightness >> 4) & 0xF;
             let mut b_compound = NbtCompound::new();
             b_compound.put_int("block", block);
             b_compound.put_int("sky", sky);
@@ -599,137 +554,114 @@ impl DisplayEntity {
         nbt.put("transformation", NbtTag::Compound(transform));
     }
 
+    #[expect(clippy::too_many_lines)]
     pub fn read_display_nbt(&self, nbt: &NbtCompound) {
-        // Vanilla reads every field with a default, so a missing key resets it.
-        self.interpolation_duration.store(
-            nbt.get_int("interpolation_duration").unwrap_or(0),
-            Ordering::Relaxed,
-        );
-        self.interpolation_start_delta_ticks.store(
-            nbt.get_int("start_interpolation").unwrap_or(0),
-            Ordering::Relaxed,
-        );
-        self.teleport_duration.store(
-            nbt.get_int("teleport_duration")
-                .unwrap_or(0)
-                .clamp(0, TELEPORT_DURATION_MAX),
-            Ordering::Relaxed,
-        );
-        *self
-            .view_range
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            nbt.get_float("view_range").unwrap_or(1.0);
-        *self
-            .shadow_radius
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            nbt.get_float("shadow_radius").unwrap_or(0.0);
-        *self
-            .shadow_strength
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            nbt.get_float("shadow_strength").unwrap_or(1.0);
-        *self
-            .width
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            nbt.get_float("width").unwrap_or(0.0);
-        *self
-            .height
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            nbt.get_float("height").unwrap_or(0.0);
-        self.glow_color_override.store(
-            nbt.get_int("glow_color_override").unwrap_or(-1),
-            Ordering::Relaxed,
-        );
-        let mode = match nbt.get_string("billboard").unwrap_or("fixed") {
-            "vertical" => 1,
-            "horizontal" => 2,
-            "center" => 3,
-            _ => 0,
-        };
-        self.billboard.store(mode, Ordering::Relaxed);
+        if let Some(dur) = nbt.get_int("interpolation_duration") {
+            self.interpolation_duration.store(dur, Ordering::Relaxed);
+        }
+        if let Some(start) = nbt.get_int("start_interpolation") {
+            self.interpolation_start_delta_ticks
+                .store(start, Ordering::Relaxed);
+        }
+        if let Some(vr) = nbt.get_float("view_range") {
+            *self
+                .view_range
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = vr;
+        }
+        if let Some(sr) = nbt.get_float("shadow_radius") {
+            *self
+                .shadow_radius
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = sr;
+        }
+        if let Some(ss) = nbt.get_float("shadow_strength") {
+            *self
+                .shadow_strength
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ss;
+        }
+        if let Some(w) = nbt.get_float("width") {
+            *self
+                .width
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = w;
+        }
+        if let Some(h) = nbt.get_float("height") {
+            *self
+                .height
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = h;
+        }
+        if let Some(glow) = nbt.get_int("glow_color_override") {
+            self.glow_color_override.store(glow, Ordering::Relaxed);
+        }
+        if let Some(bb) = nbt.get_string("billboard") {
+            let mode = match bb {
+                "vertical" => 1,
+                "horizontal" => 2,
+                "center" => 3,
+                _ => 0,
+            };
+            self.billboard.store(mode, Ordering::Relaxed);
+        }
 
-        // Vanilla decodes the whole `Brightness` record (both fields required,
-        // each 0..=15); a missing key or a bad value clears the override.
-        let brightness = nbt.get_compound("brightness").and_then(|b| {
-            let block = b.get_int("block")?;
-            let sky = b.get_int("sky")?;
-            ((0..=15).contains(&block) && (0..=15).contains(&sky))
-                .then(|| pack_brightness(block, sky))
-        });
-        self.brightness
-            .store(brightness.unwrap_or(-1), Ordering::Relaxed);
+        if let Some(b) = nbt.get_compound("brightness") {
+            let block = b.get_int("block").unwrap_or(0);
+            let sky = b.get_int("sky").unwrap_or(0);
+            self.brightness
+                .store((sky << 4) | (block & 0xF), Ordering::Relaxed);
+        }
 
-        // Vanilla decodes transformation as a single value; a missing or malformed
-        // tag resets it to identity.
-        let (translation, scale, left_rotation, right_rotation) = nbt
-            .get_compound("transformation")
-            .and_then(|transform| {
-                Some((
-                    float_list::<3>(transform, "translation")?,
-                    float_list::<3>(transform, "scale")?,
-                    float_list::<4>(transform, "left_rotation")?,
-                    float_list::<4>(transform, "right_rotation")?,
-                ))
-            })
-            .unwrap_or((
-                [0.0, 0.0, 0.0],
-                [1.0, 1.0, 1.0],
-                [0.0, 0.0, 0.0, 1.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ));
-        *self
-            .translation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Vector3::new(translation[0], translation[1], translation[2]);
-        *self
-            .scale
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Vector3::new(scale[0], scale[1], scale[2]);
-        *self
-            .left_rotation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = left_rotation;
-        *self
-            .right_rotation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = right_rotation;
+        if let Some(transform) = nbt.get_compound("transformation") {
+            if let Some(t_list) = transform.get_list("translation")
+                && t_list.len() >= 3
+            {
+                let x = t_list[0].extract_float().unwrap_or(0.0);
+                let y = t_list[1].extract_float().unwrap_or(0.0);
+                let z = t_list[2].extract_float().unwrap_or(0.0);
+                *self
+                    .translation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Vector3::new(x, y, z);
+            }
+            if let Some(s_list) = transform.get_list("scale")
+                && s_list.len() >= 3
+            {
+                let x = s_list[0].extract_float().unwrap_or(1.0);
+                let y = s_list[1].extract_float().unwrap_or(1.0);
+                let z = s_list[2].extract_float().unwrap_or(1.0);
+                *self
+                    .scale
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Vector3::new(x, y, z);
+            }
+            if let Some(lr_list) = transform.get_list("left_rotation")
+                && lr_list.len() >= 4
+            {
+                let x = lr_list[0].extract_float().unwrap_or(0.0);
+                let y = lr_list[1].extract_float().unwrap_or(0.0);
+                let z = lr_list[2].extract_float().unwrap_or(0.0);
+                let w = lr_list[3].extract_float().unwrap_or(1.0);
+                *self
+                    .left_rotation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = [x, y, z, w];
+            }
+            if let Some(rr_list) = transform.get_list("right_rotation")
+                && rr_list.len() >= 4
+            {
+                let x = rr_list[0].extract_float().unwrap_or(0.0);
+                let y = rr_list[1].extract_float().unwrap_or(0.0);
+                let z = rr_list[2].extract_float().unwrap_or(0.0);
+                let w = rr_list[3].extract_float().unwrap_or(1.0);
+                *self
+                    .right_rotation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = [x, y, z, w];
+            }
+        }
     }
-}
-
-/// Writes a block state the way vanilla's `BlockState.CODEC` does: `{id:..,properties:{..}}`.
-fn block_state_to_nbt(state: i32) -> NbtCompound {
-    let id = BlockStateId::new_or_air(u16::try_from(state).unwrap_or(0));
-    let block = Block::from_state_id(id);
-    let properties = block
-        .properties(id)
-        .map(|p| p.to_props())
-        .unwrap_or_default();
-    PaletteEntry::with_properties(format!("minecraft:{}", block.name), properties).to_nbt_compound()
-}
-
-/// Reads a block state written by `BlockState.CODEC`. Unknown blocks fall back to air like vanilla.
-fn block_state_from_nbt(nbt: &NbtCompound) -> u16 {
-    let Ok(entry) = PaletteEntry::from_nbt_compound(nbt) else {
-        return 0;
-    };
-    let Some(block) = Block::from_name(&entry.name) else {
-        return 0;
-    };
-    let default = block.default_state.id;
-    // `from_properties` panics for blocks without properties, so only ask when the block has some.
-    if entry.properties.is_empty() || block.properties(default).is_none() {
-        return default.as_u16();
-    }
-    block
-        .from_properties(&entry.properties)
-        .to_state_id(block)
-        .as_u16()
 }
 
 pub struct BlockDisplayEntity {
@@ -761,22 +693,14 @@ impl BlockDisplayEntity {
 impl EntityBase for BlockDisplayEntity {
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
         self.display.write_display_nbt(nbt);
-        nbt.put_compound(
-            "block_state",
-            block_state_to_nbt(self.block_state.load(Ordering::Relaxed)),
-        );
+        nbt.put_int("block_state", self.block_state.load(Ordering::Relaxed));
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
         self.display.read_display_nbt(nbt);
-        // Older Pumpkin saves stored the raw state id. Vanilla defaults a
-        // missing block state to air.
-        let state = match nbt.get("block_state") {
-            Some(NbtTag::Int(id)) => *id,
-            Some(NbtTag::Compound(c)) => i32::from(block_state_from_nbt(c)),
-            _ => 0,
-        };
-        self.block_state.store(state, Ordering::Relaxed);
+        if let Some(state) = nbt.get_int("block_state") {
+            self.block_state.store(state, Ordering::Relaxed);
+        }
     }
 
     fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {}
@@ -814,7 +738,7 @@ impl EntityBase for BlockDisplayEntity {
     }
 
     fn is_immune_to_explosion(&self) -> bool {
-        false
+        true
     }
 
     fn damage_with_context(
@@ -890,38 +814,24 @@ impl EntityBase for ItemDisplayEntity {
             _ => "none",
         };
         nbt.put_string("item_display", display_mode_str.to_string());
-        let item = self
-            .item_stack
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(item_compound) = item.to_nbt() {
-            nbt.put_compound("item", item_compound);
-        }
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
         self.display.read_display_nbt(nbt);
-        // Vanilla defaults a missing or unreadable item to empty.
-        let stack = nbt
-            .get_compound("item")
-            .and_then(ItemStack::read_item_stack)
-            .unwrap_or_else(|| ItemStack::new(0, &pumpkin_data::item::Item::AIR));
-        *self
-            .item_stack
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = stack;
-        let mode = match nbt.get_string("item_display").unwrap_or("none") {
-            "thirdperson_lefthand" => 1,
-            "thirdperson_righthand" => 2,
-            "firstperson_lefthand" => 3,
-            "firstperson_righthand" => 4,
-            "head" => 5,
-            "gui" => 6,
-            "ground" => 7,
-            "fixed" => 8,
-            _ => 0,
-        };
-        self.item_display.store(mode, Ordering::Relaxed);
+        if let Some(mode_str) = nbt.get_string("item_display") {
+            let mode = match mode_str {
+                "thirdperson_lefthand" => 1,
+                "thirdperson_righthand" => 2,
+                "firstperson_lefthand" => 3,
+                "firstperson_righthand" => 4,
+                "head" => 5,
+                "gui" => 6,
+                "ground" => 7,
+                "fixed" => 8,
+                _ => 0,
+            };
+            self.item_display.store(mode, Ordering::Relaxed);
+        }
     }
 
     fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {}
@@ -968,7 +878,7 @@ impl EntityBase for ItemDisplayEntity {
     }
 
     fn is_immune_to_explosion(&self) -> bool {
-        false
+        true
     }
 
     fn damage_with_context(
@@ -1141,16 +1051,15 @@ impl TextDisplayEntity {
 impl EntityBase for TextDisplayEntity {
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
         self.display.write_display_nbt(nbt);
-        // Vanilla writes the `text` key unconditionally; an empty component
-        // serializes to an empty JSON string.
-        let text_json = pumpkin_util::serde_json::to_string(
+        let text_json_res = pumpkin_util::serde_json::to_string(
             &*self
                 .text
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .unwrap_or_else(|_| "\"\"".to_string());
-        nbt.put_string("text", text_json);
+        );
+        if let Ok(text_json) = text_json_res {
+            nbt.put_string("text", text_json);
+        }
         nbt.put_int("line_width", self.line_width.load(Ordering::Relaxed));
         nbt.put_int("background", self.background.load(Ordering::Relaxed));
         nbt.put_byte("text_opacity", self.text_opacity.load(Ordering::Relaxed));
@@ -1179,16 +1088,15 @@ impl EntityBase for TextDisplayEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = component;
         }
-        self.line_width
-            .store(nbt.get_int("line_width").unwrap_or(200), Ordering::Relaxed);
-        self.background.store(
-            nbt.get_int("background").unwrap_or(1_073_741_824),
-            Ordering::Relaxed,
-        );
-        self.text_opacity.store(
-            nbt.get_byte("text_opacity").unwrap_or(-1),
-            Ordering::Relaxed,
-        );
+        if let Some(lw) = nbt.get_int("line_width") {
+            self.line_width.store(lw, Ordering::Relaxed);
+        }
+        if let Some(bg) = nbt.get_int("background") {
+            self.background.store(bg, Ordering::Relaxed);
+        }
+        if let Some(opacity) = nbt.get_byte("text_opacity") {
+            self.text_opacity.store(opacity, Ordering::Relaxed);
+        }
 
         let mut flags = 0u8;
         if nbt.get_bool("shadow").unwrap_or(false) {
@@ -1265,7 +1173,7 @@ impl EntityBase for TextDisplayEntity {
     }
 
     fn is_immune_to_explosion(&self) -> bool {
-        false
+        true
     }
 
     fn damage_with_context(
@@ -1278,21 +1186,5 @@ impl EntityBase for TextDisplayEntity {
         _cause: Option<&dyn EntityBase>,
     ) -> bool {
         false
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{brightness_block, brightness_sky, pack_brightness};
-
-    #[test]
-    fn brightness_packing_matches_light_coords_pack() {
-        // Vanilla LightCoordsUtil.pack: block << 4 | sky << 20, FULL_BRIGHT = 15728880.
-        let packed = pack_brightness(15, 12);
-        assert_eq!(packed, 15 << 4 | 12 << 20);
-        assert_eq!(brightness_block(packed), 15);
-        assert_eq!(brightness_sky(packed), 12);
-        assert_eq!(pack_brightness(15, 15), 15_728_880);
-        assert_eq!(pack_brightness(0, 0), 0);
     }
 }

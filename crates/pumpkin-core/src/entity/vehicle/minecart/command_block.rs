@@ -1,4 +1,3 @@
-use crate::command::errors::command_syntax_error::CommandSyntaxError;
 use std::sync::{
     Arc, Mutex as StdMutex,
     atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering},
@@ -6,7 +5,9 @@ use std::sync::{
 
 use pumpkin_data::tracked_data;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::{PermissionLvl, math::vector2::Vector2, text::TextComponent};
+use pumpkin_util::{
+    PermissionLvl, math::vector2::Vector2, text::TextComponent, version::JavaMinecraftVersion,
+};
 
 use crate::{
     block::entities::command_block::CommandBlockEntity,
@@ -23,17 +24,17 @@ struct SuccessCounter {
 }
 
 impl ReturnValueCallable for SuccessCounter {
-    fn call(&self, value: ReturnValue) -> Result<(), CommandSyntaxError> {
+    fn call(&self, value: ReturnValue) {
         if value.success_value() {
             self.count.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
     }
 }
 
 /// Vanilla `MinecartCommandBlock` + `BaseCommandBlock`.
 pub struct CommandBlockMinecart {
     tick_count: AtomicI32,
+    /// Not saved, so the cooldown starts over on load (MC-121903).
     last_activated: AtomicI32,
     last_execution: AtomicI64,
     update_last_execution: AtomicBool,
@@ -153,10 +154,6 @@ impl CommandBlockMinecart {
         }
 
         let command = self.get_command();
-        let command_blocks_work = world.level_info.load().game_rules.command_blocks_work;
-        // Vanilla `BaseCommandBlock#performCommand` checks the Searge easter egg before the
-        // `commandBlocksWork` guard with a case-insensitive comparison, so it fires even with
-        // command blocks disabled.
         if command.eq_ignore_ascii_case("Searge") {
             self.set_last_output(Some(TextComponent::text("#itzlipofutzli")));
             self.success_count.store(1, Ordering::Relaxed);
@@ -164,9 +161,8 @@ impl CommandBlockMinecart {
             return true;
         }
 
-        // Vanilla clears SuccessCount before the gamerule guard, so a disabled cart still resets it.
         self.success_count.store(0, Ordering::Relaxed);
-        if command_blocks_work && !command.is_empty() {
+        if world.level_info.load().game_rules.command_blocks_work && !command.is_empty() {
             self.set_last_output(None);
             if let Some(server) = world.server.upgrade() {
                 let track_output = self.is_track_output();
@@ -206,10 +202,15 @@ impl CommandBlockMinecart {
                 self.success_count
                     .store(counter.load(Ordering::Relaxed), Ordering::Relaxed);
                 if track_output {
-                    // Vanilla writes `lastOutput` back after every execution, so a
-                    // command that prints nothing clears the previously synced output.
-                    self.set_last_output(proxy.get_last_output());
-                    self.on_updated(entity);
+                    let captured = proxy
+                        .last_output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if !captured.is_empty() {
+                        self.set_last_output(Some(TextComponent::text(captured)));
+                        self.on_updated(entity);
+                    }
                 }
             }
         }
@@ -236,7 +237,10 @@ impl CommandBlockMinecart {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
-            nbt.put("CustomName", custom_name.to_nbt_tag());
+            nbt.put(
+                "CustomName",
+                custom_name.to_nbt_tag_for_version(&JavaMinecraftVersion::V_26_3),
+            );
         }
         let track_output = self.is_track_output();
         nbt.put_bool("TrackOutput", track_output);
@@ -247,7 +251,10 @@ impl CommandBlockMinecart {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
         {
-            nbt.put("LastOutput", last_output.to_nbt_tag());
+            nbt.put(
+                "LastOutput",
+                last_output.to_nbt_tag_for_version(&JavaMinecraftVersion::V_26_3),
+            );
         }
         let update_last = self.update_last_execution.load(Ordering::Relaxed);
         nbt.put_bool("UpdateLastExecution", update_last);

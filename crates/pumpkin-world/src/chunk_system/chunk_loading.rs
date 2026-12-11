@@ -14,8 +14,7 @@ pub struct ChunkLoading {
     /// Levels written to `pos_level` since the last send, in order, with `MAX_LEVEL` for
     /// removed entries.
     level_change: Vec<(ChunkPos, i8)>,
-    /// Ticket levels per chunk. Tickets carry no expiry or owner id yet, so they live until removed.
-    pub ticket: HashMapType<ChunkPos, Vec<i8>>,
+    pub ticket: HashMapType<ChunkPos, Vec<i8>>, // TODO lifetime & id
     pub high_priority: Vec<ChunkPos>,
     pub sender: Arc<LevelChannel>,
 }
@@ -46,11 +45,12 @@ impl ChunkLoading {
         }
         assert_eq!(temp.len(), self.pos_level.len());
         for val in &temp {
-            let Some(actual) = self.pos_level.get_key_value(val.0) else {
-                tracing::warn!("chunk level missing key {:?}", val.0);
-                return false;
-            };
-            if val != actual {
+            if val
+                != self
+                    .pos_level
+                    .get_key_value(val.0)
+                    .expect("key value exists")
+            {
                 Self::dump_level_debug(
                     &self.high_priority,
                     &self.pos_level,
@@ -60,7 +60,12 @@ impl ChunkLoading {
                     val.0.y + 40,
                 );
             }
-            assert_eq!(val, actual);
+            assert_eq!(
+                val,
+                self.pos_level
+                    .get_key_value(val.0)
+                    .expect("key value exists")
+            );
         }
         true
     }
@@ -79,24 +84,22 @@ impl ChunkLoading {
             let _ = write!(header, "{y:4}");
         }
 
-        let grid: String = (sx..=tx)
-            .map(|x| {
-                let mut row = format!("{x:3}");
-                let mut cols = String::new();
-                for y in sy..=ty {
-                    let _ = write!(
-                        cols,
-                        "{:4}",
-                        map.get(&ChunkPos::new(x, y)).unwrap_or(&Self::MAX_LEVEL)
-                    );
-                }
-                row.push_str(&cols);
-                row
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        // One event per line: the file logger keeps a message on a single record, so a grid
+        // joined into one message would lose its rows.
+        debug!("loading level:");
+        debug!("{header}");
 
-        debug!("\nloading level:\n{header}\n{grid}");
+        for x in sx..=tx {
+            let mut row = format!("{x:3}");
+            for y in sy..=ty {
+                let _ = write!(
+                    row,
+                    "{:4}",
+                    map.get(&ChunkPos::new(x, y)).unwrap_or(&Self::MAX_LEVEL)
+                );
+            }
+            debug!("{row}");
+        }
     }
 
     #[inline]
@@ -314,6 +317,7 @@ impl ChunkLoading {
 }
 
 #[test]
+#[expect(clippy::print_stdout)]
 fn test() {
     let mut a = ChunkLoading::new(Arc::new(LevelChannel::new()));
 
@@ -366,7 +370,7 @@ fn test() {
             .collect::<Vec<_>>()
             .join("\n");
 
-        debug!("\nloading level:\n{header}\n{grid}");
+        println!("\nloading level:\n{header}\n{grid}");
     }
 }
 

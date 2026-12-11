@@ -16,18 +16,9 @@ use crate::{
 use pumpkin_data::block_properties::{CommandBlockLikeProperties, Facing};
 use pumpkin_data::{Block, BlockId, BlockState, BlockStateId, FacingExt, Rotation};
 
-use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::text::TextComponent;
+use pumpkin_util::{GameMode, PermissionLvl, math::position::BlockPos};
 use pumpkin_world::tick::TickPriority;
 use tracing::warn;
-
-/// Vanilla `CommandBlock#getStateForPlacement` faces the block away from
-/// `context.getNearestLookingDirection()`, which may point vertically. The
-/// entity's ordered facing is the port of vanilla `Direction.orderedByNearest`,
-/// so its first entry keeps up/down placement correct as well as horizontal.
-const fn placement_facing(facing_order: [Facing; 6]) -> Facing {
-    facing_order[0].opposite()
-}
 
 pub struct CommandBlock;
 
@@ -150,69 +141,29 @@ impl CommandBlock {
         block_entity: Arc<dyn BlockEntity>,
         command: &str,
     ) {
+        let command_blocks_work = { world.level_info.load().game_rules.command_blocks_work };
+        if !command_blocks_work {
+            return;
+        }
+
         let Ok(command_entity) = Arc::downcast::<CommandBlockEntity>(block_entity) else {
             warn!("Failed to downcast block entity to CommandBlockEntity");
             return;
         };
 
-        // Vanilla `BaseCommandBlock#performCommand` runs a block at most once
-        // per game tick, so a redstone edge and a scheduled tick cannot fire it twice.
-        let game_time = world.get_world_age();
-        if game_time == command_entity.last_execution.load(Ordering::Relaxed) {
-            return;
-        }
-
-        // Vanilla checks the Searge easter egg with `equalsIgnoreCase` before the
-        // gamerule guard, so it fires even with command blocks disabled.
-        if command.eq_ignore_ascii_case("Searge") {
-            let mut last_output = command_entity
-                .last_output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *last_output = Some(TextComponent::text("#itzlipofutzli"));
-            command_entity.success_count.store(1, Ordering::Release);
-            return;
-        }
-
-        // Vanilla clears SuccessCount before the gamerule guard.
         command_entity.success_count.store(0, Ordering::Release);
-
-        let command_blocks_work = { world.level_info.load().game_rules.command_blocks_work };
-        if command_blocks_work && !command.is_empty() {
-            let Some(source) =
-                CommandSender::CommandBlock(command_entity.clone(), world).into_source(server)
-            else {
-                return;
-            };
+        if !command.is_empty() {
+            let source = CommandSender::CommandBlock(command_entity, world).into_source(server);
 
             server
                 .command_dispatcher
                 .load()
                 .handle_command(&source, command);
         }
-
-        // Vanilla `BaseCommandBlock#performCommand` records the execution tick
-        // unless `UpdateLastExecution` is disabled, in which case it resets to -1.
-        let update_last_execution = command_entity.update_last_execution.load(Ordering::Relaxed);
-        command_entity.last_execution.store(
-            if update_last_execution { game_time } else { -1 },
-            Ordering::Release,
-        );
     }
 
     fn chain_execute(server: &Arc<Server>, world: &Arc<World>, start: BlockPos) {
-        // Vanilla `CommandBlock#executeChain` reads the `max_command_sequence_length`
-        // game rule once per chain, not a hardcoded default.
-        let max_chain_length = u32::try_from(
-            world
-                .level_info
-                .load()
-                .game_rules
-                .max_command_sequence_length
-                .max(0),
-        )
-        .unwrap_or(u32::MAX);
-        let mut i = max_chain_length;
+        let mut i = u16::MAX;
         let mut pos = start;
 
         while i > 0 {
@@ -242,14 +193,6 @@ impl CommandBlock {
             if powered || auto {
                 let condition_met = Self::mark_condition_met(world, command_entity, &pos);
                 if condition_met {
-                    // Vanilla `BaseCommandBlock#performCommand` returns false when this
-                    // block already ran this tick, and `CommandBlock#executeChain` stops
-                    // the whole chain in that case.
-                    if world.get_world_age()
-                        == command_entity.last_execution.load(Ordering::Relaxed)
-                    {
-                        break;
-                    }
                     let command = command_entity
                         .command
                         .lock()
@@ -270,7 +213,10 @@ impl CommandBlock {
 
             i -= 1;
             if i == 0 {
-                warn!("Command block chain executed {max_chain_length} times (the maximum)!");
+                warn!(
+                    "Command block chain executed {} times (the maximum)!",
+                    u16::MAX
+                );
             }
         }
     }
@@ -290,23 +236,20 @@ impl BlockMetadata for CommandBlock {
 impl BlockBehaviour for CommandBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut props = CommandBlockLikeProperties::default(args.block);
-        let facing_order = args.player.get_entity().get_entity_facing_order();
-        props.facing = placement_facing(facing_order);
+        props.facing = args.player.get_entity().get_facing().opposite();
         props.to_state_id(args.block)
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
         {
-            if !args.player.can_use_game_master_blocks() {
+            if args.player.permission_lvl.load() < PermissionLvl::Two {
                 return BlockActionResult::Pass;
             }
             let Some(block_entity) = args.world.get_block_entity(args.position) else {
                 return BlockActionResult::Pass;
             };
-            // Vanilla `ServerPlayer#openCommandBlock`: the block entity payload is what makes
-            // the client open the editor screen.
             args.world.update_block_entity(&block_entity);
-            BlockActionResult::Consume
+            BlockActionResult::SuccessServer
         }
     }
 
@@ -409,7 +352,7 @@ impl BlockBehaviour for CommandBlock {
 
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
         if let Some(player) = args.player
-            && player.can_use_game_master_blocks()
+            && player.gamemode.load() == GameMode::Creative
         {
             return true;
         }
@@ -468,10 +411,8 @@ impl BlockBehaviour for CommandBlock {
                 |entity| {
                     let command_block_entity: Option<&CommandBlockEntity> =
                         entity.as_any().downcast_ref();
-                    // Vanilla `ComparatorBlock` clamps the analog output at 15; casting the
-                    // raw success count to `u8` would wrap instead.
-                    command_block_entity
-                        .map(|e| e.success_count.load(Ordering::Acquire).min(15) as u8)
+                    // TODO: saturate like the command block minecart instead of wrapping.
+                    command_block_entity.map(|e| e.success_count.load(Ordering::Acquire) as u8)
                 },
             )
         }
@@ -488,48 +429,5 @@ impl BlockBehaviour for CommandBlock {
             .rotate(props.facing.to_block_direction())
             .to_facing();
         BlockState::from_id(props.to_state_id(block))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn placement_facing_mirrors_vanilla_nearest_looking_direction() {
-        // Vanilla `getNearestLookingDirection().getOpposite()` also handles vertical placement.
-        assert_eq!(
-            placement_facing([
-                Facing::Down,
-                Facing::South,
-                Facing::East,
-                Facing::West,
-                Facing::North,
-                Facing::Up,
-            ]),
-            Facing::Up
-        );
-        assert_eq!(
-            placement_facing([
-                Facing::Up,
-                Facing::North,
-                Facing::East,
-                Facing::West,
-                Facing::South,
-                Facing::Down,
-            ]),
-            Facing::Down
-        );
-        assert_eq!(
-            placement_facing([
-                Facing::South,
-                Facing::East,
-                Facing::Up,
-                Facing::Down,
-                Facing::West,
-                Facing::North,
-            ]),
-            Facing::North
-        );
     }
 }

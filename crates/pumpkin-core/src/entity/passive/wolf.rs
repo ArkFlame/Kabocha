@@ -16,7 +16,6 @@ use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_util::math::position::BlockPos;
 use rand::RngExt;
 
-use crate::entity::ai::pathfinder::node::PathType;
 use crate::entity::custom_sound::CustomSound;
 use crate::entity::{
     Entity, EntityBase,
@@ -48,9 +47,6 @@ use crate::entity::{
     player::Player,
 };
 use crate::plugin::api::events::entity::entity_target::TargetReason;
-
-/// Vanilla Wolf#applyTamingSideEffects raises the base max health from 8 to 40 and heals to full.
-const TAMED_WOLF_MAX_HEALTH: f32 = 40.0;
 
 const WOLF_PREY: TargetMatch =
     TargetMatch::AnyOf(&[&EntityType::SHEEP, &EntityType::RABBIT, &EntityType::FOX]);
@@ -89,30 +85,9 @@ impl WolfEntity {
             neutral_data: NeutralData::default(),
         };
         let mob_arc = Arc::new(wolf);
-
-        // Vanilla `Wolf.defineSynchedData` registers the anger end time with the
-        // -1 default the client assumes. Define at construction, before NBT read,
-        // so a loaded angry value set later becomes non-default and is spawned.
-        mob_arc
-            .get_entity()
-            .synched_data
-            .define(pumpkin_data::tracked_data::wolf::DATA_ANGER_END_TIME, -1i64);
-
         let mob_weak: Weak<dyn Mob> = {
             let mob_arc: Arc<dyn Mob> = mob_arc.clone();
             Arc::downgrade(&mob_arc)
-        };
-
-        {
-            // Vanilla `Wolf` constructor: powder snow is impassable for wolves.
-            // ON_TOP_OF_POWDER_SNOW maps to PathType::DangerPowderSnow.
-            let mut navigator = mob_arc
-                .mob_entity
-                .navigator
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            navigator.set_pathfinding_malus(PathType::PowderSnow, -1.0);
-            navigator.set_pathfinding_malus(PathType::DangerPowderSnow, -1.0);
         };
 
         {
@@ -122,7 +97,7 @@ impl WolfEntity {
             // 1: SwimGoal (FloatGoal)
             goal_selector.add_goal(1, Box::new(SwimGoal::default()));
             // 1: EscapeDangerGoal (TamableAnimalPanicGoal)
-            goal_selector.add_goal(1, EscapeDangerGoal::new_environmental(1.5));
+            goal_selector.add_goal(1, EscapeDangerGoal::new(1.5));
             // 2: SitWhenOrderedToGoal
             goal_selector.add_goal(2, Box::new(SitWhenOrderedToGoal::new()));
             // 3: WolfAvoidEntityGoal (Llama)
@@ -196,40 +171,7 @@ impl AgeableMob for WolfEntity {
 impl Animal for WolfEntity {
     fn is_food(&self, item_stack: &ItemStack) -> bool {
         let item = item_stack.get_item();
-        // Vanilla Wolf#isFood only checks WOLF_FOOD; bones are a taming
-        // item (handled in mob_interact) and must not heal tamed wolves.
-        item.has_tag(&tag::Item::MINECRAFT_WOLF_FOOD)
-    }
-
-    /// Vanilla Wolf#getBreedOffspring: a tame parent passes its owner, collar colour,
-    /// variant and sound variant (each picked at random from both parents) to the pup.
-    fn get_breed_offspring(&self, partner: &dyn EntityBase) -> Arc<dyn EntityBase> {
-        let entity = self.get_entity();
-        let baby = Self::new(Entity::new(
-            entity.world.load_full(),
-            entity.pos.load(),
-            &EntityType::WOLF,
-        ));
-        if let Some(partner) = partner.cast_any().downcast_ref::<Self>() {
-            if self.is_tame() {
-                baby.set_owner(self.get_owner());
-                baby.set_tame(true);
-                baby.set_collar_color(self.collar_color.load(Ordering::Relaxed));
-            }
-            let variant = if self.get_random().random::<bool>() {
-                self.variant.load(Ordering::Relaxed)
-            } else {
-                partner.variant.load(Ordering::Relaxed)
-            };
-            baby.set_variant_id(variant);
-            let sound_variant = if self.get_random().random::<bool>() {
-                self.sound_variant.load(Ordering::Relaxed)
-            } else {
-                partner.sound_variant.load(Ordering::Relaxed)
-            };
-            baby.set_sound_variant_id(sound_variant);
-        }
-        baby
+        item.has_tag(&tag::Item::MINECRAFT_WOLF_FOOD) || item == &Item::BONE
     }
 }
 
@@ -237,24 +179,11 @@ impl TamableAnimal for WolfEntity {
     fn get_tamable_data(&self) -> &TamableData {
         &self.tamable_data
     }
-
-    fn taming_variant_component(&self) -> Option<(String, String)> {
-        let id = usize::from(self.variant.load(Ordering::Relaxed));
-        let value = WolfVariant::all()
-            .get(id)
-            .map_or("minecraft:pale", WolfVariant::asset_id);
-        Some(("minecraft:wolf/variant".to_string(), value.to_string()))
-    }
 }
 
 impl NeutralMob for WolfEntity {
     fn get_neutral_data(&self) -> &NeutralData {
         &self.neutral_data
-    }
-
-    /// The client picks the angry face from this value.
-    fn anger_end_time_data(&self) -> Option<pumpkin_data::tracked_data::TrackedData> {
-        Some(pumpkin_data::tracked_data::wolf::DATA_ANGER_END_TIME)
     }
 }
 
@@ -467,6 +396,15 @@ impl Mob for WolfEntity {
             }
 
             if self.is_owned_by(&player.gameprofile.id) {
+                if item == &Item::SHEARS {
+                    player.trigger_advancement(
+                        crate::entity::player::advancement::trigger::AdvancementTrigger::PlayerShearedEquipment {
+                            entity_type: "minecraft:wolf".to_string(),
+                            item_id: "minecraft:wolf_armor".to_string(),
+                        },
+                    );
+                }
+
                 if let Some(dye) =
                     item_stack.get_data_component::<pumpkin_data::data_component_impl::DyeImpl>()
                     && dye.color.id() != self.get_collar_color()
@@ -490,9 +428,6 @@ impl Mob for WolfEntity {
             let mut rng = rand::rng();
             if rng.random_range(0..3) == 0 && self.approve_taming(player) {
                 TamableAnimal::tame(self, player.gameprofile.id);
-                let living = &self.mob_entity.living_entity;
-                living.set_max_health(TAMED_WOLF_MAX_HEALTH);
-                living.set_health(TAMED_WOLF_MAX_HEALTH);
                 self.stop_and_forget_target();
                 self.set_ordered_to_sit(true);
                 self.spawn_taming_particles(true);

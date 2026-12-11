@@ -144,7 +144,7 @@ impl ItemBehaviour for BrushItem {
                 player_arc,
                 item.clone(),
             );
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return BlockActionResult::Fail;
             }
@@ -219,7 +219,7 @@ impl ItemBehaviour for BrushItem {
         BlockActionResult::Consume
     }
 
-    fn get_use_duration(&self, _stack: &ItemStack) -> i32 {
+    fn get_use_duration(&self) -> i32 {
         Self::USE_DURATION
     }
 

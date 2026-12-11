@@ -98,8 +98,8 @@ impl EndCityTemplatePiece {
         random: &mut RandomGenerator,
         chunk_box: &BlockBox,
     ) {
-        for block in self.descriptor.template.blocks() {
-            let palette = &block.state;
+        for block in &self.descriptor.template.blocks {
+            let palette = &self.descriptor.template.palette[block.state as usize];
             if matches!(
                 palette.name.as_str(),
                 "minecraft:structure_void" | "minecraft:structure_block"
@@ -117,17 +117,17 @@ impl EndCityTemplatePiece {
                 continue;
             };
             chunk.set_block_state(position.x, position.y, position.z, state);
-            Self::place_block_entity(chunk, palette, block.nbt.as_deref(), position, random);
+            Self::place_block_entity(chunk, palette, block.nbt.as_ref(), position, random);
         }
 
-        for block in self.descriptor.template.blocks() {
-            let palette = &block.state;
+        for block in &self.descriptor.template.blocks {
+            let palette = &self.descriptor.template.palette[block.state as usize];
             if palette.name != "minecraft:structure_block" {
                 continue;
             }
             let Some(marker) = block
                 .nbt
-                .as_deref()
+                .as_ref()
                 .and_then(|nbt| nbt.get_string("metadata"))
             else {
                 continue;
@@ -197,19 +197,16 @@ impl EndCityTemplatePiece {
             return;
         }
         if marker.starts_with("Sentry") {
-            chunk.add_structure_entity(
-                entity_nbt(
-                    "minecraft:shulker",
-                    Vector3::new(
-                        f64::from(position.x) + 0.5,
-                        f64::from(position.y),
-                        f64::from(position.z) + 0.5,
-                    ),
+            chunk.add_structure_entity(entity_nbt(
+                "minecraft:shulker",
+                Vector3::new(
+                    f64::from(position.x) + 0.5,
+                    f64::from(position.y),
+                    f64::from(position.z) + 0.5,
                 ),
-                false,
-            );
+            ));
         } else if marker.starts_with("Elytra") {
-            chunk.add_structure_entity(self.item_frame_nbt(position), false);
+            chunk.add_structure_entity(self.item_frame_nbt(position));
         }
     }
 
@@ -423,14 +420,9 @@ mod tests {
     #[test]
     fn ship_dragon_head_uses_the_skull_block_entity() {
         let ship = get_template("end_city/ship").unwrap();
-        assert!(
-            ship.blocks()
-                .iter()
-                .map(|block| &block.state)
-                .any(|palette| {
-                    palette.name == "minecraft:dragon_wall_head"
-                        && get_block_entity_id(&palette.name) == Some("minecraft:skull")
-                })
-        );
+        assert!(ship.palette.iter().any(|palette| {
+            palette.name == "minecraft:dragon_wall_head"
+                && get_block_entity_id(&palette.name) == Some("minecraft:skull")
+        }));
     }
 }

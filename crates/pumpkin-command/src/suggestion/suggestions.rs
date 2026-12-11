@@ -154,25 +154,6 @@ impl SuggestionsBuilder {
         self
     }
 
-    /// Takes the value only if its lowercased text starts with the current
-    /// builder prefix (plain prefix matching).
-    ///
-    /// Most vanilla name suggestions instead use [`Self::filter_and_suggest_one`],
-    /// which also matches after `.`, `_`, `/` and `:` separators, mirroring
-    /// `SharedSuggestionProvider.matchesSubStr`.
-    #[must_use]
-    pub fn filter_and_suggest_one_prefix(mut self, value: impl Into<SuggestionText>) -> Self {
-        let value = value.into();
-        if value
-            .cached_text()
-            .to_lowercase()
-            .starts_with(self.remaining_lowercase())
-        {
-            self = self.suggest(value);
-        }
-        self
-    }
-
     /// Takes only the values that satisfy the current builder prefix, and
     /// suggests them.
     ///
@@ -192,24 +173,6 @@ impl SuggestionsBuilder {
                 &value.cached_text().to_lowercase(),
             ) {
                 self = self.suggest(value);
-            }
-        }
-        self
-    }
-
-    /// Like [`Self::filter_and_suggest_iter`], but filters on each `match_text` and
-    /// suggests the paired `text`, for when the suggestion is not what the user types.
-    #[must_use]
-    pub fn filter_and_suggest_matching(
-        mut self,
-        values: impl IntoIterator<Item = (impl AsRef<str>, impl Into<SuggestionText>)>,
-    ) -> Self {
-        for (match_text, text) in values {
-            if Self::matches_substr(
-                self.remaining_lowercase(),
-                &match_text.as_ref().to_lowercase(),
-            ) {
-                self = self.suggest(text);
             }
         }
         self

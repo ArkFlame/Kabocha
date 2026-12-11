@@ -1,7 +1,6 @@
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
 
-use crate::block_properties::{NoteblockInstrument, SOUND_TYPES};
-use crate::block_registry::collision_shape;
+use crate::block_properties::{COLLISION_SHAPES, NoteblockInstrument, SOUND_TYPES};
 use crate::blocks::SuffocationPredicate;
 use crate::sound::Sound;
 use crate::tag::{self, Taggable};
@@ -139,113 +138,12 @@ impl BlockState {
         self.state_flags & IS_FULL_CUBE != 0
     }
 
-    /// Vanilla `BlockState.isCollisionShapeFullBlock`: one collision box spans the whole block.
-    ///
-    /// Unlike [`Self::is_full_cube`] this follows the collision shape, so glass is full while
-    /// occlusion-only shapes are not.
-    #[must_use]
-    pub fn is_collision_shape_full(&self) -> bool {
-        self.collision_shapes.iter().any(|&id| {
-            let shape = collision_shape(id);
-            shape.min.x <= 0.0
-                && shape.min.y <= 0.0
-                && shape.min.z <= 0.0
-                && shape.max.x >= 1.0
-                && shape.max.y >= 1.0
-                && shape.max.z >= 1.0
-        })
-    }
-
     /// Returns whether the block is solid.
     /// Solid blocks conduct redstone and block redstone wire.
     /// Non-solid blocks don't allow redstone wire on top to propagate their signal downwards in java.
     #[must_use]
     pub const fn is_solid_block(&self) -> bool {
         self.state_flags & IS_SOLID_BLOCK != 0
-    }
-
-    /// Returns whether this block state conducts redstone (`isRedstoneConductor()` in Java).
-    ///
-    /// Vanilla defaults this to a full collision shape, but a fixed set of blocks
-    /// override the predicate in `Blocks.java` with `never` or `always`.
-    #[must_use]
-    pub fn is_redstone_conductor(&self) -> bool {
-        match self.id.to_block_id() {
-            // isRedstoneConductor(Blocks::always)
-            BlockId::SOUL_SAND | BlockId::MUD => true,
-            // isRedstoneConductor(Blocks::never): leaves
-            BlockId::OAK_LEAVES
-            | BlockId::SPRUCE_LEAVES
-            | BlockId::BIRCH_LEAVES
-            | BlockId::JUNGLE_LEAVES
-            | BlockId::ACACIA_LEAVES
-            | BlockId::CHERRY_LEAVES
-            | BlockId::DARK_OAK_LEAVES
-            | BlockId::PALE_OAK_LEAVES
-            | BlockId::MANGROVE_LEAVES
-            | BlockId::RED_POPLAR_LEAVES
-            | BlockId::ORANGE_POPLAR_LEAVES
-            | BlockId::YELLOW_POPLAR_LEAVES
-            | BlockId::AZALEA_LEAVES
-            | BlockId::FLOWERING_AZALEA_LEAVES
-            // stained glass
-            | BlockId::WHITE_STAINED_GLASS
-            | BlockId::ORANGE_STAINED_GLASS
-            | BlockId::MAGENTA_STAINED_GLASS
-            | BlockId::LIGHT_BLUE_STAINED_GLASS
-            | BlockId::YELLOW_STAINED_GLASS
-            | BlockId::LIME_STAINED_GLASS
-            | BlockId::PINK_STAINED_GLASS
-            | BlockId::GRAY_STAINED_GLASS
-            | BlockId::LIGHT_GRAY_STAINED_GLASS
-            | BlockId::CYAN_STAINED_GLASS
-            | BlockId::PURPLE_STAINED_GLASS
-            | BlockId::BLUE_STAINED_GLASS
-            | BlockId::BROWN_STAINED_GLASS
-            | BlockId::GREEN_STAINED_GLASS
-            | BlockId::RED_STAINED_GLASS
-            | BlockId::BLACK_STAINED_GLASS
-            // copper grates
-            | BlockId::COPPER_GRATE
-            | BlockId::EXPOSED_COPPER_GRATE
-            | BlockId::WEATHERED_COPPER_GRATE
-            | BlockId::OXIDIZED_COPPER_GRATE
-            | BlockId::WAXED_COPPER_GRATE
-            | BlockId::WAXED_EXPOSED_COPPER_GRATE
-            | BlockId::WAXED_WEATHERED_COPPER_GRATE
-            | BlockId::WAXED_OXIDIZED_COPPER_GRATE
-            // copper bulbs
-            | BlockId::COPPER_BULB
-            | BlockId::EXPOSED_COPPER_BULB
-            | BlockId::WEATHERED_COPPER_BULB
-            | BlockId::OXIDIZED_COPPER_BULB
-            | BlockId::WAXED_COPPER_BULB
-            | BlockId::WAXED_EXPOSED_COPPER_BULB
-            | BlockId::WAXED_WEATHERED_COPPER_BULB
-            | BlockId::WAXED_OXIDIZED_COPPER_BULB
-            // pistons
-            | BlockId::PISTON
-            | BlockId::STICKY_PISTON
-            | BlockId::MOVING_PISTON
-            // other never conductors
-            | BlockId::GLASS
-            | BlockId::TINTED_GLASS
-            | BlockId::TNT
-            | BlockId::ICE
-            | BlockId::FROSTED_ICE
-            | BlockId::GLOWSTONE
-            | BlockId::BEACON
-            | BlockId::REDSTONE_BLOCK
-            | BlockId::SEA_LANTERN
-            | BlockId::CHORUS_FLOWER
-            | BlockId::OBSERVER
-            | BlockId::BAMBOO
-            | BlockId::SCAFFOLDING
-            | BlockId::POINTED_DRIPSTONE
-            | BlockId::SULFUR_SPIKE
-            | BlockId::POWDER_SNOW => false,
-            _ => self.is_solid_block(),
-        }
     }
 
     #[must_use]
@@ -269,6 +167,11 @@ impl BlockState {
     #[must_use]
     pub const fn has_analog_output_signal(&self) -> bool {
         self.state_flags & HAS_ANALOG_OUTPUT_SIGNAL != 0
+    }
+
+    #[must_use]
+    pub const fn use_shape_for_light_occlusion(&self) -> bool {
+        self.state_flags & USE_SHAPE_FOR_LIGHT_OCCLUSION != 0
     }
 
     ///`isFaceSturdy()` in Java!
@@ -335,7 +238,9 @@ impl BlockState {
     }
 
     pub fn get_block_collision_shapes(&self) -> impl Iterator<Item = BoundingBox> + '_ {
-        self.collision_shapes.iter().map(|&id| collision_shape(id))
+        self.collision_shapes
+            .iter()
+            .map(|&id| COLLISION_SHAPES[id as usize])
     }
 
     /// Returns block-local collision shapes with vanilla's coordinate-derived offset applied.
@@ -349,7 +254,10 @@ impl BlockState {
     }
 
     pub fn get_block_outline_shapes(&self) -> impl Iterator<Item = BoundingBox> + '_ {
-        let base_shapes = self.outline_shapes.iter().map(|&id| collision_shape(id));
+        let base_shapes = self
+            .outline_shapes
+            .iter()
+            .map(|&id| COLLISION_SHAPES[id as usize]);
 
         let water_shape = self
             .is_waterlogged()
@@ -367,7 +275,7 @@ impl BlockState {
         let base_shapes = self
             .outline_shapes
             .iter()
-            .map(move |&id| collision_shape(id).shift(offset));
+            .map(move |&id| COLLISION_SHAPES[id as usize].shift(offset));
 
         let water_shape = self
             .is_waterlogged()
@@ -391,13 +299,11 @@ impl BlockStateId {
     // depends on generated impl:
     // pub(crate) const STATE_COUNT: u16;
 
-    /// The count of the generated (vanilla) block states. Plugin blocks' states follow them.
+    /// The total count of all registered block states.
     pub const COUNT: u16 = Self::STATE_COUNT;
 
-    // SAFETY: A BlockStateId must be a generated state (< STATE_COUNT) or a registered dynamic
-    // one (checked by `from_raw`); the generated lookups rely on it.
+    // SAFETY: There must never be a BlockStateId where self.0 >= BlockStateId::STATE_COUNT
 
-    /// A generated state id. Cannot see registered blocks, use [`Self::from_raw`] for external ids.
     #[inline]
     #[must_use]
     pub const fn new(inner: u16) -> Option<Self> {
@@ -407,7 +313,14 @@ impl BlockStateId {
         None
     }
 
-    /// A generated state id, air for anything else. See [`Self::new`].
+    /// # Safety
+    /// `inner < STATE_COUNT`.
+    #[inline]
+    #[must_use]
+    pub(crate) const unsafe fn new_unchecked(inner: u16) -> Self {
+        Self(inner)
+    }
+
     #[inline]
     #[must_use]
     pub const fn new_or_air(inner: u16) -> Self {
@@ -415,34 +328,6 @@ impl BlockStateId {
             return Self(inner);
         }
         Self::AIR
-    }
-
-    /// The id of a registered dynamic state. Only for ids the dynamic registry handed out.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_dynamic_raw(inner: u16) -> Self {
-        Self(inner)
-    }
-
-    /// Number of generated and registered block states.
-    #[inline]
-    #[must_use]
-    pub fn total_count() -> u32 {
-        crate::block_registry::total_state_count()
-    }
-
-    /// A state id of a generated or registered block.
-    #[inline]
-    #[must_use]
-    pub fn from_raw(inner: u16) -> Option<Self> {
-        (u32::from(inner) < Self::total_count()).then_some(Self(inner))
-    }
-
-    /// Like [`Self::from_raw`], air for an id that does not exist.
-    #[inline]
-    #[must_use]
-    pub fn from_raw_or_air(inner: u16) -> Self {
-        Self::from_raw(inner).unwrap_or(Self::AIR)
     }
 
     #[inline(always)]
@@ -453,55 +338,55 @@ impl BlockStateId {
 
     #[inline]
     #[must_use]
-    pub fn to_state(self) -> &'static BlockState {
+    pub const fn to_state(self) -> &'static BlockState {
         BlockState::from_id(self)
     }
 
     #[inline]
     #[must_use]
-    pub fn to_block_id(self) -> BlockId {
+    pub const fn to_block_id(self) -> BlockId {
         BlockId::from_state_id(self)
     }
 
     #[inline]
     #[must_use]
-    pub fn to_block(self) -> &'static Block {
+    pub const fn to_block(self) -> &'static Block {
         Block::from_state_id(self)
     }
 
     #[inline]
     #[must_use]
-    pub fn is_solid_render(self) -> bool {
+    pub const fn is_solid_render(self) -> bool {
         self.to_state().is_solid_render()
     }
 
     #[inline]
     #[must_use]
-    pub fn can_occlude(self) -> bool {
+    pub const fn can_occlude(self) -> bool {
         self.to_state().can_occlude()
     }
 
     #[inline]
     #[must_use]
-    pub fn has_analog_output_signal(self) -> bool {
+    pub const fn has_analog_output_signal(self) -> bool {
         self.to_state().has_analog_output_signal()
     }
 
     #[inline]
     #[must_use]
-    pub fn is_waterlogged(self) -> bool {
+    pub const fn is_waterlogged(self) -> bool {
         self.to_state().is_waterlogged()
     }
 
     #[inline]
     #[must_use]
-    pub fn is_side_solid(self, side: BlockDirection) -> bool {
+    pub const fn is_side_solid(self, side: BlockDirection) -> bool {
         self.to_state().is_side_solid(side)
     }
 
     #[inline]
     #[must_use]
-    pub fn is_center_solid(self, side: BlockDirection) -> bool {
+    pub const fn is_center_solid(self, side: BlockDirection) -> bool {
         self.to_state().is_center_solid(side)
     }
 
@@ -538,31 +423,32 @@ impl std::fmt::Display for BlockStateId {
 
 //This is the Layout of state_props in the right order
 // state_flags
-pub(crate) const IS_AIR: u16 = 1 << 0;
-pub(crate) const BURNABLE: u16 = 1 << 1;
-pub(crate) const TOOL_REQUIRED: u16 = 1 << 2;
-pub(crate) const SIDED_TRANSPARENCY: u16 = 1 << 3;
-pub(crate) const REPLACEABLE: u16 = 1 << 4;
-pub(crate) const IS_LIQUID: u16 = 1 << 5;
-pub(crate) const IS_SOLID: u16 = 1 << 6;
-pub(crate) const IS_FULL_CUBE: u16 = 1 << 7;
-pub(crate) const IS_SOLID_BLOCK: u16 = 1 << 8;
-pub(crate) const HAS_RANDOM_TICKS: u16 = 1 << 9;
-pub(crate) const IS_SOLID_RENDER: u16 = 1 << 10;
-pub(crate) const CAN_OCCLUDE: u16 = 1 << 11;
-pub(crate) const HAS_ANALOG_OUTPUT_SIGNAL: u16 = 1 << 12;
+const IS_AIR: u16 = 1 << 0;
+const BURNABLE: u16 = 1 << 1;
+const TOOL_REQUIRED: u16 = 1 << 2;
+const SIDED_TRANSPARENCY: u16 = 1 << 3;
+const REPLACEABLE: u16 = 1 << 4;
+const IS_LIQUID: u16 = 1 << 5;
+const IS_SOLID: u16 = 1 << 6;
+const IS_FULL_CUBE: u16 = 1 << 7;
+const IS_SOLID_BLOCK: u16 = 1 << 8;
+const HAS_RANDOM_TICKS: u16 = 1 << 9;
+const IS_SOLID_RENDER: u16 = 1 << 10;
+const CAN_OCCLUDE: u16 = 1 << 11;
+const HAS_ANALOG_OUTPUT_SIGNAL: u16 = 1 << 12;
+const USE_SHAPE_FOR_LIGHT_OCCLUSION: u16 = 1 << 13;
 // codegen flag
-pub(crate) const IS_WATERLOGGED: u16 = 1 << 13;
+const IS_WATERLOGGED: u16 = 1 << 14;
 
 // side_flags
-pub(crate) const DOWN_SIDE_SOLID: u8 = 1 << 0;
-pub(crate) const UP_SIDE_SOLID: u8 = 1 << 1;
-pub(crate) const NORTH_SIDE_SOLID: u8 = 1 << 2;
-pub(crate) const SOUTH_SIDE_SOLID: u8 = 1 << 3;
-pub(crate) const WEST_SIDE_SOLID: u8 = 1 << 4;
-pub(crate) const EAST_SIDE_SOLID: u8 = 1 << 5;
-pub(crate) const DOWN_CENTER_SOLID: u8 = 1 << 6;
-pub(crate) const UP_CENTER_SOLID: u8 = 1 << 7;
+const DOWN_SIDE_SOLID: u8 = 1 << 0;
+const UP_SIDE_SOLID: u8 = 1 << 1;
+const NORTH_SIDE_SOLID: u8 = 1 << 2;
+const SOUTH_SIDE_SOLID: u8 = 1 << 3;
+const WEST_SIDE_SOLID: u8 = 1 << 4;
+const EAST_SIDE_SOLID: u8 = 1 << 5;
+const DOWN_CENTER_SOLID: u8 = 1 << 6;
+const UP_CENTER_SOLID: u8 = 1 << 7;
 
 #[cfg(test)]
 mod tests {
@@ -572,22 +458,6 @@ mod tests {
 
     fn assert_close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1.0e-6, "{actual} != {expected}");
-    }
-
-    #[test]
-    fn redstone_conductor_matches_vanilla_overrides() {
-        assert!(!Block::GLASS.default_state.is_redstone_conductor());
-        assert!(!Block::GLOWSTONE.default_state.is_redstone_conductor());
-        assert!(!Block::OAK_LEAVES.default_state.is_redstone_conductor());
-        assert!(
-            !Block::WHITE_STAINED_GLASS
-                .default_state
-                .is_redstone_conductor()
-        );
-        assert!(!Block::COPPER_GRATE.default_state.is_redstone_conductor());
-        assert!(Block::STONE.default_state.is_redstone_conductor());
-        assert!(Block::SOUL_SAND.default_state.is_redstone_conductor());
-        assert!(Block::MUD.default_state.is_redstone_conductor());
     }
 
     #[test]
@@ -619,62 +489,44 @@ mod tests {
         let state = BlockState::from_id(stone.default_state.id);
         assert!(std::ptr::eq(state, stone.default_state));
         assert!(std::ptr::eq(state, &stone.states[0]));
+
+        // default is `snowy=false`, the second state
+        let grass = &Block::GRASS_BLOCK;
+        assert!(std::ptr::eq(grass.default_state, &grass.states[1]));
     }
 
-    /// Differential test against the vanilla extract: every state id of every block in
-    /// `assets/blocks.json` maps back to that block, in the extract's order, with the extract's
-    /// default state, and the states cover every id exactly once.
     #[test]
-    fn block_states_match_vanilla_extract() -> Result<(), String> {
-        let extract: serde_json::Value =
-            serde_json::from_str(include_str!("../../../assets/blocks.json"))
-                .map_err(|err| err.to_string())?;
-        let blocks = extract["blocks"].as_array().ok_or("missing blocks")?;
-        let mut extracted_total = 0usize;
-        for entry in blocks {
-            let name = entry["name"].as_str().ok_or("block without name")?;
-            let block = Block::from_name(&format!("minecraft:{name}"))
-                .ok_or_else(|| format!("unknown block {name}"))?;
-            let extracted_ids: Vec<u64> = entry["states"]
-                .as_array()
-                .ok_or_else(|| format!("{name}: missing states"))?
-                .iter()
-                .filter_map(|state| state["id"].as_u64())
-                .collect();
-            extracted_total += extracted_ids.len();
-
-            let pumpkin_ids: Vec<u64> = block
-                .states
-                .iter()
-                .map(|state| u64::from(state.id.as_u16()))
-                .collect();
-            assert_eq!(pumpkin_ids, extracted_ids, "{name}: state ids");
-
-            let extracted_default = entry["default_state_id"]
-                .as_u64()
-                .ok_or_else(|| format!("{name}: missing default_state_id"))?;
+    fn property_slots_match_generated_properties() {
+        for raw in 0..BlockStateId::STATE_COUNT {
+            let id = BlockStateId::new(raw).unwrap();
+            let block = Block::from_state_id(id);
+            let decode = |id| {
+                block
+                    .properties(id)
+                    .map(|props| props.to_props())
+                    .unwrap_or_default()
+            };
+            let expected = decode(id);
             assert_eq!(
-                u64::from(block.default_state.id.as_u16()),
-                extracted_default,
-                "{name}: default state"
+                block.property_values(id).collect::<Vec<_>>(),
+                expected,
+                "{id}"
             );
-
-            for id in extracted_ids {
-                let raw = u16::try_from(id).map_err(|err| err.to_string())?;
-                let state_id =
-                    BlockStateId::new(raw).ok_or_else(|| format!("state {raw} out of range"))?;
-                let owner = Block::from_state_id(state_id);
-                if owner.name != block.name {
-                    return Err(format!("state {raw} maps to {} not {name}", owner.name));
+            assert_eq!(
+                block.state_from_properties(&expected).map(|s| s.id),
+                Some(id),
+                "{id}"
+            );
+            for (slot, value) in block.property_slots.iter().zip(&expected) {
+                assert_eq!(block.get_property(id, slot.key), Some(*value), "{id}");
+                for &other in slot.values {
+                    let changed = block.with_property(id, other).unwrap();
+                    let mut props = expected.clone();
+                    *props.iter_mut().find(|p| p.key() == slot.key).unwrap() = other;
+                    assert_eq!(decode(changed), props, "{id} -> {other:?}");
                 }
             }
         }
-        assert_eq!(
-            extracted_total,
-            usize::from(BlockStateId::STATE_COUNT),
-            "total state count"
-        );
-        Ok(())
     }
 
     #[test]

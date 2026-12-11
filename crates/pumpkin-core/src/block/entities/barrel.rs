@@ -134,10 +134,6 @@ impl BlockEntity for BarrelBlockEntity {
         Some(nbt)
     }
 
-    fn client_update_tag(&self, _saved: NbtCompound) -> NbtCompound {
-        NbtCompound::new()
-    }
-
     fn bedrock_block_actor_data(
         &self,
         _state_id: pumpkin_data::BlockStateId,
@@ -155,22 +151,14 @@ impl BlockEntity for BarrelBlockEntity {
 }
 
 impl ViewerCountListener for BarrelBlockEntity {
-    fn on_container_open(&self, world: &Arc<World>, position: &BlockPos) {
+    fn on_container_open(&self, world: &Arc<World>, _position: &BlockPos) {
         self.play_sound(world, Sound::BlockBarrelOpen);
         self.set_open(world, true);
-        world.emit_game_event(
-            pumpkin_data::game_event::GameEvent::ContainerOpen.name(),
-            position.to_centered_f64(),
-        );
     }
 
-    fn on_container_close(&self, world: &Arc<World>, position: &BlockPos) {
+    fn on_container_close(&self, world: &Arc<World>, _position: &BlockPos) {
         self.play_sound(world, Sound::BlockBarrelClose);
         self.set_open(world, false);
-        world.emit_game_event(
-            pumpkin_data::game_event::GameEvent::ContainerClose.name(),
-            position.to_centered_f64(),
-        );
     }
 }
 

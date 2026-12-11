@@ -8,14 +8,12 @@ use pumpkin_util::version::JavaMinecraftVersion;
 
 #[java_packet(DISCONNECT)]
 pub struct CConfigDisconnect<'a> {
-    /// The message shown to the player. A full text component: colour, style and
-    /// translation keys survive, like vanilla's `ClientboundDisconnectPacket(Component)`.
-    pub reason: &'a TextComponent,
+    pub reason: &'a str,
 }
 
 impl<'a> CConfigDisconnect<'a> {
     #[must_use]
-    pub const fn new(reason: &'a TextComponent) -> Self {
+    pub const fn new(reason: &'a str) -> Self {
         Self { reason }
     }
 }
@@ -27,6 +25,6 @@ impl ClientPacket for CConfigDisconnect<'_> {
         version: &JavaMinecraftVersion,
     ) -> Result<(), crate::ser::WritingError> {
         // The reason is a text component (NBT since 1.20.3), not a plain string.
-        write.write_component(self.reason, version)
+        write.write_component(&TextComponent::text(self.reason.to_string()), version)
     }
 }

@@ -43,10 +43,6 @@ impl CommandExecutor for GamemodeExecutor {
 
         let mut succeeded: i32 = 0;
         let server = context.source.server();
-        let source_is_bedrock =
-            context.source.output.as_player().is_some_and(|p| {
-                matches!(p.client.as_ref(), crate::net::ClientPlatform::Bedrock(_))
-            });
 
         for target in &targets {
             if target.gamemode.load() != gamemode {
@@ -79,11 +75,7 @@ impl CommandExecutor for GamemodeExecutor {
                         TextComponent::translate_cross(
                             translation::java::COMMANDS_GAMEMODE_SUCCESS_OTHER,
                             translation::bedrock::COMMANDS_GAMEMODE_SUCCESS_OTHER,
-                            gamemode_success_other_args(
-                                target.as_ref().get_display_name(),
-                                gamemode_comp,
-                                source_is_bedrock,
-                            ),
+                            [target.as_ref().get_display_name(), gamemode_comp],
                         ),
                         true,
                     );
@@ -112,37 +104,4 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                 ),
         ),
     );
-}
-
-// Bedrock's string lists the gamemode first: "Set %2$s's game mode to %1$s".
-const fn gamemode_success_other_args(
-    target: TextComponent,
-    gamemode: TextComponent,
-    bedrock: bool,
-) -> [TextComponent; 2] {
-    if bedrock {
-        [gamemode, target]
-    } else {
-        [target, gamemode]
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn other_feedback_args_follow_each_edition() {
-        let target = TextComponent::text("target");
-        let gamemode = TextComponent::text("gamemode");
-
-        assert_eq!(
-            gamemode_success_other_args(target.clone(), gamemode.clone(), false),
-            [target.clone(), gamemode.clone()]
-        );
-        assert_eq!(
-            gamemode_success_other_args(target, gamemode.clone(), true),
-            [gamemode, TextComponent::text("target")]
-        );
-    }
 }

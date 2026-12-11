@@ -813,7 +813,7 @@ async fn execute_method(
             let s = server.clone();
             tokio::spawn(async move {
                 s.shutdown().await;
-                crate::stop_server();
+                std::process::exit(0);
             });
             Ok(json!(true))
         }
@@ -920,7 +920,7 @@ async fn execute_method(
         }
         "minecraft:serversettings/use_allowlist/set" => {
             let use_list: bool = parse_param(params, "use")?;
-            server.set_using_whitelist(use_list);
+            server.white_list.store(use_list, Ordering::Relaxed);
             if use_list
                 && server
                     .management_hub
@@ -1259,7 +1259,11 @@ async fn execute_method(
         }
         "minecraft:gamerules/update" => {
             let update: UntypedGameRule = parse_param(params, "gamerule")?;
-            let Some(rule) = GameRule::all().iter().find(|r| r.to_string() == update.key) else {
+            let level_data = server.level_info.load();
+            let Some(rule) = GameRule::all()
+                .iter()
+                .find(|r| r.to_string() == update.key && level_data.is_game_rule_enabled(r))
+            else {
                 return Err(RpcError::invalid_params(Some(format!(
                     "Unknown gamerule: {}",
                     update.key
@@ -1369,6 +1373,9 @@ fn get_gamerules(server: &Server) -> Vec<TypedGameRule> {
     let level_data = server.level_info.load();
     let mut rules = Vec::new();
     for rule in GameRule::all() {
+        if !level_data.is_game_rule_enabled(rule) {
+            continue;
+        }
         match level_data.game_rules.get(rule) {
             GameRuleValue::Int(v) => {
                 rules.push(TypedGameRule {
@@ -1389,18 +1396,6 @@ fn get_gamerules(server: &Server) -> Vec<TypedGameRule> {
     rules
 }
 
-fn apply_game_rule(server: &Server, rule: &GameRule, value: &GameRuleValue<i64, bool>) {
-    let worlds = server.worlds.load();
-    if *rule == GameRule::AdvanceTime {
-        for world in worlds.iter() {
-            world.set_game_rule(rule, value);
-        }
-    } else if let Some(world) = worlds.first() {
-        // Every world shares the same level data, so only advance_time needs all worlds.
-        world.set_game_rule(rule, value);
-    }
-}
-
 fn update_gamerule(
     server: &Server,
     rule: &GameRule,
@@ -1417,7 +1412,16 @@ fn update_gamerule(
                         "Stated type mismatches with actual type of gamerule \"{rule}\""
                     )))
                 })?;
-            apply_game_rule(server, rule, &GameRuleValue::Int(int_val));
+            let applied = server
+                .worlds
+                .load()
+                .iter()
+                .all(|world| world.set_game_rule(rule, GameRuleValue::Int(int_val)));
+            if !applied {
+                return Err(RpcError::invalid_params(Some(format!(
+                    "Value {int_val} is out of range for gamerule \"{rule}\""
+                ))));
+            }
             Ok(TypedGameRule {
                 key: rule.to_string(),
                 type_name: "integer".to_string(),
@@ -1433,7 +1437,9 @@ fn update_gamerule(
                         "Stated type mismatches with actual type of gamerule \"{rule}\""
                     )))
                 })?;
-            apply_game_rule(server, rule, &GameRuleValue::Bool(bool_val));
+            for world in server.worlds.load().iter() {
+                world.set_game_rule(rule, GameRuleValue::Bool(bool_val));
+            }
             Ok(TypedGameRule {
                 key: rule.to_string(),
                 type_name: "boolean".to_string(),

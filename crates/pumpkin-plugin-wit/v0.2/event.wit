@@ -1,4 +1,3 @@
-/// @since 0.1.0
 interface event {
     use common.{block-pos, game-mode, hand, position, click-type};
     use item-stack.{item-stack};
@@ -7,7 +6,7 @@ interface event {
     use screens.{screen};
     use player.{player, java-minecraft-version, bedrock-minecraft-version};
     use text.{text-component};
-    use %world.{%world};
+    use %world.{%world, block-direction};
     use java-packets.{serverbound-packet as java-serverbound-packet, clientbound-packet as java-clientbound-packet};
     use bedrock-packets.{serverbound-packet as bedrock-serverbound-packet, clientbound-packet as bedrock-clientbound-packet};
     use uuid.{uuid};
@@ -42,8 +41,14 @@ interface event {
     record player-leave-event {
         player: player,
         leave-message: text-component,
-        /// Whether this session requested a transfer; destination arrival is not confirmed.
-        transfer-requested: bool,
+        cancelled: bool
+    }
+
+    /// A transfer request that a blocking handler can cancel or redirect.
+    record player-transfer-event {
+        player: player,
+        host: string,
+        port: u16,
         cancelled: bool
     }
 
@@ -82,31 +87,10 @@ interface event {
         cancelled: bool
     }
 
-    /// Why a player is teleported.
-    enum teleport-cause {
-        ender-pearl,
-        command,
-        plugin,
-        nether-portal,
-        end-portal,
-        end-gateway,
-        spectate,
-        /// chorus fruit
-        consumable-effect,
-        dismount,
-        exit-bed,
-        unknown,
-    }
-
     record player-teleport-event {
         player: player,
         from-position: position,
         to-position: position,
-        /// The yaw the player ends up with; none keeps the player's own view.
-        yaw: option<f32>,
-        /// The pitch the player ends up with; none keeps the player's own view.
-        pitch: option<f32>,
-        cause: teleport-cause,
         cancelled: bool
     }
 
@@ -168,7 +152,6 @@ interface event {
         failed-attempt,
         reel-in,
         bite,
-        lured,
     }
 
     record player-fish-event {
@@ -208,6 +191,8 @@ interface event {
         player: player,
         action: interact-action,
         clicked-pos: option<block-pos>,
+        clicked-face: option<block-direction>,
+        hand: hand,
         block: string,
         cancelled: bool
     }
@@ -264,11 +249,19 @@ interface event {
     }
 
     record block-break-event {
-        %world: %world,
+        target-world: %world,
         player: option<player>,
         block: string,
         block-pos: block-pos,
         exp: u32,
+        should-drop: bool,
+        cancelled: bool
+    }
+
+    record block-destroy-event {
+        target-world: %world,
+        block: string,
+        block-pos: block-pos,
         should-drop: bool,
         cancelled: bool
     }
@@ -300,7 +293,6 @@ interface event {
     }
 
     record block-place-event {
-        %world: %world,
         player: player,
         block-placed: string,
         block-placed-against: string,
@@ -384,6 +376,32 @@ interface event {
     record server-tick-end-event {
         tick: s32,
         duration-nanos: s64
+    }
+
+    record tab-complete-event {
+        buffer: string,
+        completions: list<string>,
+        cancelled: bool
+    }
+
+    record plugin-enable-event {
+        plugin-name: string,
+        cancelled: bool
+    }
+
+    record plugin-disable-event {
+        plugin-name: string,
+        cancelled: bool
+    }
+
+    record service-register-event {
+        service-name: string,
+        cancelled: bool
+    }
+
+    record service-unregister-event {
+        service-name: string,
+        cancelled: bool
     }
 
     record packet-received-event {
@@ -486,6 +504,7 @@ interface event {
     }
 
     record entity-damage-event {
+        target-world: %world,
         entity-id: s32,
         damage: f32,
         damage-type: damage-type,
@@ -560,10 +579,11 @@ interface event {
     }
 
     record entity-explode-event {
-        %world: %world,
+        target-world: %world,
         entity-id: s32,
         position: position,
         yield-rate: f32,
+        affected-blocks: list<block-pos>,
         cancelled: bool
     }
 
@@ -670,7 +690,6 @@ interface event {
     }
 
     record entity-change-block-event {
-        %world: %world,
         entity-id: s32,
         block-pos: block-pos,
         new-block: string,
@@ -678,6 +697,7 @@ interface event {
     }
 
     record entity-damage-by-block-event {
+        target-world: %world,
         entity-id: s32,
         damager-pos: option<block-pos>,
         damage: f32,
@@ -686,8 +706,10 @@ interface event {
     }
 
     record entity-damage-by-entity-event {
+        target-world: %world,
         entity-id: s32,
         damager-id: s32,
+        shooter-uuid: option<uuid>,
         damage: f32,
         cause: string,
         cancelled: bool
@@ -1053,18 +1075,18 @@ interface event {
     }
 
     record player-bucket-empty-event {
+        target-world: %world,
         player: player,
         block-pos: block-pos,
         bucket: string,
-        block-face: string,
         cancelled: bool
     }
 
     record player-bucket-fill-event {
+        target-world: %world,
         player: player,
         block-pos: block-pos,
         bucket: string,
-        block-face: string,
         cancelled: bool
     }
 
@@ -1391,28 +1413,26 @@ interface event {
     }
 
     record block-ignite-event {
-        %world: %world,
         block-pos: block-pos,
-        player: option<player>,
-        cause: string,
         cancelled: bool
     }
 
     record block-from-to-event {
+        target-world: %world,
         from-pos: block-pos,
         to-pos: block-pos,
-        block: string,
         cancelled: bool
     }
 
     record block-form-event {
+        target-world: %world,
         block-pos: block-pos,
         cancelled: bool
     }
 
     record block-fade-event {
+        target-world: %world,
         block-pos: block-pos,
-        new-state-id: u16,
         cancelled: bool
     }
 
@@ -1423,29 +1443,33 @@ interface event {
     }
 
     record block-explode-event {
-        %world: %world,
+        target-world: %world,
         block-pos: block-pos,
         yield-rate: f32,
+        affected-blocks: list<block-pos>,
         cancelled: bool
     }
 
     record block-physics-event {
+        target-world: %world,
         block-pos: block-pos,
         changed-pos: block-pos,
         cancelled: bool
     }
 
     record block-piston-extend-event {
-        %world: %world,
+        target-world: %world,
         block-pos: block-pos,
         direction: string,
+        blocks: list<block-pos>,
         cancelled: bool
     }
 
     record block-piston-retract-event {
-        %world: %world,
+        target-world: %world,
         block-pos: block-pos,
         direction: string,
+        blocks: list<block-pos>,
         cancelled: bool
     }
 
@@ -1457,19 +1481,21 @@ interface event {
     }
 
     record sign-change-event {
+        target-world: %world,
         player: player,
         block-pos: block-pos,
         lines: list<string>,
+        is-front-text: bool,
         cancelled: bool
     }
 
     record sponge-absorb-event {
+        target-world: %world,
         block-pos: block-pos,
         cancelled: bool
     }
 
     record tnt-prime-event {
-        %world: %world,
         block-pos: block-pos,
         prime-reason: string,
         cancelled: bool
@@ -1480,18 +1506,21 @@ interface event {
     }
 
     record hanging-break-event {
+        target-world: %world,
         entity-id: s32,
         remover-entity-id: option<s32>,
         cancelled: bool
     }
 
     record hanging-break-by-entity-event {
+        target-world: %world,
         entity-id: s32,
         remover-entity-id: s32,
         cancelled: bool
     }
 
     record hanging-place-event {
+        target-world: %world,
         entity-id: s32,
         player: option<player>,
         block-pos: block-pos,
@@ -1684,41 +1713,15 @@ interface event {
         cancelled: bool
     }
 
-    /// What caused a weather change.
-    enum weather-cause {
-        /// The weather cycle ran out a timer.
-        natural,
-        /// The `/weather` command.
-        command,
-        /// A plugin changed the weather.
-        plugin,
-        /// Players slept through the night.
-        sleep,
-    }
-
-    /// Fired when rain starts or stops. A natural change caused by a `/weather clear`
-    /// countdown can not be cancelled.
     record weather-change-event {
         target-world: %world,
         to-weather-state: bool,
-        cause: weather-cause,
         cancelled: bool
     }
 
     record thunder-change-event {
         target-world: %world,
         to-thunder-state: bool,
-        cause: weather-cause,
-        cancelled: bool
-    }
-
-    /// Fired when a custom phase of the world's weather profile starts or ends.
-    record weather-phase-change-event {
-        target-world: %world,
-        /// The phase id from the weather profile.
-        phase: string,
-        to-active: bool,
-        cause: weather-cause,
         cancelled: bool
     }
 
@@ -1774,7 +1777,6 @@ interface event {
     record generic-game-event {
         event-id: string,
         pos: position,
-        source-entity-id: option<s32>,
         cancelled: bool
     }
 
@@ -1811,8 +1813,10 @@ interface event {
     }
 
     record inventory-open-event {
+        target-world: %world,
         player: player,
-        position: option<block-pos>,
+        block-pos: option<block-pos>,
+        window-type: option<screen>,
         cancelled: bool
     }
 
@@ -1850,9 +1854,6 @@ interface event {
         block-pos: block-pos,
         fuel-item: string,
         burn-time: u32,
-        /// Paper `FurnaceBurnEvent#willConsumeFuel`: false keeps the furnace lit without
-        /// consuming the fuel item.
-        consume-fuel: bool,
         cancelled: bool
     }
 
@@ -1891,6 +1892,7 @@ interface event {
     }
 
     record inventory-move-item-event {
+        target-world: %world,
         source-pos: block-pos,
         target-pos: block-pos,
         item-id: string,
@@ -2040,6 +2042,7 @@ interface event {
     enum event-type {
         player-join,
         player-leave,
+        player-transfer,
         player-login,
         player-chat,
         player-command-send,
@@ -2066,6 +2069,7 @@ interface event {
         block-redstone,
         block-break,
         block-burn,
+        block-destroy,
         block-can-build,
         block-grow,
         block-place,
@@ -2080,6 +2084,11 @@ interface event {
         server-broadcast,
         server-tick-start,
         server-tick-end,
+        tab-complete,
+        plugin-enable,
+        plugin-disable,
+        service-register,
+        service-unregister,
         packet-received,
         packet-sent,
         java-connection-packet-received,
@@ -2134,7 +2143,6 @@ interface event {
         tnt-prime,
         weather-change,
         thunder-change,
-        weather-phase-change,
         world-load,
         world-unload,
         async-structure-generate,
@@ -2326,6 +2334,9 @@ interface event {
         get-player-leave: func() -> result<player-leave-event>;
         set-player-leave: func(data: player-leave-event) -> result;
 
+        get-player-transfer: func() -> result<player-transfer-event>;
+        set-player-transfer: func(data: player-transfer-event) -> result;
+
         get-player-login: func() -> result<player-login-event>;
         set-player-login: func(data: player-login-event) -> result;
 
@@ -2403,6 +2414,8 @@ interface event {
 
         get-block-burn: func() -> result<block-burn-event>;
         set-block-burn: func(data: block-burn-event) -> result;
+        get-block-destroy: func() -> result<block-destroy-event>;
+        set-block-destroy: func(data: block-destroy-event) -> result;
 
         get-block-can-build: func() -> result<block-can-build-event>;
         set-block-can-build: func(data: block-can-build-event) -> result;
@@ -2445,6 +2458,21 @@ interface event {
 
         get-server-tick-end: func() -> result<server-tick-end-event>;
         set-server-tick-end: func(data: server-tick-end-event) -> result;
+
+        get-tab-complete: func() -> result<tab-complete-event>;
+        set-tab-complete: func(data: tab-complete-event) -> result;
+
+        get-plugin-enable: func() -> result<plugin-enable-event>;
+        set-plugin-enable: func(data: plugin-enable-event) -> result;
+
+        get-plugin-disable: func() -> result<plugin-disable-event>;
+        set-plugin-disable: func(data: plugin-disable-event) -> result;
+
+        get-service-register: func() -> result<service-register-event>;
+        set-service-register: func(data: service-register-event) -> result;
+
+        get-service-unregister: func() -> result<service-unregister-event>;
+        set-service-unregister: func(data: service-unregister-event) -> result;
 
         get-packet-received: func() -> result<packet-received-event>;
         set-packet-received: func(data: packet-received-event) -> result;
@@ -2607,9 +2635,6 @@ interface event {
 
         get-thunder-change: func() -> result<thunder-change-event>;
         set-thunder-change: func(data: thunder-change-event) -> result;
-
-        get-weather-phase-change: func() -> result<weather-phase-change-event>;
-        set-weather-phase-change: func(data: weather-phase-change-event) -> result;
 
         get-world-load: func() -> result<world-load-event>;
         set-world-load: func(data: world-load-event) -> result;

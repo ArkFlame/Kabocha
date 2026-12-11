@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -125,58 +127,40 @@ pub enum CommandSender {
     Dummy,
 }
 
-/// Vanilla `BaseCommandBlock#getName`: the custom name when one is set, otherwise `@`.
-fn command_block_name(entity: &CommandBlockEntity) -> TextComponent {
-    entity
-        .custom_name
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .unwrap_or_else(|| TextComponent::text("@"))
-}
-
 impl fmt::Display for CommandSender {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Console => write!(f, "Server"),
-            Self::Player(p) => write!(f, "{}", p.gameprofile.name),
-            Self::CommandBlock(entity, _) => write!(f, "{}", command_block_name(entity).get_text()),
-            Self::Dummy => Ok(()),
-        }
+        write!(
+            f,
+            "{}",
+            match self {
+                Self::Console => "Server",
+                Self::Player(p) => &p.gameprofile.name,
+                Self::CommandBlock(..) => "@",
+                Self::Dummy => "",
+            }
+        )
     }
 }
 
 impl CommandSender {
     pub fn send_message(&self, text: TextComponent) {
         match self {
-            // Vanilla logs console feedback through the server LOGGER at INFO with ANSI colors
-            // (MinecraftServer#sendSystemMessage), so route it through the tracing sink.
-            Self::Console => tracing::info!("{}", text.to_pretty_console()),
+            #[allow(clippy::print_stdout)]
+            Self::Console => println!("{}", text.to_pretty_console()),
             Self::Player(c) => c.send_system_message(&text),
             Self::CommandBlock(block_entity, _) => {
-                // Vanilla TrackOutput: when off, nothing is written to LastOutput.
-                if !block_entity
-                    .track_output
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return;
-                }
-                // Vanilla BaseCommandBlock.CloseableCommandBlockSource#sendSystemMessage
-                // builds a literal "[HH:mm:ss] " prefix component and appends the message,
-                // preserving the message's style instead of flattening it to plain text.
-                let now = time::OffsetDateTime::now_local()
-                    .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+                let mut last_output = block_entity
+                    .last_output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+                let now = time::OffsetDateTime::now_utc();
                 let format = time::macros::format_description!("[hour]:[minute]:[second]");
                 let timestamp = now
                     .format(&format)
                     .unwrap_or_else(|_| "00:00:00".to_string());
 
-                let output = TextComponent::text(format!("[{timestamp}] ")).add_child(text);
-                let mut last_output = block_entity
-                    .last_output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *last_output = Some(output);
+                *last_output = format!("[{}] {}", timestamp, text.get_text());
             }
             Self::Dummy => {}
         }
@@ -289,16 +273,15 @@ impl CommandSender {
         }
     }
 
-    /// Returns the world this sender acts in, falling back to the overworld
-    /// (then the first loaded world) for senders not bound to one.
+    /// Returns the world this sender acts in, falling back to the server's
+    /// first world for senders that are not bound to one.
     ///
     /// Console and dummy senders have no world of their own, so like
-    /// vanilla they operate on the overworld, falling back to the first
-    /// loaded world. Returns [`None`] only when no worlds are loaded.
+    /// vanilla they operate on the first (overworld) world. Returns [`None`]
+    /// only when the server has no worlds loaded at all.
     #[must_use]
     pub fn world_or_first(&self, server: &Server) -> Option<Arc<World>> {
         self.world()
-            .or_else(|| server.get_world_from_dimension(&Dimension::OVERWORLD))
             .or_else(|| server.worlds.load().first().cloned())
     }
 
@@ -315,10 +298,9 @@ impl CommandSender {
     #[must_use]
     pub fn should_receive_feedback(&self) -> bool {
         match self {
-            // Vanilla only gates player feedback on the sendCommandFeedback
-            // gamerule; command blocks always record output (TrackOutput is
-            // honoured in send_message) and broadcast per commandBlockOutput.
-            Self::CommandBlock(..) | Self::Console => true,
+            Self::CommandBlock(_, world) => {
+                world.level_info.load().game_rules.send_command_feedback
+            }
             Self::Player(player) => {
                 player
                     .world()
@@ -327,6 +309,7 @@ impl CommandSender {
                     .game_rules
                     .send_command_feedback
             }
+            Self::Console => true,
             Self::Dummy => false,
         }
     }
@@ -349,30 +332,11 @@ impl CommandSender {
         }
     }
 
-    /// Source for a player, who always runs commands in the player's own world.
     #[must_use]
-    pub fn player_source(player: &Arc<Player>, server: &Arc<Server>) -> CommandSource {
-        CommandSource::new(
-            Self::Player(player.clone()),
-            player.world(),
-            Some(player.clone()),
-            player.position(),
-            {
-                let (yaw, pitch) = player.rotation();
-                Vector2::new(pitch, yaw)
-            },
-            player.get_name().get_text(),
-            player.get_display_name(),
-            server.clone(),
-        )
-    }
-
-    /// Returns `None` when no overworld is loaded to anchor the source.
-    #[must_use]
-    pub fn into_source(self, server: &Arc<Server>) -> Option<CommandSource> {
-        Some(match self {
+    pub fn into_source(self, server: &Arc<Server>) -> CommandSource {
+        match self {
             Self::Console => {
-                let (world, spawn_point) = Self::get_world_and_spawn_point(server)?;
+                let (world, spawn_point) = Self::get_world_and_spawn_point(server);
                 CommandSource::new(
                     Self::Console,
                     world,
@@ -384,7 +348,16 @@ impl CommandSender {
                     server.clone(),
                 )
             }
-            Self::Player(player) => Self::player_source(&player, server),
+            Self::Player(player) => CommandSource::new(
+                Self::Player(player.clone()),
+                player.world(),
+                Some(player.clone()),
+                player.position(),
+                player.rotation().into(),
+                player.get_display_name().get_text(),
+                player.get_display_name(),
+                server.clone(),
+            ),
             Self::CommandBlock(command_entity, world) => {
                 let pos = command_entity.position;
 
@@ -392,21 +365,29 @@ impl CommandSender {
                 let command_block_props = CommandBlockLikeProperties::from_state_id(state_id);
                 let facing = command_block_props.facing;
 
-                let name = command_block_name(&command_entity);
+                let horizontal_direction = match facing {
+                    Facing::South => 0.0,
+                    Facing::West => 90.0,
+                    Facing::North => 180.0,
+                    Facing::Up | Facing::Down | Facing::East => 270.0,
+                };
+
+                // TODO: when command blocks get custom names, add a check for it
+                let name = TextComponent::text("@");
 
                 CommandSource::new(
                     Self::CommandBlock(command_entity, world.clone()),
                     world,
                     None,
                     pos.to_centered_f64(),
-                    Vector2::new(0.0, command_block_y_rot(facing)),
+                    Vector2::new(0.0, horizontal_direction),
                     name.clone().get_text(),
                     name,
                     server.clone(),
                 )
             }
             Self::Dummy => {
-                let (world, spawn_point) = Self::get_world_and_spawn_point(server)?;
+                let (world, spawn_point) = Self::get_world_and_spawn_point(server);
                 CommandSource::new(
                     Self::Dummy,
                     world,
@@ -418,63 +399,30 @@ impl CommandSender {
                     server.clone(),
                 )
             }
-        })
+        }
     }
 
-    fn get_world_and_spawn_point(server: &Arc<Server>) -> Option<(Arc<World>, Vector3<f64>)> {
-        let world = server.get_world_from_dimension(&Dimension::OVERWORLD)?;
+    fn get_world_and_spawn_point(server: &Arc<Server>) -> (Arc<World>, Vector3<f64>) {
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let spawn_point = {
             let level_data = world.level_info.load();
 
             Vector3::new(level_data.spawn_x, level_data.spawn_y, level_data.spawn_z)
         };
 
-        Some((world, spawn_point.to_f64()))
+        (world, spawn_point.to_f64())
     }
 }
 
-/// Command block sources use the block's facing for local coordinates.
-///
-/// Vanilla `CommandBlockEntity` maps only horizontal facings; vertical command
-/// blocks fall through to `Vec2.ZERO`, so they keep a zero yaw.
 const fn command_block_y_rot(facing: Facing) -> f32 {
     match facing {
         Facing::North => 180.0,
+        Facing::South => 0.0,
         Facing::West => 90.0,
-        Facing::East => 270.0,
-        Facing::South | Facing::Up | Facing::Down => 0.0,
+        Facing::East | Facing::Up | Facing::Down => 270.0,
     }
 }
 
 pub use context::command_context::CommandContext;
 pub use node::dispatcher::CommandDispatcher;
 pub use node::{Command, CommandExecutor, CommandExecutorResult};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pumpkin_util::math::position::BlockPos;
-
-    #[test]
-    fn command_block_yaw_matches_vanilla() {
-        assert_eq!(command_block_y_rot(Facing::South), 0.0);
-        assert_eq!(command_block_y_rot(Facing::West), 90.0);
-        assert_eq!(command_block_y_rot(Facing::North), 180.0);
-        assert_eq!(command_block_y_rot(Facing::East), 270.0);
-        assert_eq!(command_block_y_rot(Facing::Up), 0.0);
-        assert_eq!(command_block_y_rot(Facing::Down), 0.0);
-    }
-
-    #[test]
-    fn command_block_name_matches_vanilla_get_name() {
-        // Vanilla BaseCommandBlock#getName returns the custom name or DEFAULT_NAME ('@').
-        let entity = CommandBlockEntity::new(BlockPos::new(0, 0, 0), true, false);
-        assert_eq!(command_block_name(&entity).get_text(), "@");
-
-        *entity
-            .custom_name
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TextComponent::text("Cmd"));
-        assert_eq!(command_block_name(&entity).get_text(), "Cmd");
-    }
-}

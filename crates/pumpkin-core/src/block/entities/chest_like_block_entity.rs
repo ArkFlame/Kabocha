@@ -29,10 +29,9 @@ macro_rules! impl_block_entity_for_chest {
                     })),
                     dirty: std::sync::atomic::AtomicBool::new(false),
                     comparator_dirty: std::sync::atomic::AtomicBool::new(false),
-                    golem_reserved: std::sync::atomic::AtomicBool::new(false),
                     viewers: $crate::block::viewer::ViewerCountTracker::new(),
                     loot_table: StdMutex::new(loot_table_key),
-                    loot_table_seed: std::sync::atomic::AtomicI64::new(loot_table_seed),
+                    loot_table_seed,
                     metadata: $crate::block::entities::ContainerMetadata::from_nbt(nbt),
                 };
 
@@ -69,11 +68,8 @@ macro_rules! impl_block_entity_for_chest {
                 if let Some(key) = loot_table_key {
                     // Persist deferred loot: write the key and seed; skip items.
                     nbt.put_string("LootTable", key);
-                    let loot_table_seed = self
-                        .loot_table_seed
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    if loot_table_seed != 0 {
-                        nbt.put_long("LootTableSeed", loot_table_seed);
+                    if self.loot_table_seed != 0 {
+                        nbt.put_long("LootTableSeed", self.loot_table_seed);
                     }
                 } else {
                     // Loot has already been generated, so persist the actual items.
@@ -129,13 +125,6 @@ macro_rules! impl_block_entity_for_chest {
                 Some(nbt)
             }
 
-            fn client_update_tag(
-                &self,
-                _saved: pumpkin_nbt::compound::NbtCompound,
-            ) -> pumpkin_nbt::compound::NbtCompound {
-                pumpkin_nbt::compound::NbtCompound::new()
-            }
-
             fn bedrock_block_actor_data(
                 &self,
                 state_id: pumpkin_data::BlockStateId,
@@ -157,8 +146,7 @@ macro_rules! impl_block_entity_for_chest {
             ) {
                 if $crate::world::loot::unpack_loot_into_slots(
                     &self.loot_table,
-                    self.loot_table_seed
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                    self.loot_table_seed,
                     &self.items,
                     |key, seed| generate(key, seed),
                 )
@@ -192,8 +180,6 @@ macro_rules! impl_block_entity_for_chest {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some(loot.loot_table.clone());
-                    self.loot_table_seed
-                        .store(loot.seed, std::sync::atomic::Ordering::Relaxed);
                 }
                 let mut items = self
                     .items
@@ -204,24 +190,6 @@ macro_rules! impl_block_entity_for_chest {
 
             fn collect_item_components(&self, stack: &mut ItemStack) {
                 self.metadata.collect_name_only(stack);
-                // Vanilla `RandomizableContainerBlockEntity.collectImplicitComponents`: an unopened
-                // loot chest keeps its table and seed on the dropped item so loot is rolled when
-                // the placed chest is first opened, not when it is broken.
-                let loot_table_key = self
-                    .loot_table
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(loot_table) = loot_table_key {
-                    stack.set_data_component(
-                        pumpkin_data::data_component_impl::ContainerLootImpl {
-                            loot_table,
-                            seed: self
-                                .loot_table_seed
-                                .load(std::sync::atomic::Ordering::Relaxed),
-                        },
-                    );
-                }
             }
 
             fn collect_pick_item_components(&self, stack: &mut ItemStack) {
@@ -359,25 +327,17 @@ macro_rules! impl_viewer_count_listener_for_chest {
             fn on_container_open(
                 &self,
                 world: &Arc<$crate::world::World>,
-                position: &pumpkin_util::math::position::BlockPos,
+                _position: &pumpkin_util::math::position::BlockPos,
             ) {
                 self.play_sound(world, true);
-                world.emit_game_event(
-                    pumpkin_data::game_event::GameEvent::ContainerOpen.name(),
-                    position.to_centered_f64(),
-                );
             }
 
             fn on_container_close(
                 &self,
                 world: &Arc<$crate::world::World>,
-                position: &pumpkin_util::math::position::BlockPos,
+                _position: &pumpkin_util::math::position::BlockPos,
             ) {
                 self.play_sound(world, false);
-                world.emit_game_event(
-                    pumpkin_data::game_event::GameEvent::ContainerClose.name(),
-                    position.to_centered_f64(),
-                );
             }
 
             fn on_viewer_count_update(
@@ -387,9 +347,7 @@ macro_rules! impl_viewer_count_listener_for_chest {
                 old: u16,
                 new: u16,
             ) {
-                // Trigger block animation. Vanilla's ClientboundBlockEventPacket writes
-                // the int viewer count with output.writeByte, so only the low 8 bits reach
-                // the client; the u8 cast matches that wire format exactly.
+                // Trigger block animation
                 world.add_synced_block_event(*position, Self::LID_ANIMATION_EVENT_TYPE, new as u8);
 
                 // Update neighbors for redstone signal when viewer count changes
@@ -433,26 +391,11 @@ macro_rules! impl_chest_helper_methods {
                     items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
                     dirty: AtomicBool::new(false),
                     comparator_dirty: AtomicBool::new(false),
-                    golem_reserved: AtomicBool::new(false),
                     viewers: $crate::block::viewer::ViewerCountTracker::new(),
                     loot_table: StdMutex::new(None),
-                    loot_table_seed: std::sync::atomic::AtomicI64::new(0),
+                    loot_table_seed: 0,
                     metadata: $crate::block::entities::ContainerMetadata::default(),
                 }
-            }
-
-            pub(crate) fn modify_stack<R>(
-                &self,
-                slot: usize,
-                update: impl FnOnce(&mut ItemStack) -> R,
-            ) -> Option<R> {
-                let mut items = self
-                    .items
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let result = update(items.get_mut(slot)?);
-                pumpkin_inventory::Inventory::mark_dirty(self);
-                Some(result)
             }
 
             fn play_sound(&self, world: &Arc<$crate::world::World>, open: bool) {
@@ -461,14 +404,9 @@ macro_rules! impl_chest_helper_methods {
                 );
 
                 let (block, state) = world.get_block_and_state(&self.position);
-                // Copper chests reuse the chest block entity but are different blocks, so they
-                // must still play their own open/close sound (picked below).
-                let is_copper_chest = block
-                    .id
-                    .has_tag(pumpkin_data::tag::Block::MINECRAFT_COPPER_CHESTS);
-                if block.id != $block.id
-                    && !(is_copper_chest && $block.id == pumpkin_data::Block::CHEST.id)
-                {
+                // `ChestLikeProperties` also covers the copper chest variants, which this entity
+                // does not represent, so compare against the exact block this entity belongs to.
+                if block.id != $block.id {
                     return;
                 }
                 let properties =
@@ -566,7 +504,6 @@ pub fn build_chest_actor(
 mod tests {
     use super::*;
     use pumpkin_data::Block;
-    use pumpkin_data::item_stack::ItemStack;
     use pumpkin_util::math::position::BlockPos;
 
     #[test]
@@ -625,61 +562,6 @@ mod tests {
         assert!(
             (0..ChestBlockEntity::INVENTORY_SIZE)
                 .all(|slot| chest.get_stack(slot).item.id != Item::GOLD_INGOT.id)
-        );
-    }
-
-    #[test]
-    fn broken_unopened_loot_chest_drop_retains_table_and_seed() {
-        use crate::block::entities::BlockEntity;
-        use crate::block::entities::chest::ChestBlockEntity;
-        use pumpkin_data::data_component_impl::ContainerLootImpl;
-        use pumpkin_data::item::Item;
-        use pumpkin_inventory::Inventory;
-
-        const KEY: &str = "minecraft:chests/nether_bridge";
-        const SEED: i64 = 987654321;
-
-        let chest = ChestBlockEntity::new(BlockPos::new(1, 64, 1));
-        *chest
-            .loot_table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(KEY.to_string());
-        chest
-            .loot_table_seed
-            .store(SEED, std::sync::atomic::Ordering::Relaxed);
-
-        let mut dropped = ItemStack::new(1, &Item::CHEST);
-        chest.collect_item_components(&mut dropped);
-        assert!(
-            dropped
-                .get_data_component::<ContainerLootImpl>()
-                .is_some_and(|loot| loot.loot_table == KEY && loot.seed == SEED)
-        );
-
-        let placed = ChestBlockEntity::new(BlockPos::new(2, 64, 2));
-        placed.apply_item_components(&dropped);
-        assert_eq!(
-            *placed
-                .loot_table
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            Some(KEY.to_string())
-        );
-        assert_eq!(
-            placed
-                .loot_table_seed
-                .load(std::sync::atomic::Ordering::Relaxed),
-            SEED
-        );
-
-        placed.unpack_loot_table_with(&mut |key, seed| {
-            assert_eq!(key, KEY);
-            assert_eq!(seed, SEED);
-            vec![ItemStack::new(1, &Item::GOLD_INGOT)]
-        });
-        assert!(
-            (0..placed.size())
-                .any(|slot| { placed.get_stack(slot).item.id == Item::GOLD_INGOT.id })
         );
     }
 }
