@@ -1,6 +1,9 @@
 [files]
 extend-exclude = ["assets/", "crates/pumpkin-data/src/generated", "TRACKER.md", "docs/*.tsv", "docs/LEDGER.md", "docs/tracker/", "docs/investigations/", "docs/DONE.md", "docs/GAPS_FIXED.md", "docs/CI_ISSUES.md", "docs/QUEUE.md", "docs/PENDING-CONFLICTS.md", "docs/TODO.md", "docs/TODO_2.md", "crates/pumpkin-world/tests/data/"]
 
+[default]
+extend-ignore-re = ["TF46N7AVRJ5PNOUJONAKO5PN3BP7JGB3UTQMBK7S"]
+
 [default.extend-words]
 handled = "handled"
 received = "received"
