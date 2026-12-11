@@ -105,6 +105,8 @@ pub struct Server {
     /// Cached Bedrock server private key (process-lifetime). Generated on first Bedrock login and reused.
     /// Manages server status information.
     listing: std::sync::Mutex<CachedStatus>,
+    /// Per-IP connection, status and login rate limiter with its ban list.
+    pub rate_limiter: std::sync::Mutex<crate::net::rate_limit::RateLimiter>,
     /// Saves server branding information.
     branding: CachedBranding,
     /// Saves and dispatches commands to appropriate handlers.
@@ -347,6 +349,10 @@ impl Server {
                 .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e)))?,
         );
 
+        let rate_limiter = std::sync::Mutex::new(crate::net::rate_limit::RateLimiter::from_config(
+            &advanced_config.networking.java.rate_limit,
+        ));
+
         let server = Self {
             basic_config,
             advanced_config,
@@ -370,6 +376,7 @@ impl Server {
             key_store: OnceCell::new(),
             bedrock_oidc_keys: Arc::new(OnceCell::new()),
             listing,
+            rate_limiter,
             branding: CachedBranding::new(),
             bossbars: std::sync::Mutex::new(CustomBossbars::new()),
             map_manager: MapManager::new(),

@@ -18,6 +18,7 @@ use crate::net::bedrock::{
 };
 use crate::net::java::JavaClient;
 use crate::net::java::pending::PendingConnection;
+use crate::net::rate_limit::{Kind, Verdict, check_shared};
 use crate::net::{ClientPlatform, DisconnectReason, PacketHandlerResult, PacketRateLimiter};
 use crate::net::{lan_broadcast::LANBroadcast, management::ManagementServer, query};
 use crate::plugin::loader::PluginLoader;
@@ -37,7 +38,7 @@ use std::process::exit;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{net::SocketAddr, sync::LazyLock};
 use tokio::net::TcpListener;
 use tokio::select;
@@ -661,6 +662,19 @@ impl PumpkinServer {
                         } else {
                             format!("{client_addr}")
                         };
+
+                        // Rate limit before any other work, so a flooding IP costs one accept.
+                        if check_shared(
+                            &self.server.rate_limiter,
+                            client_addr.ip(),
+                            Kind::Connection,
+                            Instant::now(),
+                        ) == Verdict::Drop
+                        {
+                            debug!("Rate limited connection from Java Edition: {formatted_address}");
+                            drop(connection);
+                            return true;
+                        }
                         debug!("Accepted connection from Java Edition: {formatted_address} (id {client_id})");
                         let server_clone = self.server.clone();
 
