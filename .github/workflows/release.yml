@@ -57,7 +57,7 @@ jobs:
 
       - name: Build Release
         shell: bash
-        run: cargo build --verbose --release
+        run: cargo build --release --locked -p pumpkin
 
       - name: Prepare artifacts
         shell: bash
@@ -150,7 +150,7 @@ jobs:
       - name: Build Release with cargo ndk
         env:
           CARGO_NDK_PLATFORM: 24
-        run: cargo ndk -t arm64-v8a build --release --locked
+        run: cargo ndk -t arm64-v8a build --release --locked -p pumpkin
       - name: Prepare artifacts
         shell: bash
         run: |
@@ -182,7 +182,7 @@ jobs:
           AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           RUSTFLAGS: -Dwarnings
-        run: cargo build --verbose --release --target armv7-unknown-linux-gnueabihf
+        run: cargo build --release --locked -p pumpkin --target armv7-unknown-linux-gnueabihf
 
       - name: Prepare artifacts
         shell: bash
