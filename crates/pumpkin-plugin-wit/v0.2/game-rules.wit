@@ -22,7 +22,6 @@ interface game-rules {
     immediate-respawn,
     keep-inventory,
     lava-source-conversion,
-    legacy-combat,
     limited-crafting,
     locator-bar,
     log-admin-commands,
