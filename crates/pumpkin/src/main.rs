@@ -39,6 +39,10 @@ mod game_test_server;
 
 static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
+#[cfg(profiler)]
+#[global_allocator]
+static ALLOCATOR: pumpkin_profiler::TrackingAllocator = pumpkin_profiler::TrackingAllocator;
+
 #[expect(
     clippy::print_stderr,
     reason = "startup arguments are parsed before logging is initialized"
@@ -74,6 +78,8 @@ async fn main() {
 }
 
 fn initialize_runtime() {
+    #[cfg(profiler)]
+    pumpkin_profiler::register_allocator();
     let _ = MAIN_THREAD.set(thread::current().id());
 
     // reqwest uses `rustls-no-provider`, so install AWS-LC before creating clients.

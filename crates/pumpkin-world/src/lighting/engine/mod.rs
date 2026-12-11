@@ -466,6 +466,8 @@ impl LightEngine {
             return;
         }
 
+        #[cfg(profiler)]
+        let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::Lighting);
         if has_skylight {
             self.sky_light.convert_light(cache);
         } else {

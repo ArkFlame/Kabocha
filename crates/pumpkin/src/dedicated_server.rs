@@ -32,6 +32,8 @@ pub async fn run(options: DedicatedServerOptions) {
     let vanilla_data = VanillaData::load();
 
     pumpkin_core::init_logger(&config.advanced);
+    #[cfg(all(feature = "memory-profiler", not(profiler)))]
+    tracing::warn!("Profiling requires x86_64 or aarch64 Windows, macOS or Linux with glibc");
 
     if let Some(target_arg) = options.convert_world {
         let anvil_default = match &config.advanced.world.chunk {

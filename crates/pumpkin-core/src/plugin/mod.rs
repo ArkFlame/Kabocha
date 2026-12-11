@@ -2285,6 +2285,11 @@ impl PluginManager {
         let slot = Arc::new(RwLock::new(Some(event)));
 
         for handler in handlers.iter().filter(|handler| handler.is_blocking()) {
+            #[cfg(profiler)]
+            let _profile = pumpkin_profiler::cpu::plugin_event(
+                handler.source().unwrap_or("unattributed"),
+                E::get_name_static(),
+            );
             let slot_clone: Arc<RwLock<dyn EventSlot>> = slot.clone();
 
             handler
@@ -2302,6 +2307,11 @@ impl PluginManager {
                 .map(|handler| {
                     let slot_clone: Arc<RwLock<dyn EventSlot>> = slot.clone();
                     async {
+                        #[cfg(profiler)]
+                        let _profile = pumpkin_profiler::cpu::plugin_event(
+                            handler.source().unwrap_or("unattributed"),
+                            E::get_name_static(),
+                        );
                         handler
                             .handle_dyn(
                                 server,

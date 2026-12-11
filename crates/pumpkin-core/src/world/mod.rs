@@ -2006,7 +2006,13 @@ impl World {
 
     #[expect(clippy::too_many_lines)]
     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
+        #[cfg(profiler)]
+        let _profile = pumpkin_profiler::cpu::world(self.uuid, self.dimension.minecraft_name);
+
         let start = std::time::Instant::now();
+
+        #[cfg(profiler)]
+        let profile_setup = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::WorldSetup);
 
         self.flush_block_updates();
         self.flush_synced_block_events();
@@ -2051,6 +2057,8 @@ impl World {
         // random ticks and precipitation read light from the last tick's changes. One
         // tick-thread slice here; leftover lighting can lag a few ticks behind the blocks.
         self.level.light_engine.drain_queued(&self.level);
+        #[cfg(profiler)]
+        drop(profile_setup);
         let t_chunks = std::time::Instant::now();
         self.tick_chunks();
         let chunk_elapsed = t_chunks.elapsed();
@@ -2060,6 +2068,8 @@ impl World {
 
         let t_players = std::time::Instant::now();
         players.par_iter().for_each(|player| {
+            #[cfg(profiler)]
+            let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::Players);
             player.tick(server);
         });
         self.encoded_chunk_cache.clear();
@@ -2203,6 +2213,8 @@ impl World {
             despawns_in_peaceful(tickable[index].0.as_ref())
                 && self.level_info.load().difficulty == Difficulty::Peaceful
         };
+        #[cfg(profiler)]
+        let profile_entities = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::Entities);
         if let Some(islands) = islands {
             // A late switch to Peaceful can require removals with unbounded effects.
             // Skip the mob's turn. Other entities can still find, damage, or kill it
@@ -2286,6 +2298,8 @@ impl World {
             }
             order::set_entity_order(None);
         }
+        #[cfg(profiler)]
+        drop(profile_entities);
         self.order_tick_spawns();
         let entity_elapsed = t_entities.elapsed();
 
@@ -2293,7 +2307,12 @@ impl World {
         for player in players.iter() {
             player.send_velocity_changes();
         }
+        #[cfg(profiler)]
+        let profile_tracking =
+            pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::EntityTracking);
         self.entity_tracker.update_all(self);
+        #[cfg(profiler)]
+        drop(profile_tracking);
 
         let mut block_entities: Vec<Arc<dyn BlockEntity>> = Vec::new();
         if self.block_entities.len() < active_chunks.len() {
@@ -2313,6 +2332,8 @@ impl World {
 
         let t_be = std::time::Instant::now();
         block_entities.par_chunks(16).for_each(|batch| {
+            #[cfg(profiler)]
+            let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::BlockEntities);
             for be in batch {
                 be.tick(self);
             }
@@ -2666,11 +2687,28 @@ impl World {
             .block_ticks
             .par_chunks(BATCH_SIZE)
             .for_each(|batch| {
+                #[cfg(profiler)]
+                let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::Blocks);
                 let world = world.clone();
                 for scheduled_tick in batch {
                     let pos = scheduled_tick.position;
                     let block = world.get_block(&pos);
                     if let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id) {
+                        #[cfg(profiler)]
+                        let _detail = {
+                            let chunk = pos.chunk_position();
+                            pumpkin_profiler::cpu::detail(
+                                pumpkin_profiler::cpu::Detail::Block {
+                                    name: block.name,
+                                    phase: pumpkin_profiler::cpu::Phase::Blocks,
+                                },
+                                Some(pumpkin_profiler::cpu::Detail::Chunk {
+                                    world: world.uuid,
+                                    x: chunk.x,
+                                    z: chunk.y,
+                                }),
+                            )
+                        };
                         pumpkin_block.on_scheduled_tick(OnScheduledTickArgs {
                             world: &world,
                             block,
@@ -2686,11 +2724,28 @@ impl World {
             .fluid_ticks
             .par_chunks(BATCH_SIZE)
             .for_each(|batch| {
+                #[cfg(profiler)]
+                let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::Fluids);
                 let world = world.clone();
                 for scheduled_tick in batch {
                     let pos = scheduled_tick.position;
                     let fluid = world.get_fluid(&pos);
                     if let Some(pumpkin_fluid) = world.block_registry.get_pumpkin_fluid(fluid.id) {
+                        #[cfg(profiler)]
+                        let _detail = {
+                            let chunk = pos.chunk_position();
+                            pumpkin_profiler::cpu::detail(
+                                pumpkin_profiler::cpu::Detail::Fluid {
+                                    name: fluid.name,
+                                    phase: pumpkin_profiler::cpu::Phase::Fluids,
+                                },
+                                Some(pumpkin_profiler::cpu::Detail::Chunk {
+                                    world: world.uuid,
+                                    x: chunk.x,
+                                    z: chunk.y,
+                                }),
+                            )
+                        };
                         pumpkin_fluid.on_scheduled_tick(&world, fluid, &pos);
                     }
                 }
@@ -2702,6 +2757,9 @@ impl World {
             .random_ticks
             .par_chunks(BATCH_SIZE)
             .for_each(|batch| {
+                #[cfg(profiler)]
+                let _profile =
+                    pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::RandomTicks);
                 let world = world.clone();
                 for scheduled_tick in batch {
                     let pos = scheduled_tick.position;
@@ -2720,6 +2778,21 @@ impl World {
                         && let Some(pumpkin_block) =
                             world.block_registry.get_pumpkin_block(block.id)
                     {
+                        #[cfg(profiler)]
+                        let _detail = {
+                            let chunk = pos.chunk_position();
+                            pumpkin_profiler::cpu::detail(
+                                pumpkin_profiler::cpu::Detail::Block {
+                                    name: block.name,
+                                    phase: pumpkin_profiler::cpu::Phase::RandomTicks,
+                                },
+                                Some(pumpkin_profiler::cpu::Detail::Chunk {
+                                    world: world.uuid,
+                                    x: chunk.x,
+                                    z: chunk.y,
+                                }),
+                            )
+                        };
                         pumpkin_block.random_tick(RandomTickArgs {
                             world: &world,
                             block,
@@ -2731,6 +2804,21 @@ impl World {
                         && let Some(pumpkin_fluid) =
                             world.block_registry.get_pumpkin_fluid(fluid.id)
                     {
+                        #[cfg(profiler)]
+                        let _detail = {
+                            let chunk = pos.chunk_position();
+                            pumpkin_profiler::cpu::detail(
+                                pumpkin_profiler::cpu::Detail::Fluid {
+                                    name: fluid.name,
+                                    phase: pumpkin_profiler::cpu::Phase::RandomTicks,
+                                },
+                                Some(pumpkin_profiler::cpu::Detail::Chunk {
+                                    world: world.uuid,
+                                    x: chunk.x,
+                                    z: chunk.y,
+                                }),
+                            )
+                        };
                         pumpkin_fluid.random_tick(fluid, &world, &pos);
                     }
                 }
@@ -2765,6 +2853,8 @@ impl World {
 
             spawning_chunks.shuffle(&mut rng());
 
+            #[cfg(profiler)]
+            let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::Spawning);
             for (pos, chunk) in spawning_chunks {
                 self.tick_spawning_chunk(pos, &chunk, &spawn_list, &spawn_state);
             }
