@@ -4,7 +4,7 @@ Kabocha can accept Minecraft Java Edition clients older than the version it nati
 
 ## Enabling and disabling
 
-Multi-version support is planned to be controlled by the `multiversion.enabled` key in `pumpkin.toml` (defined in `crates/pumpkin-config`). It defaults to `true`, so older clients are accepted unless you opt out:
+Multi-version support is controlled by the `multiversion.enabled` key in `pumpkin.toml` (defined in `crates/pumpkin-config`). It defaults to `true`, so older clients are accepted unless you opt out:
 
 ```toml
 [multiversion]

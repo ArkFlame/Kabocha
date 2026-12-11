@@ -32,6 +32,7 @@ pub mod resource_pack;
 
 pub use chat::{AntiSpamConfig, ChatConfig};
 pub use commands::{CommandOverride, CommandsConfig};
+pub use multiversion::MultiversionConfig;
 pub use networking::auth::AuthenticationConfig;
 pub use networking::bedrock::BedrockConfig;
 pub use networking::book_size::BookSizeConfig;
@@ -62,6 +63,7 @@ pub mod lighting;
 pub mod op;
 
 mod advancement;
+mod multiversion;
 mod player_data;
 mod pvp;
 mod server_links;
@@ -192,6 +194,9 @@ pub struct AdvancedConfiguration {
     /// Chat-related features such as formatting, filtering, and message behaviour.
     #[toml(default = Self::default().chat)]
     pub chat: ChatConfig,
+    /// Built-in multi-version support for older Java clients.
+    #[toml(default = Self::default().multiversion)]
+    pub multiversion: MultiversionConfig,
     /// Player-vs-player rules and mechanics.
     #[toml(default = Self::default().pvp)]
     pub pvp: PVPConfig,
