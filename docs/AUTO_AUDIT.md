@@ -326,7 +326,7 @@ Upstream: 677b03a1ce5240091b2d96058a5705195e069ab7 | ahead 3818, behind 135
 - #4949 Custom map is generated differently on Pumpkin compared to Vanilla Singleplayer. (updated 2026-12-13)
 - #4943 Resolve data component holders against synced dynamic registries (updated 2026-12-21)
 - #4940 Panic in DaylightDetectorBlock::update_signal_strength (index out of bounds: len is 2, index is 15) when loading upgraded Anvil world (updated 2026-12-17)
-- #4868 Exiting Boat turns you invisble (updated 2026-12-14)
+- #4868 Exiting Boat turns you invisible (updated 2026-12-14)
 - #4853 Furnace content dont saving. (updated 2026-12-11)
 - #4807 execute positioned over world_surface incorrectly teleports players to Y=-63 instead of the world surface (updated 2026-12-02)
 - #4745 Expose the player who primed TNT in TntPrimeEventData (updated 2026-11-27)
