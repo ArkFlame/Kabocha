@@ -26,4 +26,3 @@ ADVENTURE_WHOS_THE_PILLAGER_NOW = "ADVENTURE_WHOS_THE_PILLAGER_NOW"
 # Generated tag constant matching vanilla's `minecraft:clonable_maps` tag.
 MINECRAFT_CLONABLE_MAPS = "MINECRAFT_CLONABLE_MAPS"
 combineWithNeigbour = "combineWithNeigbour"
-MINECRAFT_CLONABLE_MAPS = "MINECRAFT_CLONABLE_MAPS"
