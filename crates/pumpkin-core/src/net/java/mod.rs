@@ -143,7 +143,7 @@ fn packet_sent_event(player: Arc<Player>, data: &Bytes) -> Option<PacketSentEven
 
 fn finish_outgoing_event(
     data: &Bytes,
-    event: PacketSentEvent,
+    event: &PacketSentEvent,
     outgoing: &OutgoingEvent,
 ) -> Transformed {
     let mut extras: Vec<Bytes> = event
@@ -670,7 +670,7 @@ impl JavaClient {
                     .plugin_manager
                     .fire(&outgoing.server, event)
                     .await;
-                finish_outgoing_event(&data, event, &outgoing)
+                finish_outgoing_event(&data, &event, &outgoing)
             })
         }))
     }
