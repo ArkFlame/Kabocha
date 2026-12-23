@@ -3027,7 +3027,8 @@ impl World {
         if self.moving_blocks.is_empty() {
             ticking_block_entities.par_chunks(16).for_each(|batch| {
                 #[cfg(profiler)]
-                let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::BlockEntities);
+                let _profile =
+                    pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::BlockEntities);
                 for be in batch {
                     if be.game_event_listener().is_none() {
                         be.tick(self);
@@ -3040,7 +3041,8 @@ impl World {
                 .partition(|be| MovingBlocks::is_moving_block(be.as_ref()));
             other_block_entities.par_chunks(16).for_each(|batch| {
                 #[cfg(profiler)]
-                let _profile = pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::BlockEntities);
+                let _profile =
+                    pumpkin_profiler::cpu::span(pumpkin_profiler::cpu::Phase::BlockEntities);
                 for be in batch {
                     if be.game_event_listener().is_none() {
                         be.tick(self);

@@ -157,12 +157,8 @@ fn finish_outgoing_event(
         Some(data)
     } else if let Some(version) = outgoing.native {
         let viewer = outgoing.player.gameprofile.id.as_u128();
-        let out = pumpkin_multiversion::outgoing_play(
-            viewer,
-            version,
-            event.packet_id,
-            &event.payload,
-        );
+        let out =
+            pumpkin_multiversion::outgoing_play(viewer, version, event.packet_id, &event.payload);
         extras.extend(
             out.extras
                 .iter()
@@ -644,8 +640,8 @@ impl JavaClient {
         let player = player.as_ref().clone()?;
         let server = player.world().server.upgrade()?;
         let version = self.version.load();
-        let native = (!current_version && server.advanced_config.multiversion.enabled)
-            .then_some(version);
+        let native =
+            (!current_version && server.advanced_config.multiversion.enabled).then_some(version);
         if native.is_none() && !server.plugin_manager.has_handlers::<PacketSentEvent>() {
             return None;
         }
