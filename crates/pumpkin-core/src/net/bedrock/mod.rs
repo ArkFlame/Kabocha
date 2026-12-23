@@ -645,11 +645,13 @@ impl BedrockClient {
     async fn send_disconnect_and_close(self: &Arc<Self>, packet: CDisconnect) {
         if self.is_in_writer_callback() {
             let client = Arc::clone(self);
-            self.spawn_task(async move {
+            // Boxed to break the recursive future type (send -> translate -> disconnect -> send).
+            let task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
                 // Let the callback return before sending, flushing and closing its connection.
                 drop(client.writer_callback.lock().await);
                 client.finish_disconnect(packet).await;
             });
+            self.spawn_task(task);
         } else {
             self.finish_disconnect(packet).await;
         }
