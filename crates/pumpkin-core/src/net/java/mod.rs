@@ -640,8 +640,10 @@ impl JavaClient {
         let player = player.as_ref().clone()?;
         let server = player.world().server.upgrade()?;
         let version = self.version.load();
-        let native =
-            (!current_version && server.advanced_config.multiversion.enabled).then_some(version);
+        let native = (!current_version
+            && server.advanced_config.multiversion.enabled
+            && pumpkin_multiversion::translates(version))
+        .then_some(version);
         if native.is_none() && !server.plugin_manager.has_handlers::<PacketSentEvent>() {
             return None;
         }
