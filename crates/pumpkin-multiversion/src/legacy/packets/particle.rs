@@ -54,12 +54,12 @@ impl LegacyWrite for CParticle<'_> {
         write.write_f32_be(self.offset.y)?;
         write.write_f32_be(self.offset.z)?;
 
-        write.write_f32_be(self.max_speed)?;
+        write.write_f32_be(self.max_speed.x)?;
         if *version >= JavaMinecraftVersion::V_26_3 {
             // Since 26.3 the speed is set per axis and the count is a var int, followed by the
             // randomization type, 0 being the default one.
-            write.write_f32_be(self.max_speed)?;
-            write.write_f32_be(self.max_speed)?;
+            write.write_f32_be(self.max_speed.y)?;
+            write.write_f32_be(self.max_speed.z)?;
             write.write_var_int(&VarInt(self.particle_count))?;
             write.write_var_int(&VarInt(0))?;
             return Ok(());
@@ -83,9 +83,9 @@ pub const fn particle_name_for_v1_7(particle: pumpkin_data::particle::Particle) 
         DrippingDripstoneLava, DrippingDripstoneWater, DrippingLava, DrippingWater, Dust,
         DustColorTransition, DustPillar, DustPlume, Effect, Enchant, EnchantedHit, EntityEffect,
         Explosion, ExplosionEmitter, FallingDust, Firework, Fishing, Flame, HappyVillager, Heart,
-        InstantEffect, Item, ItemSlime, ItemSnowball, LargeSmoke, Lava, Mycelium, Note, Poof,
-        Portal, Rain, ReversePortal, SmallFlame, Snowflake, SoulFireFlame, Splash, SweepAttack,
-        TotemOfUndying, Underwater, Witch,
+        InstantEffect, Item, ItemSlime, LargeSmoke, Lava, Mycelium, Note, Poof, Portal, Rain,
+        ReversePortal, SmallFlame, Snowflake, SoulFireFlame, Splash, SweepAttack, TotemOfUndying,
+        Underwater, Witch,
     };
     match particle {
         ExplosionEmitter => "hugeexplosion",
@@ -115,7 +115,7 @@ pub const fn particle_name_for_v1_7(particle: pumpkin_data::particle::Particle) 
         Lava => "lava",
         Cloud => "cloud",
         Dust | DustColorTransition | DustPillar | DustPlume => "reddust",
-        ItemSnowball | Snowflake => "snowballpoof",
+        Snowflake => "snowballpoof",
         ItemSlime => "slime",
         Heart => "heart",
         BlockMarker => "barrier",

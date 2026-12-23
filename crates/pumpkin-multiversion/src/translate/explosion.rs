@@ -156,6 +156,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn explode_drops_the_play_sound_flag() {
         let version = JavaMinecraftVersion::V_1_21_11;
         let particle = Particle::ExplosionEmitter.to_id();

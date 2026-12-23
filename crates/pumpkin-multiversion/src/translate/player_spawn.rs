@@ -91,6 +91,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn login_outgoing_1_21_11_matches_direct_encode() {
         let dimension_names = vec!["minecraft:overworld".to_string()];
         let packet = CLogin {

@@ -51,6 +51,7 @@ pub fn position_sync_from_current(
         Vector3::new(0.0, 0.0, 0.0),
         yaw,
         pitch,
+        yaw,
         on_ground,
     );
     Some((
@@ -85,7 +86,7 @@ pub fn teleport_entity_from_current(
         return None;
     }
     let on_ground = payload.get_bool().ok()?;
-    let packet = CEntityPositionSync::new(entity_id, position, delta, yaw, pitch, on_ground);
+    let packet = CEntityPositionSync::new(entity_id, position, delta, yaw, pitch, yaw, on_ground);
     legacy_bytes(&packet, version)
 }
 
@@ -214,6 +215,7 @@ mod tests {
             zero,
             90.0,
             10.0,
+            90.0,
             true,
         );
         let current = legacy_bytes(&packet, CURRENT_MC_VERSION).unwrap();

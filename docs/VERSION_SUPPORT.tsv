@@ -50,4 +50,5 @@ version	protocol	era	status	ids_audited	packets_audited	chunks_audited	registrie
 1.21.11	774	1.21.6-1.21.11	supported	ok	partial	partial	partial	docs/multiversion/audit/ids.tsv; docs/multiversion/audit/era-*.tsv; unit tests in crates/pumpkin-multiversion; no live test	
 26.1	775	26.x	supported	ok	partial	partial	partial	docs/multiversion/audit/ids.tsv; docs/multiversion/audit/era-*.tsv; unit tests in crates/pumpkin-multiversion; no live test	
 26.2	776	26.x	supported	ok-fallback	partial	partial	partial	docs/multiversion/audit/ids.tsv; docs/multiversion/audit/era-*.tsv; unit tests in crates/pumpkin-multiversion; no live test	
-26.3	777	26.x	current	partial	partial	partial	partial	docs/multiversion/audit/ids.tsv; docs/multiversion/audit/era-*.tsv; unit tests in crates/pumpkin-multiversion; no live test	
+26.3	777	26.x	supported	partial	partial	partial	partial	docs/multiversion/audit/ids.tsv; docs/multiversion/audit/era-*.tsv; unit tests in crates/pumpkin-multiversion; no live test	
+26.4.1	779	26.x	current	not audited	not audited	not audited	not audited	crates/pumpkin-multiversion/src/legacy/generated_ids.rs (26.3 tables)	translator disabled: legacy tables are 26.3 only until regenerated

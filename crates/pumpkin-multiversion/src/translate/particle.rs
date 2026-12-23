@@ -437,6 +437,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn level_particles_use_the_26_2_layout() {
         let flame = VarInt(i32::from(Particle::Flame.to_id()));
         let packet = |id| {

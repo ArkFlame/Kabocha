@@ -47,6 +47,10 @@ use pumpkin_protocol::{
 };
 use pumpkin_util::{math::position::BlockPos, text::TextComponent, version::JavaMinecraftVersion};
 
+/// The version the generated packet id tables were built for. The translator stays off
+/// until this equals `CURRENT_MC_VERSION` (the tables must be regenerated first).
+pub const TABLE_VERSION: JavaMinecraftVersion = JavaMinecraftVersion::V_26_3;
+
 /// Every known version, oldest first.
 pub const KNOWN_VERSIONS: &[JavaMinecraftVersion] = &[
     JavaMinecraftVersion::V_1_7_2,

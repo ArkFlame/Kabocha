@@ -367,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn hover_uses_contents_from_1_16_and_snbt_before() {
         let entity = TextComponent::text("pig").hover_event(HoverEvent::ShowEntity {
             id: Cow::Borrowed("minecraft:pig"),
@@ -432,6 +433,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn show_item_id_uses_a_stand_in_for_missing_items() -> TestResult {
         let hover = item_hover("minecraft:poplar_planks");
         let flat = parsed(&hover, JavaMinecraftVersion::V_26_2)?;
@@ -445,6 +447,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn show_entity_type_uses_a_stand_in_for_missing_entities() -> TestResult {
         let hover = entity_hover("minecraft:poplar_boat");
         let flat = parsed(&hover, JavaMinecraftVersion::V_26_2)?;
@@ -462,6 +465,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn hover_ids_are_remapped_inside_snbt_before_1_16() -> TestResult {
         let item = parsed(
             &item_hover("minecraft:poplar_planks"),

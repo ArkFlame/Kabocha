@@ -58,6 +58,7 @@ pub struct Outgoing {
 pub fn translates(version: JavaMinecraftVersion) -> bool {
     version >= OLDEST_SUPPORTED
         && version != CURRENT_MC_VERSION
+        && legacy::TABLE_VERSION == CURRENT_MC_VERSION
         && legacy::KNOWN_VERSIONS.contains(&version)
 }
 
@@ -67,7 +68,7 @@ pub fn supported_versions() -> Vec<JavaMinecraftVersion> {
     legacy::KNOWN_VERSIONS
         .iter()
         .copied()
-        .filter(|&version| version >= OLDEST_SUPPORTED && version != CURRENT_MC_VERSION)
+        .filter(|&version| translates(version))
         .collect()
 }
 
