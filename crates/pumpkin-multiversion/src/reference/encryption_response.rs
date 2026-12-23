@@ -20,18 +20,18 @@ impl ReferenceWrite for SEncryptionResponse {
         };
         if *version <= JavaMinecraftVersion::V_1_7_6 {
             write.write_i16_be(shared_secret.len() as i16)?;
-            write.write_all(&shared_secret)?;
+            write.write_all(shared_secret)?;
             write.write_i16_be(verify_token.len() as i16)?;
-            write.write_all(&verify_token)?;
+            write.write_all(verify_token)?;
             return Ok(());
         }
         write.write_var_int(&pumpkin_protocol::VarInt(shared_secret.len() as i32))?;
-        write.write_all(&shared_secret)?;
+        write.write_all(shared_secret)?;
         if version >= &JavaMinecraftVersion::V_1_19 && version < &JavaMinecraftVersion::V_1_19_3 {
             write.write_bool(true)?;
         }
         write.write_var_int(&pumpkin_protocol::VarInt(verify_token.len() as i32))?;
-        write.write_all(&verify_token)?;
+        write.write_all(verify_token)?;
         Ok(())
     }
 }
