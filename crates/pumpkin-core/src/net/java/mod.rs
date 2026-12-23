@@ -142,7 +142,7 @@ fn packet_sent_event(player: Arc<Player>, data: &Bytes) -> Option<PacketSentEven
 }
 
 fn finish_outgoing_event(
-    data: Bytes,
+    data: &Bytes,
     event: PacketSentEvent,
     outgoing: &OutgoingEvent,
 ) -> Transformed {
@@ -154,7 +154,7 @@ fn finish_outgoing_event(
     let packet = if event.cancelled {
         None
     } else if outgoing.current_version {
-        Some(data)
+        Some(data.clone())
     } else if let Some(version) = outgoing.native {
         let viewer = outgoing.player.gameprofile.id.as_u128();
         let out =
@@ -670,7 +670,7 @@ impl JavaClient {
                     .plugin_manager
                     .fire(&outgoing.server, event)
                     .await;
-                finish_outgoing_event(data, event, &outgoing)
+                finish_outgoing_event(&data, event, &outgoing)
             })
         }))
     }
