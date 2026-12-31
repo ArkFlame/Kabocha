@@ -22,6 +22,7 @@ Some directories have their own `AGENTS.md` with details for that area. Read it 
 - `crates/pumpkin-protocol/AGENTS.md`: adding and changing packets.
 - `crates/pumpkin-world/AGENTS.md`: chunk loading, world generation and how to check it against vanilla.
 - `tools/pumpkin-codegen/AGENTS.md`: generators, regenerating and generated-file churn.
+- `crates/pumpkin-multiversion/AGENTS.md`: older-client support, and the **mandatory rule on every Minecraft version or protocol bump**: the outgoing version moves into multiversion support in the same change.
 
 ## Skills
 

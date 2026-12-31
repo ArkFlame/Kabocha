@@ -19,7 +19,7 @@ The translated range is **1.7.2 up to the version before the current one**. The 
 
 ## Known limitations
 
-- **No live testing yet.** The translation layer has not been exercised against a running server with real older clients; treat it as best-effort and report discrepancies.
+- **Live testing is partial.** Bots have joined with 26.1 down to 1.8.9, and 1.21.11 is checked for containers, items, villager trading and death messages. No real vanilla client has been tested.
 - **1.7.x chunk and light caveats.** Chunk and lighting formats changed substantially in these versions. Some chunk/light data may be incomplete or differ from vanilla for 1.7.x clients.
 
 ## Credits
