@@ -29,7 +29,7 @@ pub mod remap;
 pub mod tag;
 pub mod translate;
 
-use pumpkin_data::packet::CURRENT_MC_VERSION;
+use pumpkin_data::packet::{CURRENT_MC_VERSION, LOWEST_SUPPORTED_MC_VERSION};
 use pumpkin_util::version::JavaMinecraftVersion;
 
 pub use packet::JavaConnectionState;
@@ -57,7 +57,7 @@ pub struct Outgoing {
 #[must_use]
 pub fn translates(version: JavaMinecraftVersion) -> bool {
     version >= OLDEST_SUPPORTED
-        && version != CURRENT_MC_VERSION
+        && version < LOWEST_SUPPORTED_MC_VERSION
         && legacy::TABLE_VERSION == CURRENT_MC_VERSION
         && legacy::KNOWN_VERSIONS.contains(&version)
 }
@@ -81,7 +81,7 @@ pub fn incoming_play(
     payload: &[u8],
     rotation: impl FnOnce() -> (f32, f32),
 ) -> Option<ClientPacket> {
-    if version == CURRENT_MC_VERSION {
+    if version >= LOWEST_SUPPORTED_MC_VERSION {
         return Some((packet_id, payload.to_vec()));
     }
     PacketTranslator::translate_incoming_packet(packet_id, payload, version, rotation)
@@ -96,7 +96,7 @@ pub fn outgoing_play(
     packet_id: i32,
     payload: &[u8],
 ) -> Outgoing {
-    if version == CURRENT_MC_VERSION {
+    if version >= LOWEST_SUPPORTED_MC_VERSION {
         return Outgoing {
             packet: Some((packet_id, payload.to_vec())),
             extras: Vec::new(),
@@ -144,7 +144,7 @@ pub fn incoming_connection(
     packet_id: i32,
     payload: &[u8],
 ) -> Option<ClientPacket> {
-    if version == CURRENT_MC_VERSION {
+    if version >= LOWEST_SUPPORTED_MC_VERSION {
         return Some((packet_id, payload.to_vec()));
     }
     PacketTranslator::translate_connection_incoming(state, packet_id, payload, version)
@@ -158,10 +158,15 @@ pub fn outgoing_connection(
     packet_id: i32,
     payload: &[u8],
 ) -> Option<ClientPacket> {
-    if version == CURRENT_MC_VERSION {
+    if version >= LOWEST_SUPPORTED_MC_VERSION {
         return Some((packet_id, payload.to_vec()));
     }
     PacketTranslator::translate_connection_outgoing(state, packet_id, payload, version)
+}
+
+/// Sets the hashed world seed older clients get on login and respawn.
+pub fn set_hashed_seed(seed: i64) {
+    translate::player_spawn::set_hashed_seed(seed);
 }
 
 /// Drops the translation state of a leaving client.

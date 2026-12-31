@@ -530,6 +530,11 @@ pub fn level_event_from_current(
     Some(out)
 }
 
+/// TRANSFER (play and config): 26.4 appended an empty var int, one byte.
+pub fn transfer_from_current(payload: &[u8], _version: JavaMinecraftVersion) -> Option<Vec<u8>> {
+    Some(payload.get(..payload.len().checked_sub(1)?)?.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use pumpkin_util::text::TextComponent;

@@ -7,8 +7,9 @@ use std::{
     path::PathBuf,
 };
 
-use pumpkin_data::packet::CURRENT_MC_VERSION;
-use pumpkin_multiversion::legacy::KNOWN_VERSIONS;
+use pumpkin_data::packet::{CURRENT_MC_VERSION, LOWEST_SUPPORTED_MC_VERSION};
+use pumpkin_multiversion::legacy::{self, KNOWN_VERSIONS};
+use pumpkin_util::version::JavaMinecraftVersion;
 
 /// One data row of the tracker; the audit columns are ignored by these guards.
 struct Row {
@@ -101,4 +102,16 @@ fn rows_are_integer_protocols_and_unique() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A stale table silently kicks every older client.
+#[test]
+fn translator_tables_match_the_current_version() {
+    assert_eq!(legacy::TABLE_VERSION, CURRENT_MC_VERSION);
+    assert_eq!(KNOWN_VERSIONS.last(), Some(&CURRENT_MC_VERSION));
+    let supported = pumpkin_multiversion::supported_versions();
+    assert!(supported.contains(&JavaMinecraftVersion::V_1_8));
+    assert!(supported.contains(&JavaMinecraftVersion::V_26_3));
+    // Admitted natively by the server.
+    assert!(!supported.contains(&LOWEST_SUPPORTED_MC_VERSION));
 }

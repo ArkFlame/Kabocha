@@ -23,7 +23,7 @@ include!(concat!(env!("OUT_DIR"), "/block_id.rs"));
 
 /// 26.3 block ids as the client's. Blocks the client lacks become the block their default
 /// state is shown as, like Via's block state substitutes.
-struct BlockIds {
+pub(crate) struct BlockIds {
     version: JavaMinecraftVersion,
     /// Via's block id table for the client; `None` when the ids are unchanged.
     table: Option<&'static [i32]>,
@@ -33,7 +33,7 @@ struct BlockIds {
 
 impl BlockIds {
     /// `None` before 1.13, which has no block tags.
-    fn new(version: JavaMinecraftVersion) -> Option<Self> {
+    pub(crate) fn new(version: JavaMinecraftVersion) -> Option<Self> {
         let (_, table) = BLOCK_IDS
             .iter()
             .rev()
@@ -46,6 +46,12 @@ impl BlockIds {
     }
 
     fn mapped(&self, id: u16) -> Option<u32> {
+        // The tables below are keyed by 26.3 ids.
+        let id = crate::remap::to_26_3(
+            crate::remap::generated_26_3::BLOCK_TO_26_3,
+            id,
+            self.version,
+        );
         match self.table {
             None => Some(u32::from(id)),
             Some(table) => table
@@ -54,7 +60,7 @@ impl BlockIds {
         }
     }
 
-    fn get(&self, id: u32) -> Option<u32> {
+    pub(crate) fn get(&self, id: u32) -> Option<u32> {
         let id = u16::try_from(id).ok()?;
         if let Some(mapped) = self.mapped(id) {
             return Some(mapped);
@@ -347,7 +353,7 @@ pub fn join_tags(version: JavaMinecraftVersion) -> Option<Vec<u8>> {
         return None;
     }
     let mut current = Vec::new();
-    CUpdateTagsPlay::new(pumpkin_data::tag::RegistryKey::NETWORK_KEYS)
+    CUpdateTagsPlay::new(&pumpkin_data::loaded_tags::snapshot())
         .write_packet_data(&mut current, &pumpkin_data::packet::CURRENT_MC_VERSION)
         .ok()?;
     play_update_tags_from_current(&current, version)
@@ -376,7 +382,7 @@ mod tests {
 
     fn current() -> Vec<u8> {
         let mut current = Vec::new();
-        CUpdateTags::new(pumpkin_data::tag::RegistryKey::NETWORK_KEYS)
+        CUpdateTags::new(&pumpkin_data::loaded_tags::snapshot())
             .write_packet_data(&mut current, &pumpkin_data::packet::CURRENT_MC_VERSION)
             .unwrap();
         current

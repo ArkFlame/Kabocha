@@ -9,7 +9,17 @@ use pumpkin_protocol::{
 };
 use pumpkin_util::version::JavaMinecraftVersion;
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use super::{entity_data, registry};
+
+/// The biome zoom seed login and respawn carried until 26.4. One per server: every dimension
+/// shares the world seed.
+static HASHED_SEED: AtomicI64 = AtomicI64::new(0);
+
+pub fn set_hashed_seed(seed: i64) {
+    HASHED_SEED.store(seed, Ordering::Relaxed);
+}
 
 /// LOGIN (play): game modes are var ints since 26.3, online mode added in 26.2.
 pub fn login_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -> Option<Vec<u8>> {
@@ -26,8 +36,9 @@ pub fn login_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -> 
     let reduced_debug_info = payload.get_bool().ok()?;
     let enabled_respawn_screen = payload.get_bool().ok()?;
     let limited_crafting = payload.get_bool().ok()?;
-    let spawn_data =
+    let mut spawn_data =
         PlayerSpawnData::read(&mut payload, &pumpkin_data::packet::CURRENT_MC_VERSION).ok()?;
+    spawn_data.hashed_seed = HASHED_SEED.load(Ordering::Relaxed);
     let online_mode = payload.get_bool().ok()?;
     let enforce_secure_chat = payload.get_bool().ok()?;
 
@@ -55,7 +66,9 @@ pub fn login_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -> 
 
 /// RESPAWN: same game mode change as LOGIN.
 pub fn respawn_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -> Option<Vec<u8>> {
-    let packet = CRespawn::read(&mut payload, &pumpkin_data::packet::CURRENT_MC_VERSION).ok()?;
+    let mut packet =
+        CRespawn::read(&mut payload, &pumpkin_data::packet::CURRENT_MC_VERSION).ok()?;
+    packet.player_spawn_info.hashed_seed = HASHED_SEED.load(Ordering::Relaxed);
     let registry = registry::legacy_nbt(version, packet.player_spawn_info.dimension.minecraft_name);
     let mut out = Vec::new();
     packet
@@ -91,7 +104,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn login_outgoing_1_21_11_matches_direct_encode() {
         let dimension_names = vec!["minecraft:overworld".to_string()];
         let packet = CLogin {
@@ -106,7 +118,8 @@ mod tests {
             limited_crafting: false,
             spawn_data: PlayerSpawnData::new(
                 pumpkin_data::dimension::Dimension::OVERWORLD,
-                42,
+                // 26.4 dropped the hashed seed.
+                0,
                 1,
                 -1,
                 false,

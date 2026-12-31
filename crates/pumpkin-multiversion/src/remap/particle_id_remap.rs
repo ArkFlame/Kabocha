@@ -242,6 +242,11 @@ const PARTICLE_ID_REMAP_V_26_3_TO_V_26_2: &[u16] = &[
 ];
 #[must_use]
 pub fn remap_particle_id_for_version(particle_id: u16, version: JavaMinecraftVersion) -> u16 {
+    let particle_id = super::to_26_3(
+        super::generated_26_3::PARTICLE_TO_26_3,
+        particle_id,
+        version,
+    );
     match version {
         pumpkin_util::version::JavaMinecraftVersion::V_1_7_2
         | pumpkin_util::version::JavaMinecraftVersion::V_1_7_6 => {

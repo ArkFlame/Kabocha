@@ -592,8 +592,6 @@ interface java-packets {
     code-of-conduct: string,
   }
   record config-c-config-disconnect {
-    /// The message shown to the player. A full text component: colour, style and
-    /// translation keys survive, like vanilla's `ClientboundDisconnectPacket(Component)`.
     reason: string,
   }
   /// Requests a cookie that was previously stored.
@@ -650,9 +648,6 @@ interface java-packets {
   record config-c-update-tags {
     /// WARNING: Could not fully translate type `& 'a [pumpkin_data :: tag :: RegistryKey]` to WIT
     tags: list<inexpressible-host-type>,
-    /// Block tags from datapacks, already resolved to block ids. An entry with the
-    /// same name as a built-in tag replaces it.
-    block-tags: list<tuple<string, list<s32>>>,
   }
   record login-c-apply-options {
     options: u8,
@@ -1433,9 +1428,6 @@ interface java-packets {
     sound: inexpressible-host-type,
     /// The size of the block particles pool, used for debris visuals in 1.21.9+.
     block-particles-pool-size: s32,
-    /// Whether the client plays the explosion sound, added in 26.3. Vanilla derives this from
-    /// `source == null || !source.isSilent()`.
-    play-sound: bool,
   }
   /// Updates the game state or triggers specific environmental changes.
   /// 
@@ -1516,7 +1508,7 @@ interface java-packets {
     old-diameter: f64,
     /// The diameter the border is moving toward.
     new-diameter: f64,
-    /// The time (in milliseconds) it will take to reach `new_diameter`.
+    /// The time (in game ticks) it will take to reach `new_diameter`.
     speed: s64,
     /// The maximum distance a player can be teleported by a portal
     /// before the border prevents the teleport.
@@ -1682,9 +1674,9 @@ interface java-packets {
     chunk-section: tuple<f64, f64, f64>,
     /// Suppress light updates (used in 1.16..=1.19.4)
     suppress-light-updates: bool,
-    /// Array of block updates: (`BlockPos`, `BlockStateId`)
+    /// Array of block updates: (`BlockPos`, `BlockStateId`), borrowed when sending.
     /// 
-    /// WARNING: Could not fully translate type `Vec < (BlockPos , BlockStateId) >` to WIT
+    /// WARNING: Could not fully translate type `Cow < 'a , [(BlockPos , BlockStateId)] >` to WIT
     updates: list<tuple<tuple<s32, s32, s32>, inexpressible-host-type>>,
   }
   record c-open-book {
@@ -1753,36 +1745,6 @@ interface java-packets {
     /// Extra data required by specific particles (e.g., block states for
     /// `block` particles or RGB values for `dust`).
     data: list<u8>,
-  }
-  /// Generated; extracted from variant arm. See `particle-options.trail` for details.
-  record particle-options-trail {
-    /// The position the trail travels towards.
-    target: tuple<f64, f64, f64>,
-    /// The trail color, encoded as `0xRRGGBB`. The top bits are ignored.
-    color: s32,
-    /// Life time in ticks.
-    duration: s32,
-  }
-  /// Generated; extracted from variant arm. See `particle-options.spell` for details.
-  record particle-options-spell {
-    /// The particle colour, encoded as `0xRRGGBB`. `-1` renders white.
-    color: s32,
-    /// The swirl power, vanilla `SpellParticleOption.create(type, color, 1.0)`.
-    power: f32,
-  }
-  /// The payload that follows the particle ID for particle types whose vanilla
-  /// `ParticleOptions` is not a plain `SimpleParticleType`.
-  /// 
-  /// The particle ID is taken from [`Self::particle`] rather than passed
-  /// alongside, so a payload can never be paired with the wrong particle.
-  /// Particles that take no options are spawned through [`CParticle`] directly
-  /// with an empty `data`.
-  variant particle-options {
-    /// `minecraft:trail`, vanilla's `TrailParticleOption`.
-    trail(particle-options-trail),
-    /// `minecraft:effect`, vanilla's `SpellParticleOption`: the potion colour
-    /// (encoded as `0xRRGGBB`, `-1` for the default white) and the swirl power.
-    spell(particle-options-spell),
   }
   record c-play-ping {
     id: s32,
@@ -2163,10 +2125,6 @@ interface java-packets {
     game-time: s64,
     /// (`clock_registry_id`, `total_ticks`, `partial_tick`, rate)
     clock-updates: list<tuple<s32, s64, f32, f32>>,
-    /// Day time and `doDaylightCycle` for clients before 26.1, which have no
-    /// clock map and read both from dedicated fields. `None` falls back to the
-    /// first clock update, then to day 0.
-    legacy-day-time: option<tuple<s64, bool>>,
   }
   record c-title-text {
     title: string,
@@ -2371,22 +2329,24 @@ interface java-packets {
     untrack,
     update,
   }
-  /// Where the waypoint points. Variant order is the wire id (vanilla `TrackedWaypoint.Type`).
-  variant waypoint-target {
-    empty,
-    position(tuple<s32, s32, s32>),
-    chunk(tuple<f64, f64>),
-    azimuth(f32),
+  /// Generated; extracted from variant arm. See `waypoint-target.chunk` for details.
+  record waypoint-target-chunk {
+    x: s32,
+    z: s32,
   }
-  /// Vanilla `Waypoint.Icon`: a style asset key plus an optional RGB color.
+  variant waypoint-target {
+    position(tuple<s32, s32, s32>),
+    chunk(waypoint-target-chunk),
+    azimuth(f32),
+    empty,
+  }
   record waypoint-icon {
-    style: string,
-    /// WARNING: Could not fully translate type `Option < RGBColor >` to WIT
-    color: option<inexpressible-host-type>,
+    style: option<string>,
+    color: s32,
   }
   record tracked-waypoint {
     identifier: uuid,
-    icon: waypoint-icon,
+    icon: option<waypoint-icon>,
     target: waypoint-target,
   }
   /// Syncs tracked waypoints (`ClientboundTrackedWaypointPacket`) to client.

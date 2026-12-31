@@ -2,8 +2,11 @@
 
 use crate::legacy::LegacyRead;
 use pumpkin_protocol::{
-    ClientPacket, Property,
-    java::{client::login::CLoginSuccess, server::login::SEncryptionResponse},
+    ClientPacket, Property, ServerPacket,
+    java::{
+        client::login::{CEncryptionRequest, CLoginSuccess},
+        server::login::SEncryptionResponse,
+    },
     ser::{NetworkReadExt, NetworkReadSliceExt, NetworkWriteExt},
 };
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -30,6 +33,18 @@ eras! {
     }
 }
 
+/// The RSA login layout `pumpkin-core` speaks with translated clients.
+const CORE_KEY_LAYOUT: JavaMinecraftVersion = JavaMinecraftVersion::V_26_3;
+
+/// HELLO / ENCRYPTION_REQUEST.
+pub fn encryption_request_from_core(
+    mut payload: &[u8],
+    version: JavaMinecraftVersion,
+) -> Option<Vec<u8>> {
+    let packet = CEncryptionRequest::read(&mut payload, &CORE_KEY_LAYOUT).ok()?;
+    super::legacy_bytes(&packet, version)
+}
+
 /// KEY / ENCRYPTION_RESPONSE.
 pub fn key_to_current(mut payload: &[u8], version: JavaMinecraftVersion) -> Option<Vec<u8>> {
     match KeyFormat::of(version) {
@@ -38,9 +53,7 @@ pub fn key_to_current(mut payload: &[u8], version: JavaMinecraftVersion) -> Opti
     }
     let packet = SEncryptionResponse::read_legacy(&mut payload, &version).ok()?;
     let mut out = Vec::new();
-    packet
-        .write_packet_data(&mut out, &pumpkin_data::packet::CURRENT_MC_VERSION)
-        .ok()?;
+    packet.write_packet_data(&mut out, &CORE_KEY_LAYOUT).ok()?;
     Some(out)
 }
 
@@ -119,11 +132,10 @@ mod tests {
 
     fn read_current(payload: &[u8]) -> SEncryptionResponse {
         let mut slice = payload;
-        SEncryptionResponse::read(&mut slice, &pumpkin_data::packet::CURRENT_MC_VERSION).unwrap()
+        SEncryptionResponse::read(&mut slice, &CORE_KEY_LAYOUT).unwrap()
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn key_1_7_i16_lengths_become_varint() {
         let secret = b"secret12secret12";
         let token = b"tokn";
@@ -136,7 +148,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn key_1_19_1_omitted_token_becomes_empty() {
         let secret = b"secret12secret12";
         let signature = b"signature-bytes!!";
@@ -158,7 +169,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn key_1_19_1_with_token_keeps_token() {
         let secret = b"secret12secret12";
         let token = b"tokn";
@@ -182,12 +192,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn hello_outgoing_1_7_uses_i16_lengths() {
         let packet = CEncryptionRequest::new(0, "", b"public_key_bytes", b"tokn", true);
         let mut payload = Vec::new();
         packet
-            .write_packet_data(&mut payload, &pumpkin_data::packet::CURRENT_MC_VERSION)
+            .write_packet_data(&mut payload, &CORE_KEY_LAYOUT)
             .unwrap();
         let (id, out) = PacketTranslator::translate_connection_outgoing(
             JavaConnectionState::Login,
@@ -232,10 +241,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn login_success_outgoing_1_21_11_drops_session_id() {
         let (_, payload) = login_success_payload();
         let out = login_success_from_current(&payload, JavaMinecraftVersion::V_1_21_11).unwrap();
-        assert_eq!(out, payload[..payload.len() - 16]);
+        // 26.4 added the session id's trailing options byte.
+        assert_eq!(out, payload[..payload.len() - 17]);
     }
 }

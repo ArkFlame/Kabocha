@@ -3307,6 +3307,7 @@ const SOUND_ID_REMAP_V_26_3_TO_V_26_2: &[u16] = &[
 ];
 #[must_use]
 pub fn remap_sound_id_for_version(sound_id: u16, version: JavaMinecraftVersion) -> u16 {
+    let sound_id = super::to_26_3(super::generated_26_3::SOUND_TO_26_3, sound_id, version);
     match version {
         pumpkin_util::version::JavaMinecraftVersion::V_1_7_2
         | pumpkin_util::version::JavaMinecraftVersion::V_1_7_6 => SOUND_ID_REMAP_V_26_3_TO_V_1_7_6

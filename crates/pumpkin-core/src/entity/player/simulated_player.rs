@@ -200,20 +200,24 @@ impl SimulatedPlayer {
         if !interacted {
             server
                 .item_registry
-                .use_on_entity(&mut stack, &self.player, target);
+                .use_on_entity(&mut stack, &self.player, &target);
         }
         inventory.set_stack_in_hand(hand, stack);
         Ok(())
     }
 
-    pub fn use_block(&self, position: &BlockPos, hand: Hand) -> SimulatedPlayerResult<()> {
+    pub fn use_block_face(
+        &self,
+        position: &BlockPos,
+        face: BlockDirection,
+        hand: Hand,
+    ) -> SimulatedPlayerResult<()> {
         let world = self.player.world();
         let server = self
             .server
             .upgrade()
             .ok_or_else(|| "Server stopped".to_string())?;
         let block = world.get_block(position);
-        let face = BlockDirection::North;
         let cursor_pos = Vector3::new(0.5, 0.5, 0.5);
         let hit = BlockHitResult {
             face: &face,
@@ -335,8 +339,10 @@ impl SimulatedPlayer {
         &self,
         position: pumpkin_util::math::vector3::Vector3<f64>,
     ) -> SimulatedPlayerResult<()> {
-        self.player.get_entity().cancel_gateway();
-        self.player.get_entity().set_pos(position);
+        let entity = self.player.get_entity();
+        entity.invalidate_pending_teleports();
+        entity.cancel_gateway();
+        entity.set_pos(position);
         Ok(())
     }
 

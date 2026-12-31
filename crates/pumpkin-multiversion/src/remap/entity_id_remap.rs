@@ -294,6 +294,7 @@ pub fn remap_entity_id_for_version(
     entity_id: u16,
     version: pumpkin_util::version::JavaMinecraftVersion,
 ) -> u16 {
+    let entity_id = super::to_26_3(super::generated_26_3::ENTITY_TO_26_3, entity_id, version);
     match version {
         pumpkin_util::version::JavaMinecraftVersion::V_1_7_2
         | pumpkin_util::version::JavaMinecraftVersion::V_1_7_6 => ENTITY_ID_REMAP_V_26_3_TO_V_1_7_6
@@ -451,6 +452,7 @@ pub fn remap_object_type_for_version(
     entity_id: u16,
     _version: pumpkin_util::version::JavaMinecraftVersion,
 ) -> u8 {
+    let entity_id = super::to_26_3(super::generated_26_3::ENTITY_TO_26_3, entity_id, _version);
     match entity_id {
         10..=17 => 1,
         74 => 2,

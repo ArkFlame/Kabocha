@@ -110,7 +110,12 @@ impl LegacyWrite for CSetPlayerTeam<'_> {
                 write.write_var_int(&VarInt(self.players.len() as i32))?;
             }
             for player in &self.players {
-                write.write_string_bounded(player, 40)?;
+                // Clients before 1.17 reject member names over 40 characters
+                if *version < JavaMinecraftVersion::V_1_17 {
+                    write.write_string(truncate_member(player))?;
+                } else {
+                    write.write_string(player)?;
+                }
             }
         }
 
@@ -133,5 +138,29 @@ fn nametag_visibility_to_id(s: &str) -> i32 {
         "hideForOtherTeams" => 2,
         "hideForOwnTeam" => 3,
         _ => 0,
+    }
+}
+
+/// The longest prefix of `name` within 40 UTF-16 units, the client's measure.
+fn truncate_member(name: &str) -> &str {
+    let mut units = 0;
+    name.char_indices()
+        .find(|(_, c)| {
+            units += c.len_utf16();
+            units > 40
+        })
+        .map_or(name, |(end, _)| &name[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_member;
+
+    #[test]
+    fn members_are_cut_to_40_utf16_units() {
+        assert_eq!(truncate_member(&"a".repeat(41)), "a".repeat(40));
+        // A surrogate pair counts twice and is not split
+        let name = format!("{}\u{1F600}", "a".repeat(39));
+        assert_eq!(truncate_member(&name), "a".repeat(39));
     }
 }

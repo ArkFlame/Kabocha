@@ -15,3 +15,17 @@ pub mod recipe_serializer_id_remap;
 pub mod sign;
 pub mod slot_display_id_remap;
 pub mod sound_id_remap;
+
+#[allow(dead_code, reason = "both directions are generated for every registry")]
+pub(crate) mod generated_26_3;
+
+use pumpkin_util::version::JavaMinecraftVersion;
+
+/// A current registry id as 26.3 numbers it, which the older tables are keyed by. 26.4 shares the
+/// current ids.
+pub(crate) fn to_26_3(table: &[u16], id: u16, version: JavaMinecraftVersion) -> u16 {
+    if version >= JavaMinecraftVersion::V_26_4 {
+        return id;
+    }
+    table.get(usize::from(id)).copied().unwrap_or(id)
+}

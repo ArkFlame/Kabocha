@@ -44,6 +44,7 @@ pub fn position_sync_from_current(
     );
     let yaw = payload.get_f32_be().ok()?;
     let pitch = payload.get_f32_be().ok()?;
+    let head_yaw = payload.get_f32_be().ok()?;
     let on_ground = payload.get_bool().ok()?;
     let packet = CEntityPositionSync::new(
         entity_id,
@@ -51,7 +52,7 @@ pub fn position_sync_from_current(
         Vector3::new(0.0, 0.0, 0.0),
         yaw,
         pitch,
-        yaw,
+        head_yaw,
         on_ground,
     );
     Some((
@@ -218,7 +219,10 @@ mod tests {
             90.0,
             true,
         );
-        let current = legacy_bytes(&packet, CURRENT_MC_VERSION).unwrap();
+        let mut current = Vec::new();
+        packet
+            .write_packet_data(&mut current, &CURRENT_MC_VERSION)
+            .unwrap();
         for version in VERSIONS {
             let expected = (
                 CEntityPositionSync::legacy_id(version).unwrap(),

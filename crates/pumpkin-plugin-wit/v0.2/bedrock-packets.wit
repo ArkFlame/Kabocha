@@ -129,7 +129,7 @@ interface bedrock-packets {
     position: tuple<s32, s32, s32>,
     /// Whether block entity data / NBT should be copied into the picked item stack.
     with-data: bool,
-    /// Number of hotbar slots the server may use for the picked item (not a slot index).
+    /// Maximum hotbar slots available for placing the picked item.
     max-slots: u8,
   }
   /// Sent by the client to report cache hits and misses for chunk blobs requested by the server.
@@ -157,13 +157,13 @@ interface bedrock-packets {
   }
   /// Metadata describing the origin and sender of an executed command.
   record command-origin-data {
-    /// `CommandOriginType` enum value, encoded as a varuint.
-    origin-type: s32,
+    /// Origin type string (e.g. `player`, `command_block`, `server`).
+    r-type: string,
     /// UUID uniquely identifying the sender instance.
     uuid: uuid,
     /// Request identifier string for correlating command outputs.
     request-id: string,
-    /// Player unique id. Only present on the wire for dev console and test origins, else `-1`.
+    /// Entity unique ID of the player executing the command, if applicable.
     player-id: s64,
   }
   /// Sent by either client or server to close an open container inventory window.
@@ -1531,14 +1531,6 @@ interface bedrock-packets {
   enum level-event {
     /// Emits block break particles at the target position.
     particles-destroy-block,
-    /// Starts rain; `data` is the intensity from 0 to 65535.
-    start-raining,
-    /// Starts a thunderstorm; `data` is the intensity from 0 to 65535.
-    start-thunderstorm,
-    /// Stops rain.
-    stop-raining,
-    /// Stops a thunderstorm.
-    stop-thunderstorm,
     /// Initiates a block cracking animation.
     block-start-break,
     /// Cancels or completes a block cracking animation.
@@ -1859,13 +1851,6 @@ interface bedrock-packets {
   record piece-tint-color {
     piece-type: string,
     colors: list<s32>,
-  }
-  /// Tells a client that a player in its tab list changed their skin.
-  record c-player-skin {
-    uuid: uuid,
-    skin: skin,
-    new-skin-name: string,
-    old-skin-name: string,
   }
   /// Sent by the server to despawn an entity from the client's world.
   record c-remove-actor {
@@ -2788,8 +2773,6 @@ interface bedrock-packets {
     c-player-hotbar(c-player-hotbar),
     /// Sent by the server to add or remove players from the in-game pause screen player list.
     c-player-list(c-player-list),
-    /// Tells a client that a player in its tab list changed their skin.
-    c-player-skin(c-player-skin),
     /// Sent by the server to despawn an entity from the client's world.
     c-remove-actor(c-remove-actor),
     /// Removes a scoreboard objective, hiding it from the player's screen.

@@ -417,6 +417,11 @@ pub fn remap_data_component_type_id_for_version(
     data_component_type_id: u32,
     version: JavaMinecraftVersion,
 ) -> u32 {
+    let data_component_type_id = u32::from(super::to_26_3(
+        super::generated_26_3::DATA_COMPONENT_TO_26_3,
+        data_component_type_id as u16,
+        version,
+    ));
     match version {
         pumpkin_util::version::JavaMinecraftVersion::V_1_7_2
         | pumpkin_util::version::JavaMinecraftVersion::V_1_7_6 => {
@@ -628,7 +633,7 @@ pub fn remap_data_component_type_id_for_version(
     }
 }
 #[must_use]
-pub fn remap_data_component_type_id_from_version(
+fn data_component_type_id_to_26_3(
     data_component_type_id: u32,
     version: JavaMinecraftVersion,
 ) -> u32 {
@@ -841,4 +846,17 @@ pub fn remap_data_component_type_id_from_version(
         }
         _ => data_component_type_id,
     }
+}
+
+#[must_use]
+pub fn remap_data_component_type_id_from_version(
+    data_component_type_id: u32,
+    version: JavaMinecraftVersion,
+) -> u32 {
+    let old = data_component_type_id_to_26_3(data_component_type_id, version);
+    u32::from(super::to_26_3(
+        super::generated_26_3::DATA_COMPONENT_FROM_26_3,
+        old as u16,
+        version,
+    ))
 }

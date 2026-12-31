@@ -97,6 +97,7 @@ mod tests {
 
 #[cfg(test)]
 mod view_tests {
+    use crate::test_support::TestServer;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -158,35 +159,29 @@ mod view_tests {
 
     type Peer = tokio::io::DuplexStream;
 
-    /// A server with one logged-in Java player. The directory holds the world.
-    async fn java_player() -> TestResult<(tempfile::TempDir, Arc<Server>, Arc<World>, Arc<Player>)>
-    {
-        let (directory, server, world, player, _peer) = java_player_with_peer().await?;
-        Ok((directory, server, world, player))
+    /// A server with one logged-in Java player.
+    fn java_player() -> TestResult<(TestServer, Arc<World>, Arc<Player>)> {
+        let (server, world, player, _peer) = java_player_with_peer()?;
+        Ok((server, world, player))
     }
 
     /// [`java_player`] with the other end of the player's connection, which reads what
     /// the client would receive.
-    async fn java_player_with_peer() -> TestResult<(
-        tempfile::TempDir,
-        Arc<Server>,
-        Arc<World>,
-        Arc<Player>,
-        Peer,
-    )> {
-        java_player_in(&Dimension::OVERWORLD).await
+    fn java_player_with_peer() -> TestResult<(TestServer, Arc<World>, Arc<Player>, Peer)> {
+        java_player_in(&Dimension::OVERWORLD)
     }
 
     /// [`java_player_with_peer`] in the world of `dimension`.
-    async fn java_player_in(
+    fn java_player_in(
         dimension: &Dimension,
-    ) -> TestResult<(
-        tempfile::TempDir,
-        Arc<Server>,
-        Arc<World>,
-        Arc<Player>,
-        Peer,
-    )> {
+    ) -> TestResult<(TestServer, Arc<World>, Arc<Player>, Peer)> {
+        java_player_in_with_nether(dimension, *dimension == Dimension::THE_NETHER)
+    }
+
+    fn java_player_in_with_nether(
+        dimension: &Dimension,
+        allow_nether: bool,
+    ) -> TestResult<(TestServer, Arc<World>, Arc<Player>, Peer)> {
         let directory = tempfile::tempdir()?;
         let basic = BasicConfiguration {
             default_level_name: directory
@@ -194,23 +189,25 @@ mod view_tests {
                 .join("world")
                 .to_string_lossy()
                 .into_owned(),
-            allow_nether: *dimension == Dimension::THE_NETHER,
+            allow_nether,
             allow_end: *dimension == Dimension::THE_END,
             ..Default::default()
         };
         let mut advanced = AdvancedConfiguration::default();
         advanced.networking.bedrock.online_mode = false;
-        let server = Server::new(
-            basic,
-            advanced,
-            TelemetryConfig::default(),
-            VanillaData::default(),
-            vec![],
-        )
-        .await?;
+        let server = TestServer::configured(
+            directory,
+            Server::new(
+                basic,
+                advanced,
+                TelemetryConfig::default(),
+                VanillaData::default(),
+                vec![],
+            ),
+        )?;
         let world = server.get_loaded_world(dimension).ok_or("No world")?;
         let (player, peer) = join_test_player(&server, &world, "TeleportTest")?;
-        Ok((directory, server, world, player, peer))
+        Ok((server, world, player, peer))
     }
 
     fn join_test_player(
@@ -385,7 +382,7 @@ mod view_tests {
 
     #[tokio::test]
     async fn end_portal_return_uses_a_safe_bed_exit_and_faces_the_bed() -> TestResult<()> {
-        let (_dir, server, end, player, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, end, player, _peer) = java_player_in(&Dimension::THE_END)?;
         let world = server.find_respawn_dimension();
         let bed = BlockPos::new(8, 64, 8);
         world
@@ -416,7 +413,7 @@ mod view_tests {
     #[tokio::test]
     async fn end_portal_return_preserves_anchor_charge_until_death() -> TestResult<()> {
         use pumpkin_data::block_properties::RespawnAnchorLikeProperties as Anchor;
-        let (_dir, _server, world, player, _peer) = java_player_in(&Dimension::THE_NETHER).await?;
+        let (_server, world, player, _peer) = java_player_in(&Dimension::THE_NETHER)?;
         let anchor = BlockPos::new(8, 64, 8);
         world
             .level
@@ -449,7 +446,7 @@ mod view_tests {
     #[tokio::test]
     async fn end_gateway_vehicle_uses_first_player_passenger_cooldown() -> TestResult<()> {
         use pumpkin_data::entity::EntityType;
-        let (_dir, _server, world, player, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (_server, world, player, _peer) = java_player_in(&Dimension::THE_END)?;
         let vehicle = crate::entity::r#type::from_type(
             &EntityType::MINECART,
             PORTAL.to_f64(),
@@ -486,7 +483,7 @@ mod view_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_first_end_exit_rolls_the_credits_out_of_the_level_until_they_end() -> TestResult<()>
     {
-        let (_directory, server, end, player, peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, end, player, peer) = java_player_in(&Dimension::THE_END)?;
         let overworld = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
         let portal_events = Arc::new(AtomicUsize::new(0));
@@ -550,8 +547,174 @@ mod view_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_nether_entry_rule_blocks_the_end_exit_but_allows_the_credits_respawn()
+    -> TestResult<()> {
+        use crate::{
+            entity::Entity, plugin::api::events::player::player_teleport::TeleportCause,
+            world::portal::PortalType,
+        };
+        use pumpkin_data::block_properties::RespawnAnchorLikeProperties as Anchor;
+
+        let (server, end, credits, _peer) = java_player_in_with_nether(&Dimension::THE_END, true)?;
+        let ordinary = server
+            .spawn_simulated_player(&end, "OrdinaryExit", PORTAL.to_f64(), GameMode::Creative)
+            .await?;
+        let ordinary = ordinary.player();
+        let nether = server.get_world_from_dimension(&Dimension::THE_NETHER);
+        let anchor = BlockPos::new(8, 64, 8);
+        nether
+            .level
+            .loaded_chunks
+            .insert(anchor.chunk_position(), ChunkData::empty_sync(0, 0));
+        nether.set_block_state(
+            &anchor.add(0, -1, -1),
+            Block::STONE.default_state.id,
+            BlockFlags::empty(),
+        );
+        nether.set_block_state(
+            &anchor,
+            Anchor { charges: 1 }.to_state_id(&Block::RESPAWN_ANCHOR),
+            BlockFlags::empty(),
+        );
+        for player in [ordinary, &credits] {
+            player.set_respawn_point(nether.dimension.clone(), anchor, 45.0, 0.0, false);
+        }
+        end.set_game_rule(
+            &GameRule::AllowEnteringNetherUsingPortals,
+            GameRuleValue::Bool(false),
+        );
+
+        ordinary.seen_credits.store(true, Ordering::Relaxed);
+        let exit =
+            PortalType::end_destination(&end, server.find_respawn_dimension(), ordinary.as_ref())
+                .await
+                .ok_or("missing return destination")?;
+        assert!(Arc::ptr_eq(&exit.new_world, &nether));
+        let ordinary_entity: Arc<dyn EntityBase> = ordinary.clone();
+        Entity::complete_portal_teleport(
+            &end,
+            &ordinary_entity,
+            TeleportCause::EndPortal,
+            exit,
+            None,
+        );
+
+        enter_exit_portal(&server, &credits);
+        assert!(in_list(&end.players_in_credits.load(), &credits));
+        perform_respawn(&credits)?;
+        wait_for(|| in_list(&nether.players.load(), &credits)).await?;
+        // Wait for an incorrectly accepted ordinary transfer too, before checking its world.
+        server.shutdown().await;
+        assert!(Arc::ptr_eq(&ordinary.world(), &end));
+        assert_eq!(
+            credits.get_entity().pos.load(),
+            Vector3::new(8.5, 64.0, 7.5)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nether_portal_takes_a_player_after_the_full_delay() -> TestResult<()> {
+        use crate::world::portal::{PortalProcessor, PortalType};
+
+        let (server, overworld, player, _peer) = java_player_in(&Dimension::OVERWORLD)?;
+        let nether = server.get_world_from_dimension(&Dimension::THE_NETHER);
+        let ticks_until_teleport = || {
+            let mut portal = PortalProcessor::new(PortalType::Nether, PORTAL, nether.clone());
+            (1..10).find(|_| {
+                portal.inside_portal_this_tick = true;
+                portal.process_portal_teleportation(&overworld, player.as_ref(), true)
+            })
+        };
+        overworld.set_game_rule(
+            &GameRule::PlayersNetherPortalCreativeDelay,
+            GameRuleValue::Int(0),
+        );
+        overworld.set_game_rule(
+            &GameRule::PlayersNetherPortalDefaultDelay,
+            GameRuleValue::Int(3),
+        );
+
+        player.set_invulnerable(false);
+        assert_eq!(ticks_until_teleport(), Some(4));
+        player.set_invulnerable(true);
+        assert_eq!(ticks_until_teleport(), Some(1));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nether_rider_keeps_the_portal_ticket_and_relative_turn() -> TestResult<()> {
+        use crate::entity::{Entity, r#type::from_type};
+        use crate::plugin::player::player_teleport::TeleportCause;
+        use crate::world::portal::TeleportTransition;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_protocol::PositionFlag;
+
+        let (server, world, player, peer) =
+            java_player_in_with_nether(&Dimension::OVERWORLD, true)?;
+        let nether = server.get_world_from_dimension(&Dimension::THE_NETHER);
+        nether
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), ChunkData::empty_sync(1, 0));
+        let rider = player.get_entity();
+        rider.set_rotation(30.0, 0.0);
+        let boat = from_type(
+            &EntityType::OAK_BOAT,
+            rider.pos.load(),
+            &world,
+            Uuid::new_v4(),
+        );
+        assert!(world.add_entity_silent(boat.clone()));
+        boat.get_entity()
+            .add_passenger_silently(boat.clone(), player.clone());
+        let mut transition = TeleportTransition::absolute(
+            nether.clone(),
+            Vector3::new(16.5, 64.0, 8.0),
+            Some(90.0),
+            None,
+        );
+        transition.relative_rotation = true;
+        transition.portal_ticket = Some(BlockPos::new(15, 64, 8));
+        Entity::complete_portal_teleport(
+            &world,
+            &boat,
+            TeleportCause::NetherPortal,
+            transition,
+            None,
+        );
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
+        let packets =
+            packets_through(&mut decoder, CPlayerPosition::to_id(CURRENT_MC_VERSION)).await?;
+        let (_, bytes) = packets.last().ok_or("missing passenger teleport")?;
+        let mut payload = bytes.as_slice();
+        payload.get_var_int()?;
+        for _ in 0..6 {
+            payload.get_f64_be()?;
+        }
+        assert_eq!(payload.get_f32_be()?, 90.0);
+        assert_eq!(payload.get_f32_be()?, 0.0);
+        assert_eq!(
+            payload.get_i32_be()?,
+            PositionFlag::get_bitfield(&[
+                PositionFlag::YRot,
+                PositionFlag::XRot,
+                PositionFlag::DeltaX,
+                PositionFlag::DeltaY,
+                PositionFlag::DeltaZ,
+                PositionFlag::RotateDelta,
+            ])
+        );
+        assert_eq!(rider.yaw.load(), 120.0);
+        // Only the POI in chunk zero should keep its 3x3 neighborhood loaded.
+        assert!(nether.has_portal_ticket(Vector2::new(-1, 0)));
+        assert!(!nether.has_portal_ticket(Vector2::new(2, 0)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_nether_portal_in_the_end_rolls_no_credits() -> TestResult<()> {
-        let (_directory, server, _end, player, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, _end, player, _peer) = java_player_in(&Dimension::THE_END)?;
 
         enter_portal_in_the_end(&server, &player, &Block::NETHER_PORTAL);
         assert!(!player.won_game.load(Ordering::Relaxed));
@@ -562,7 +725,7 @@ mod view_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_credits_packet_exits_the_end_without_waiting_for_respawn() -> TestResult<()>
     {
-        let (_directory, server, end, player, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, end, player, _peer) = java_player_in(&Dimension::THE_END)?;
         listen(&server, |event: &mut PacketSentEvent| {
             if event.packet_id == CGameEvent::to_id(CURRENT_MC_VERSION) {
                 event.cancelled = true;
@@ -580,7 +743,7 @@ mod view_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_entity_portal_event_rolls_no_credits() -> TestResult<()> {
-        let (_directory, server, end, player, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, end, player, _peer) = java_player_in(&Dimension::THE_END)?;
         listen(&server, |event: &mut EntityPortalEvent| {
             event.cancelled = true;
         });
@@ -594,7 +757,7 @@ mod view_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_kept_in_the_end_after_the_credits_is_back_in_the_level() -> TestResult<()> {
-        let (_directory, server, end, player, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, end, player, _peer) = java_player_in(&Dimension::THE_END)?;
         listen(&server, |event: &mut PlayerChangeWorldEvent| {
             event.cancelled = true;
         });
@@ -611,7 +774,7 @@ mod view_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_leaving_during_the_credits_leaves_the_game() -> TestResult<()> {
-        let (_directory, server, end, player, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, end, player, _peer) = java_player_in(&Dimension::THE_END)?;
         let left = Arc::new(AtomicUsize::new(0));
         listen(&server, {
             let left = left.clone();
@@ -630,7 +793,7 @@ mod view_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn chat_and_tab_list_span_dimensions() -> TestResult<()> {
-        let (_directory, server, end, sender, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, end, sender, _peer) = java_player_in(&Dimension::THE_END)?;
         let overworld = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let (viewer, peer) = join_test_player(&server, &overworld, "OverworldViewer")?;
         let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
@@ -716,7 +879,7 @@ mod view_tests {
         const SIGNATURE: [u8; 256] = [3; 256];
         const MESSAGE: &str = "signed chat across dimensions";
 
-        let (_directory, server, _end, sender, _peer) = java_player_in(&Dimension::THE_END).await?;
+        let (server, _end, sender, _peer) = java_player_in(&Dimension::THE_END)?;
         let overworld = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let (viewer, peer) = join_test_player(&server, &overworld, "OverworldViewer")?;
         viewer
@@ -760,8 +923,9 @@ mod view_tests {
         );
         // A deadlock on the synchronous delivery path must time out the test.
         let (sent, delivered) = tokio::sync::oneshot::channel();
+        let delivery_server = Arc::clone(&server);
         let _delivery_thread = std::thread::spawn(move || {
-            server.broadcast_chat_message(
+            delivery_server.broadcast_chat_message(
                 &message,
                 Player::is_text_filtering_enabled,
                 Some(&sender),
@@ -812,7 +976,7 @@ mod view_tests {
     async fn concurrent_chat_uses_consecutive_recipient_packet_indices() -> TestResult<()> {
         const SENDERS: usize = 4;
         const MESSAGES_PER_SENDER: i32 = 8;
-        let (_directory, _server, _world, viewer, peer) = java_player_with_peer().await?;
+        let (_server, _world, viewer, peer) = java_player_with_peer()?;
         let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
         let barrier = Arc::new(std::sync::Barrier::new(SENDERS));
         let mut deliveries = Vec::new();
@@ -875,7 +1039,7 @@ mod view_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn confirmation_applies_the_clients_relative_view() -> TestResult<()> {
-        let (_directory, _server, _world, player, _peer) = java_player_with_peer().await?;
+        let (_server, _world, player, _peer) = java_player_with_peer()?;
         let target = Vector3::new(5.5, 64.0, 0.5);
         let client = player.client.java().ok_or("not a Java client")?;
         let id = player.start_teleport(target);
@@ -894,7 +1058,7 @@ mod view_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_teleport_moves_the_view_once_confirmed_without_a_client_move() -> TestResult<()> {
-        let (_directory, _server, world, player) = java_player().await?;
+        let (_server, world, player) = java_player()?;
         player.get_entity().set_pos(Vector3::new(0.5, 100.0, 0.5));
         chunker::update_position(&player);
         assert_eq!(player.watched_section.load().center, Vector2::new(0, 0));
@@ -915,9 +1079,33 @@ mod view_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_teleport_from_the_respawn_handler_keeps_its_destination() -> TestResult<()> {
+        use crate::plugin::player::TeleportCause;
+
+        let (server, _, player, peer) = java_player_in(&Dimension::THE_END)?;
+        let overworld = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let target = Vector3::new(8.5, 100.0, 8.5);
+        listen(&server, move |event: &mut PacketSentEvent| {
+            if event.packet_id == CRespawn::to_id(CURRENT_MC_VERSION) {
+                event
+                    .player
+                    .request_teleport_to(target, None, None, TeleportCause::Plugin);
+            }
+        });
+
+        player
+            .teleport_world(overworld, Vector3::new(0.5, 100.0, 0.5), None, None)
+            .await;
+        assert_eq!(player.get_entity().pos.load(), target);
+        let teleports = received_teleports(&player, peer).await?;
+        assert_eq!(teleports.last().ok_or("no position packet")?.1, target);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_teleport_overtaken_by_a_newer_one_leaves_the_client_at_the_newer_one()
     -> TestResult<()> {
-        let (_directory, _server, _world, player, peer) = java_player_with_peer().await?;
+        let (_server, _world, player, peer) = java_player_with_peer()?;
         let older = Vector3::new(10.5, 100.0, 10.5);
         let newer = Vector3::new(20.5, 100.0, 20.5);
 

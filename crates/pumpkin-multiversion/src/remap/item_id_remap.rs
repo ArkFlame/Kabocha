@@ -38969,6 +38969,7 @@ const ITEM_ID_REMAP_V_26_2_TO_V_26_3: &[u16] = &[
 ];
 #[must_use]
 pub fn remap_item_id_for_version(item_id: u16, version: JavaMinecraftVersion) -> u16 {
+    let item_id = super::to_26_3(super::generated_26_3::ITEM_TO_26_3, item_id, version);
     match version {
         pumpkin_util::version::JavaMinecraftVersion::V_1_7_2
         | pumpkin_util::version::JavaMinecraftVersion::V_1_7_6 => ITEM_ID_REMAP_V_26_3_TO_V_1_7_6
@@ -39118,7 +39119,7 @@ pub fn remap_item_id_for_version(item_id: u16, version: JavaMinecraftVersion) ->
     }
 }
 #[must_use]
-pub fn remap_item_id_from_version(item_id: u16, version: JavaMinecraftVersion) -> u16 {
+fn item_id_to_26_3(item_id: u16, version: JavaMinecraftVersion) -> u16 {
     match version {
         pumpkin_util::version::JavaMinecraftVersion::V_1_7_2
         | pumpkin_util::version::JavaMinecraftVersion::V_1_7_6 => ITEM_ID_REMAP_V_1_7_6_TO_V_26_3
@@ -39266,4 +39267,13 @@ pub fn remap_item_id_from_version(item_id: u16, version: JavaMinecraftVersion) -
             .unwrap_or(item_id),
         _ => item_id,
     }
+}
+
+#[must_use]
+pub fn remap_item_id_from_version(item_id: u16, version: JavaMinecraftVersion) -> u16 {
+    super::to_26_3(
+        super::generated_26_3::ITEM_FROM_26_3,
+        item_id_to_26_3(item_id, version),
+        version,
+    )
 }

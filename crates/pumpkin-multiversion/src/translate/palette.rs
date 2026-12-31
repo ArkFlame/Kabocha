@@ -164,6 +164,30 @@ pub fn decode(read: &mut &[u8], entries: usize, max_indirect_bits: u8) -> Option
     Some(out)
 }
 
+/// 26.4 sends a biome per block; older clients store one per 4x4x4 cell. Returns those 64
+/// cells, sampled at their centres, as a current-format container.
+pub fn downsample_biomes(read: &mut &[u8]) -> Option<Vec<u8>> {
+    let blocks = decode(read, 4096, 3)?;
+    let mut cells = [0u8; 64];
+    for (index, cell) in cells.iter_mut().enumerate() {
+        let (x, y, z) = (index % 4, index / 16, index / 4 % 4);
+        *cell =
+            u8::try_from(*blocks.get((y * 4 + 2) * 256 + (z * 4 + 2) * 16 + x * 4 + 2)?).ok()?;
+    }
+    let mut out = Vec::new();
+    if cells.iter().all(|&cell| cell == cells[0]) {
+        out.write_u8(0).ok()?;
+        out.write_var_int(&VarInt(cells[0].into())).ok()?;
+        return Some(out);
+    }
+    // Direct at 8 bits, which holds every biome id.
+    out.write_u8(8).ok()?;
+    for &long in cells.as_chunks::<8>().0 {
+        out.write_i64_be(i64::from_le_bytes(long)).ok()?;
+    }
+    Some(out)
+}
+
 fn read_palette(read: &mut &[u8]) -> Option<Vec<u32>> {
     let len = read.get_var_int().ok()?.0;
     let mut palette = Vec::with_capacity(len.max(0) as usize);
@@ -198,6 +222,25 @@ pub(crate) fn repack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_block_biomes_become_cell_centres() {
+        // Indirect, one bit: biome 38, and 22 at the centre of cell 1 (x 6, y 2, z 2).
+        let mut current = vec![1, 2, 38, 22];
+        let mut longs = [0u64; 64];
+        let index = 2 * 256 + 2 * 16 + 6;
+        longs[index / 64] |= 1 << (index % 64);
+        for long in longs {
+            current.extend_from_slice(&long.to_be_bytes());
+        }
+
+        let mut read = current.as_slice();
+        let cells = downsample_biomes(&mut read).unwrap();
+        assert!(read.is_empty());
+        let cells = decode(&mut cells.as_slice(), 64, 3).unwrap();
+        assert_eq!(cells[..3], [38, 22, 38]);
+        assert_eq!(cells.len(), 64);
+    }
 
     #[test]
     fn repack_widens_and_maps() {

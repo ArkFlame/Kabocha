@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use pumpkin_data::block_properties::BLOCK_ENTITY_TYPES;
 use pumpkin_nbt::{Nbt, compound::NbtCompound, tag::NbtTag};
 use pumpkin_protocol::{
     VarInt,
@@ -46,8 +47,9 @@ pub fn chunk_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -> 
         return legacy_chunk_from_current(payload, format, version);
     }
     let mut out = Vec::with_capacity(payload.len());
-    out.write_i32_be(payload.get_i32_be().ok()?).ok()?;
-    out.write_i32_be(payload.get_i32_be().ok()?).ok()?;
+    let chunk = (payload.get_i32_be().ok()?, payload.get_i32_be().ok()?);
+    out.write_i32_be(chunk.0).ok()?;
+    out.write_i32_be(chunk.1).ok()?;
 
     heightmaps(&mut payload, format, version, &mut out)?;
 
@@ -58,7 +60,7 @@ pub fn chunk_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -> 
     out.write_var_int(&VarInt(sections.len() as i32)).ok()?;
     out.extend_from_slice(&sections);
 
-    block_entities(&mut payload, version, &mut out)?;
+    block_entities(&mut payload, chunk, version, &mut out)?;
     write_light_data(payload, version, &mut out)?;
     Some(out)
 }
@@ -107,7 +109,7 @@ fn count_sections(read: &mut &[u8]) -> Option<usize> {
         let _ = read.get_i16_be().ok()?;
         let _ = read.get_i16_be().ok()?;
         let _ = palette::unpack(read, 4096, 8, |id| id)?;
-        let _ = palette::unpack(read, 64, 3, |id| id)?;
+        let _ = palette::unpack(read, 4096, 3, |id| id)?;
         n += 1;
     }
     Some(n)
@@ -131,7 +133,8 @@ fn decode_sections(mut data: &[u8], version: JavaMinecraftVersion) -> Option<Vec
         let block_count = data.get_i16_be().ok()?;
         let _fluid_count = data.get_i16_be().ok()?;
         let states = palette::unpack(&mut data, 4096, 8, |id| block::remap_state(id, version))?;
-        let biomes = palette::unpack(&mut data, 64, 3, |id| biome_remap.get(id))?;
+        let cells = palette::downsample_biomes(&mut data)?;
+        let biomes = palette::unpack(&mut cells.as_slice(), 64, 3, |id| biome_remap.get(id))?;
         out.push(DecodedSection {
             block_count,
             states,
@@ -494,7 +497,7 @@ fn encode_v1_9(
     if version >= JavaMinecraftVersion::V_1_9_3 {
         if (JavaMinecraftVersion::V_1_13..JavaMinecraftVersion::V_1_18).contains(&version) {
             let mut read = entity_data;
-            block_entities(&mut read, version, &mut out)?;
+            block_entities(&mut read, (chunk_x, chunk_z), version, &mut out)?;
         } else {
             out.write_var_int(&VarInt(0)).ok()?;
         }
@@ -633,7 +636,9 @@ fn sections(
             out.write_i16_be(fluid_count).ok()?;
         }
         let block_longs = palette::translate(&mut data, &mut out, &blocks, palette_format)?;
-        let biome_longs = palette::translate(&mut data, &mut out, &biomes, palette_format)?;
+        let cells = palette::downsample_biomes(&mut data)?;
+        let biome_longs =
+            palette::translate(&mut cells.as_slice(), &mut out, &biomes, palette_format)?;
         storage_len_bytes +=
             VarInt(block_longs as i32).written_size() + VarInt(biome_longs as i32).written_size();
     }
@@ -643,21 +648,59 @@ fn sections(
     Some(out)
 }
 
-/// Packed xz, y, type, NBT.
+/// A named NBT tag header: type byte, name length, name.
+fn write_tag_name(out: &mut Vec<u8>, tag_type: u8, name: &str) {
+    out.push(tag_type);
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name.as_bytes());
+}
+
+fn write_int_tag(out: &mut Vec<u8>, name: &str, value: i32) {
+    write_tag_name(out, 3, name);
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn write_string_tag(out: &mut Vec<u8>, name: &str, value: &str) {
+    write_tag_name(out, 8, name);
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+/// Packed xz, y, type, NBT from 1.18; before that one compound per block entity, which
+/// carries its own id and position.
 fn block_entities(
     read: &mut &[u8],
+    (chunk_x, chunk_z): (i32, i32),
     version: JavaMinecraftVersion,
     out: &mut Vec<u8>,
 ) -> Option<()> {
     let count = read.get_var_int().ok()?;
     out.write_var_int(&count).ok()?;
     for _ in 0..count.0 {
-        out.write_u8(read.get_u8().ok()?).ok()?;
-        out.write_i16_be(read.get_i16_be().ok()?).ok()?;
+        let packed_xz = read.get_u8().ok()?;
+        let y = read.get_i16_be().ok()?;
         let kind = read.get_var_int().ok()?.0 as u32;
-        out.write_var_int(&VarInt(block::remap_block_entity_type(kind, version) as i32))
-            .ok()?;
-        write_network_nbt(split_network_nbt(read)?, version, out);
+        let nbt = split_network_nbt(read)?;
+        if version >= JavaMinecraftVersion::V_1_18 {
+            out.write_u8(packed_xz).ok()?;
+            out.write_i16_be(y).ok()?;
+            out.write_var_int(&VarInt(block::remap_block_entity_type(kind, version) as i32))
+                .ok()?;
+            write_network_nbt(nbt, version, out);
+            continue;
+        }
+        // Unnamed root compound, then the fields the client looks the entity up by.
+        out.extend_from_slice(&[10, 0, 0]);
+        let name = BLOCK_ENTITY_TYPES.get(usize::try_from(kind).ok()?)?;
+        write_string_tag(out, "id", &format!("minecraft:{name}"));
+        write_int_tag(out, "x", chunk_x * 16 + i32::from(packed_xz >> 4));
+        write_int_tag(out, "y", i32::from(y));
+        write_int_tag(out, "z", chunk_z * 16 + i32::from(packed_xz & 15));
+        // The entity's own entries follow, ending the compound.
+        match nbt.split_first()? {
+            (10, entries) => out.extend_from_slice(entries),
+            _ => out.push(0),
+        }
     }
     Some(())
 }
@@ -676,7 +719,7 @@ mod tests {
     /// A chunk with a single-valued and an indirect section, one block entity and light.
     fn chunk(ids: &Ids) -> Vec<u8> {
         let mut data = Vec::new();
-        for (blocks, biomes) in [(vec![1], vec![0]), (vec![1, 2000, 29000], vec![0, 66])] {
+        for (blocks, biomes) in [(vec![1], vec![0]), (vec![1, 2000, 29000], vec![66])] {
             data.write_i16_be(4096).unwrap();
             if ids.fluid_count {
                 data.write_i16_be(0).unwrap();
@@ -746,5 +789,25 @@ mod tests {
         assert_eq!(chunk_from_current(&payload, version).unwrap(), expected);
         // 66 is the last 26.3 biome; 1.21.11 lacks it
         assert_ne!(biomes.get(66), 66);
+    }
+
+    #[test]
+    fn block_entities_before_1_18_are_self_describing_compounds() {
+        // One jukebox (type 4) at local x 1, z 2, y 64, with an empty compound.
+        let current = [1, 0x12, 0, 64, 4, 10, 0];
+        let mut out = Vec::new();
+        block_entities(
+            &mut current.as_slice(),
+            (1, -1),
+            JavaMinecraftVersion::V_1_16_4,
+            &mut out,
+        )
+        .unwrap();
+        let expected = b"\x01\x0a\x00\x00\
+            \x08\x00\x02id\x00\x11minecraft:jukebox\
+            \x03\x00\x01x\x00\x00\x00\x11\
+            \x03\x00\x01y\x00\x00\x00\x40\
+            \x03\x00\x01z\xff\xff\xff\xf2\x00";
+        assert_eq!(out, expected);
     }
 }

@@ -100,7 +100,6 @@ mod tests {
     use pumpkin_data::packet::CURRENT_MC_VERSION;
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn current_version_maps_to_itself() {
         let id = serverbound::play::CHAT.current();
         assert_eq!(

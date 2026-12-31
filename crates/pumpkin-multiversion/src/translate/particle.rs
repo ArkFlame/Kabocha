@@ -212,9 +212,8 @@ pub fn level_particles_from_current(
 ) -> Option<Vec<u8>> {
     let mut particle = Vec::new();
     write_particle(&mut payload, version, &mut particle)?;
-    // Upstream's writer puts `important` before `force_spawn`.
-    let important = payload.get_bool().ok()?;
     let force_spawn = payload.get_bool().ok()?;
+    let important = payload.get_bool().ok()?;
     let position = Vector3::new(
         payload.get_f64_be().ok()?,
         payload.get_f64_be().ok()?,
@@ -437,7 +436,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn level_particles_use_the_26_2_layout() {
         let flame = VarInt(i32::from(Particle::Flame.to_id()));
         let packet = |id| {

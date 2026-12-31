@@ -393,6 +393,15 @@ pub fn plugin_event(name: &str, event: &'static str) -> Option<AsyncSpan> {
     })
 }
 
+/// A world tick that awaits region threads; `Span` is bound to one thread.
+#[must_use]
+pub fn async_world(id: uuid::Uuid, dimension: &'static str) -> Option<AsyncSpan> {
+    async_span(Phase::World).map(|mut span| {
+        span.detail = Some(Detail::World { id, dimension });
+        span
+    })
+}
+
 pub fn async_span(phase: Phase) -> Option<AsyncSpan> {
     let generation = COLLECTOR.generation();
     (generation != 0).then(|| AsyncSpan {

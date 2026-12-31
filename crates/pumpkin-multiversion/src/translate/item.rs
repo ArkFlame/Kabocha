@@ -71,11 +71,14 @@ pub fn write_item_for_version(
     }
     match format {
         ItemFormat::V1_7 | ItemFormat::V1_13 => {
-            write.write_i16_be(item_id as i16)?;
-            write.write_i8(stack.item_count as i8)?;
             if format == ItemFormat::V1_7 {
-                // damage / metadata
-                write.write_i16_be(0)?;
+                // Pre-flattening table values are `id << 4 | metadata`.
+                write.write_i16_be((item_id >> 4) as i16)?;
+                write.write_i8(stack.item_count as i8)?;
+                write.write_i16_be((item_id & 15) as i16)?;
+            } else {
+                write.write_i16_be(item_id as i16)?;
+                write.write_i8(stack.item_count as i8)?;
             }
             // TAG_End: no NBT
             write.write_u8(0)
@@ -228,6 +231,25 @@ mod tests {
     use pumpkin_data::item::Item;
 
     use super::*;
+
+    #[test]
+    fn pre_flattening_stacks_split_id_and_metadata() {
+        for (item, bytes) in [
+            // 264, three of them, metadata 0, no NBT
+            (&Item::DIAMOND, [1, 8, 3, 0, 0, 0]),
+            // Granite is stone (1) with metadata 1.
+            (&Item::GRANITE, [0, 1, 3, 0, 1, 0]),
+        ] {
+            let mut out = Vec::new();
+            write_item_for_version(
+                &ItemStack::new(3, item),
+                JavaMinecraftVersion::V_1_8,
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(out, bytes);
+        }
+    }
 
     fn var_ints(values: &[i32]) -> Vec<u8> {
         let mut out = Vec::new();

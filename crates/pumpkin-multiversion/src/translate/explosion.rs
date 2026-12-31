@@ -29,17 +29,17 @@ fn read_vec3(read: &mut &[u8]) -> Option<Vector3<f64>> {
     ))
 }
 
-/// EXPLODE: the client's particle and sound ids. Without the 26.3 play sound flag the sound
-/// becomes an empty one, as older clients always play it.
+/// EXPLODE: the client's particle and sound ids. An absent sound becomes an empty one, as
+/// older clients always play it.
 pub fn explode_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -> Option<Vec<u8>> {
     let center = read_vec3(&mut payload)?;
     let radius = payload.get_f32_be().ok()?;
     let block_count = payload.get_i32_be().ok()?;
-    let knockback = if payload.get_bool().ok()? {
-        Some(read_vec3(&mut payload)?)
-    } else {
-        None
-    };
+    // 26.4 moved the knockback to ADD_ENTITY_MOTION and made particle and sound optional.
+    let knockback = None;
+    if !payload.get_bool().ok()? {
+        return None;
+    }
     // Below 1.13 the explosion layout has no particle field: consume its options
     // without requiring a legacy translation instead of dropping the packet.
     let legacy_particle = version < JavaMinecraftVersion::V_1_13;
@@ -51,7 +51,14 @@ pub fn explode_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -
     } else {
         write_particle(&mut payload, version, &mut particle)?;
     }
-    let sound = read_sound(&mut payload, version)?;
+    let sound = if payload.get_bool().ok()? {
+        read_sound(&mut payload, version)?
+    } else {
+        IdOr::Value(SoundEvent {
+            sound_name: "intentionally_empty".into(),
+            range: None,
+        })
+    };
 
     let block_particle_count = payload.get_var_int().ok()?;
     let mut block_particles = Vec::new();
@@ -72,14 +79,6 @@ pub fn explode_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -
             .write_var_int(&payload.get_var_int().ok()?)
             .ok()?; // weight
     }
-    let sound = if payload.get_bool().ok()? {
-        sound
-    } else {
-        IdOr::Value(SoundEvent {
-            sound_name: "intentionally_empty".into(),
-            range: None,
-        })
-    };
 
     if ExplosionFormat::of(version) == ExplosionFormat::Core {
         let particle_id = (&mut particle.as_slice()).get_var_int().ok()?;
@@ -116,6 +115,10 @@ pub fn explode_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -
         })
         .ok()?;
     out.extend_from_slice(&block_particles);
+    // 26.3's play sound flag.
+    if version == JavaMinecraftVersion::V_26_3 {
+        out.write_bool(true).ok()?;
+    }
     Some(out)
 }
 
@@ -138,7 +141,7 @@ mod tests {
             center: Vector3::new(1.0, 2.0, 3.0),
             radius: 4.0,
             block_count: 0,
-            knockback: Some(Vector3::new(0.5, 0.25, 0.0)),
+            knockback: None,
             particle: VarInt(0),
             sound: IdOr::Id(0),
             block_particles_pool_size: VarInt(0),
@@ -156,7 +159,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn explode_drops_the_play_sound_flag() {
         let version = JavaMinecraftVersion::V_1_21_11;
         let particle = Particle::ExplosionEmitter.to_id();
@@ -164,7 +166,7 @@ mod tests {
             center: Vector3::new(1.0, 2.0, 3.0),
             radius: 4.0,
             block_count: 12,
-            knockback: Some(Vector3::new(0.5, 0.25, 0.0)),
+            knockback: None,
             particle: VarInt(i32::from(particle)),
             sound: IdOr::Id(sound),
             block_particles_pool_size: VarInt(0),

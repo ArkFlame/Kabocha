@@ -4,7 +4,7 @@
 use crate::legacy::{LegacyReadExt, LegacyWriteExt};
 use pumpkin_data::{
     block_properties::BLOCK_ENTITY_TYPES, data_component::DataComponent, entity::EntityType,
-    item::Item, item_stack::ItemStack,
+    item::Item, item_stack::ItemStack, screen::WindowType,
 };
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::{
@@ -17,7 +17,8 @@ use pumpkin_util::{translation::Locale, version::JavaMinecraftVersion};
 use crate::legacy::{slot_to_version, text::to_legacy_string};
 use crate::remap::{
     data_component_type_id_remap::remap_data_component_type_id_from_version,
-    item_id_remap::remap_item_id_from_version, menu_id_remap::remap_menu_id_for_version,
+    item_id_remap::{remap_item_id_for_version, remap_item_id_from_version},
+    menu_id_remap::remap_menu_id_for_version,
 };
 use crate::translate::{
     item::{CustomModelDataFormat, ItemFormat, NestedItemFormat, write_item_for_version},
@@ -103,8 +104,119 @@ enum ClientItem {
     Stack { id: u16, count: i32 },
 }
 
+/// Legacy `id`, metadata and item of the pairs a newer item also falls back to: the reversed
+/// send table would give the newer one, so cobblestone placed from creative became tuff.
+const PRE_FLATTENING_ORIGINALS: &[(u16, u16, &Item)] = &[
+    (4, 0, &Item::COBBLESTONE),
+    (13, 0, &Item::GRAVEL),
+    (31, 2, &Item::FERN),
+    (38, 4, &Item::RED_TULIP),
+    (39, 0, &Item::BROWN_MUSHROOM),
+    (41, 0, &Item::GOLD_BLOCK),
+    (42, 0, &Item::IRON_BLOCK),
+    (44, 1, &Item::SANDSTONE_SLAB),
+    (44, 3, &Item::COBBLESTONE_SLAB),
+    (44, 4, &Item::BRICK_SLAB),
+    (44, 6, &Item::NETHER_BRICK_SLAB),
+    (44, 7, &Item::QUARTZ_SLAB),
+    (45, 0, &Item::BRICKS),
+    (49, 0, &Item::OBSIDIAN),
+    (67, 0, &Item::COBBLESTONE_STAIRS),
+    (86, 0, &Item::CARVED_PUMPKIN),
+    (95, 15, &Item::BLACK_STAINED_GLASS),
+    (96, 0, &Item::OAK_TRAPDOOR),
+    (98, 3, &Item::CHISELED_STONE_BRICKS),
+    (106, 0, &Item::VINE),
+    (108, 0, &Item::BRICK_STAIRS),
+    (110, 0, &Item::MYCELIUM),
+    (112, 0, &Item::NETHER_BRICKS),
+    (114, 0, &Item::NETHER_BRICK_STAIRS),
+    (120, 0, &Item::END_PORTAL_FRAME),
+    (121, 0, &Item::END_STONE),
+    (126, 1, &Item::SPRUCE_SLAB),
+    (126, 4, &Item::ACACIA_SLAB),
+    (126, 5, &Item::DARK_OAK_SLAB),
+    (128, 0, &Item::SANDSTONE_STAIRS),
+    (134, 0, &Item::SPRUCE_STAIRS),
+    (139, 0, &Item::COBBLESTONE_WALL),
+    (156, 0, &Item::QUARTZ_STAIRS),
+    (163, 0, &Item::ACACIA_STAIRS),
+    (164, 0, &Item::DARK_OAK_STAIRS),
+    (171, 13, &Item::GREEN_CARPET),
+    (175, 1, &Item::LILAC),
+    (175, 2, &Item::TALL_GRASS),
+    (175, 3, &Item::LARGE_FERN),
+    (175, 5, &Item::PEONY),
+    (179, 0, &Item::RED_SANDSTONE),
+    (180, 0, &Item::RED_SANDSTONE_STAIRS),
+    (201, 0, &Item::PURPUR_BLOCK),
+    (202, 0, &Item::PURPUR_PILLAR),
+    (203, 0, &Item::PURPUR_STAIRS),
+    (205, 0, &Item::PURPUR_SLAB),
+    (206, 0, &Item::END_STONE_BRICKS),
+    (215, 0, &Item::RED_NETHER_BRICKS),
+    (24, 0, &Item::SANDSTONE),
+    (24, 1, &Item::CHISELED_SANDSTONE),
+    (242, 0, &Item::GRAY_GLAZED_TERRACOTTA),
+    (252, 15, &Item::BLACK_CONCRETE_POWDER),
+    (256, 0, &Item::IRON_SHOVEL),
+    (257, 0, &Item::IRON_PICKAXE),
+    (258, 0, &Item::IRON_AXE),
+    (267, 0, &Item::IRON_SWORD),
+    (292, 0, &Item::IRON_HOE),
+    (306, 0, &Item::IRON_HELMET),
+    (307, 0, &Item::IRON_CHESTPLATE),
+    (308, 0, &Item::IRON_LEGGINGS),
+    (309, 0, &Item::IRON_BOOTS),
+    (334, 0, &Item::LEATHER),
+    (336, 0, &Item::BRICK),
+    (344, 0, &Item::EGG),
+    (351, 10, &Item::LIME_DYE),
+    (390, 0, &Item::FLOWER_POT),
+    (397, 0, &Item::SKELETON_SKULL),
+    (397, 1, &Item::WITHER_SKELETON_SKULL),
+    (409, 0, &Item::PRISMARINE_SHARD),
+    (417, 0, &Item::IRON_HORSE_ARMOR),
+    (418, 0, &Item::GOLDEN_HORSE_ARMOR),
+    (435, 0, &Item::BEETROOT_SEEDS),
+    (2260, 0, &Item::MUSIC_DISC_FAR),
+];
+
+/// Current id of a 1.13+ client item id. The generated reverse table gives the lowest id that
+/// maps to it, which can be a newer fallback item (cobblestone read back as tuff).
+pub(crate) fn item_from_client(id: u16, version: JavaMinecraftVersion) -> u16 {
+    PRE_FLATTENING_ORIGINALS
+        .iter()
+        .find(|(_, _, item)| {
+            version >= JavaMinecraftVersion::V_1_13
+                && remap_item_id_for_version(item.id, version) == id
+        })
+        .map_or_else(
+            || remap_item_id_from_version(id, version),
+            |(_, _, item)| item.id,
+        )
+}
+
+/// Current id of a pre-1.13 `id` and metadata. Tool wear is not a variant.
+fn pre_flattening_to_current(id: u16, metadata: u16, version: JavaMinecraftVersion) -> Option<u16> {
+    let lookup = |metadata: u16| {
+        PRE_FLATTENING_ORIGINALS
+            .iter()
+            .find(|&&(legacy_id, legacy_metadata, _)| {
+                (legacy_id, legacy_metadata) == (id, metadata)
+            })
+            .map(|(_, _, item)| item.id)
+            .or_else(|| {
+                // The id table is keyed by `id << 4 | metadata`
+                let current = remap_item_id_from_version(id.checked_mul(16)? | metadata, version);
+                (current != 0).then_some(current)
+            })
+    };
+    lookup(metadata & 15).or_else(|| lookup(0))
+}
+
 /// `None` when unreadable: components before 1.21.5 carry no length.
-// TODO: NBT and components are dropped; pre-1.13 damage values are ignored.
+// TODO: NBT and components are dropped; pre-1.13 tool wear is ignored.
 fn read_legacy_item(read: &mut &[u8], version: JavaMinecraftVersion) -> Option<ClientItem> {
     let format = ItemFormat::of(version);
     let (id, count) = match format {
@@ -113,9 +225,12 @@ fn read_legacy_item(read: &mut &[u8], version: JavaMinecraftVersion) -> Option<C
                 return Some(ClientItem::Empty);
             };
             let count = read.get_i8().ok()?;
-            if format == ItemFormat::V1_7 {
-                read.get_i16_be().ok()?; // damage
-            }
+            let id = if format == ItemFormat::V1_7 {
+                let metadata = read.get_i16_be().ok()? as u16;
+                pre_flattening_to_current(id, metadata, version).unwrap_or(0)
+            } else {
+                item_from_client(id, version)
+            };
             skip_client_nbt(read, version)?;
             (id, i32::from(count))
         }
@@ -126,7 +241,7 @@ fn read_legacy_item(read: &mut &[u8], version: JavaMinecraftVersion) -> Option<C
             let id = u16::try_from(read.get_var_int().ok()?.0).ok()?;
             let count = read.get_i8().ok()?;
             skip_client_nbt(read, version)?;
-            (id, i32::from(count))
+            (item_from_client(id, version), i32::from(count))
         }
         ItemFormat::V1_20_5 => {
             let count = read.get_var_int().ok()?.0;
@@ -135,16 +250,13 @@ fn read_legacy_item(read: &mut &[u8], version: JavaMinecraftVersion) -> Option<C
             }
             let id = u16::try_from(read.get_var_int().ok()?.0).ok()?;
             patch_to_current(read, version, false, &mut Vec::new())?;
-            (id, count)
+            (item_from_client(id, version), count)
         }
     };
     if count <= 0 {
         return Some(ClientItem::Empty);
     }
-    Some(ClientItem::Stack {
-        id: remap_item_id_from_version(id, version),
-        count,
-    })
+    Some(ClientItem::Stack { id, count })
 }
 
 /// A legacy stack as 26.3's untrusted stack, without components.
@@ -398,30 +510,52 @@ fn read_item_cost(read: &mut &[u8]) -> Option<ItemStack> {
     Some(ItemStack::new(u8::try_from(count).unwrap_or(u8::MAX), item))
 }
 
-/// MERCHANT_OFFERS (TRADE_LIST) for 1.14-1.15: u8 count, legacy slot costs and outputs, no
-/// demand or restock flag before 1.15.
+/// MERCHANT_OFFERS since 1.14 (a plugin message before). Item costs have no components here.
 pub fn merchant_offers_from_current(
     mut payload: &[u8],
     version: JavaMinecraftVersion,
 ) -> Option<Vec<u8>> {
-    if version < JavaMinecraftVersion::V_1_14 || version >= JavaMinecraftVersion::V_1_19 {
+    if version < JavaMinecraftVersion::V_1_14 {
         return None;
     }
+    let item_costs = version >= JavaMinecraftVersion::V_1_20_5;
     let window_id = payload.get_var_int().ok()?;
-    let count = u8::try_from(payload.get_var_int().ok()?.0).ok()?;
+    let count = payload.get_var_int().ok()?;
     let mut out = Vec::new();
     out.write_var_int(&window_id).ok()?;
-    out.write_u8(count).ok()?;
-    for _ in 0..count {
-        let first = read_item_cost(&mut payload)?;
-        write_item_for_version(&first, version, &mut out).ok()?;
-        let output = read_item(&mut payload)?;
-        write_item_for_version(&output, version, &mut out).ok()?;
-        let has_second = payload.get_bool().ok()?;
-        out.write_bool(has_second).ok()?;
-        if has_second {
-            let second = read_item_cost(&mut payload)?;
-            write_item_for_version(&second, version, &mut out).ok()?;
+    if version >= JavaMinecraftVersion::V_1_19 {
+        out.write_var_int(&count).ok()?;
+    } else {
+        out.write_u8(u8::try_from(count.0).ok()?).ok()?;
+    }
+    let write_cost = |stack: &ItemStack, out: &mut Vec<u8>| -> Option<()> {
+        if !item_costs {
+            return write_item_for_version(stack, version, out).ok();
+        }
+        let id = remap_item_id_for_version(stack.item.id, version);
+        out.write_var_int(&VarInt(i32::from(id))).ok()?;
+        out.write_var_int(&VarInt(i32::from(stack.item_count)))
+            .ok()?;
+        out.write_var_int(&VarInt(0)).ok()
+    };
+    for _ in 0..count.0 {
+        write_cost(&read_item_cost(&mut payload)?, &mut out)?;
+        write_item_for_version(&read_item(&mut payload)?, version, &mut out).ok()?;
+        let second = if payload.get_bool().ok()? {
+            Some(read_item_cost(&mut payload)?)
+        } else {
+            None
+        };
+        // From 1.19 to 1.20.4 the second input is a plain slot, empty when absent
+        if item_costs || version < JavaMinecraftVersion::V_1_19 {
+            out.write_bool(second.is_some()).ok()?;
+            if let Some(second) = &second {
+                write_cost(second, &mut out)?;
+            }
+        } else if let Some(second) = &second {
+            write_cost(second, &mut out)?;
+        } else {
+            write_item_for_version(&ItemStack::new(0, &Item::AIR), version, &mut out).ok()?;
         }
         out.write_bool(payload.get_bool().ok()?).ok()?;
         for _ in 0..4 {
@@ -442,67 +576,99 @@ pub fn merchant_offers_from_current(
     Some(out)
 }
 
-fn legacy_menu_name(id: u8) -> &'static str {
-    match id {
-        1 => "EntityHorse",
-        2 => "minecraft:anvil",
-        3 => "minecraft:beacon",
-        4 => "minecraft:brewing_stand",
-        5 => "minecraft:chest",
-        6 => "minecraft:container",
-        7 => "minecraft:crafting_table",
-        8 => "minecraft:dispenser",
-        9 => "minecraft:dropper",
-        10 => "minecraft:enchanting_table",
-        11 => "minecraft:furnace",
-        12 => "minecraft:hopper",
-        13 => "minecraft:villager",
-        _ => "minecraft:chest",
-    }
+/// The type name, 1.7 type number and slot count of a menu before 1.14. `None` for menus those
+/// clients do not have.
+const fn legacy_menu(menu: WindowType) -> Option<(&'static str, u8, u8)> {
+    use WindowType as W;
+
+    Some(match menu {
+        W::Generic9x1 => ("minecraft:chest", 0, 9),
+        W::Generic9x2 => ("minecraft:chest", 0, 18),
+        W::Generic9x3 => ("minecraft:chest", 0, 27),
+        W::Generic9x4 => ("minecraft:chest", 0, 36),
+        W::Generic9x5 => ("minecraft:chest", 0, 45),
+        W::Generic9x6 => ("minecraft:chest", 0, 54),
+        W::ShulkerBox => ("minecraft:shulker_box", 0, 27),
+        W::Generic3x3 => ("minecraft:dispenser", 3, 9),
+        W::Crafting => ("minecraft:crafting_table", 1, 0),
+        W::Furnace | W::BlastFurnace | W::Smoker => ("minecraft:furnace", 2, 3),
+        W::Enchantment => ("minecraft:enchanting_table", 4, 0),
+        W::BrewingStand => ("minecraft:brewing_stand", 5, 5),
+        W::Merchant => ("minecraft:villager", 6, 3),
+        W::Beacon => ("minecraft:beacon", 7, 1),
+        W::Anvil => ("minecraft:anvil", 8, 0),
+        W::Hopper => ("minecraft:hopper", 9, 5),
+        _ => return None,
+    })
 }
 
-fn legacy_menu_slots(id: u8) -> u8 {
-    match id {
-        1 => 17,
-        3 | 8 | 9 | 10 | 11 | 13 => 3,
-        4 | 12 => 5,
-        2 => 3,
-        7 => 9,
-        _ => 27,
-    }
-}
-
-/// OPEN_SCREEN (OPEN_WINDOW) for 1.7.x/1.8: u8 window id, inventory type (u8 on 1.7, string
-/// on 1.8), plain title, u8 slot count, a use-title flag on 1.7, and no entity id because the
-/// current packet does not carry one.
+/// OPEN_SCREEN. Since 1.14 a menu registry id. Before: u8 window id, the type (a number on 1.7,
+/// a string since 1.8), title, u8 slot count, and on 1.7 a use-title flag.
 pub fn open_screen_from_current(
     mut payload: &[u8],
     version: JavaMinecraftVersion,
 ) -> Option<Vec<u8>> {
-    if version >= JavaMinecraftVersion::V_1_9 {
-        return None;
-    }
-    let window_id = payload.get_var_int().ok()?.0;
+    let window_id = payload.get_var_int().ok()?;
     let menu_id = u8::try_from(payload.get_var_int().ok()?.0).ok()?;
     let title = payload
-        .get_component_borrowed(&pumpkin_data::packet::CURRENT_MC_VERSION)
+        .get_component(&pumpkin_data::packet::CURRENT_MC_VERSION)
         .ok()?;
-    let legacy_id = remap_menu_id_for_version(menu_id, version);
     let mut out = Vec::new();
-    out.write_u8(u8::try_from(window_id).ok()?).ok()?;
-    if version >= JavaMinecraftVersion::V_1_8 {
-        out.write_string(legacy_menu_name(legacy_id)).ok()?;
-    } else {
-        out.write_u8(legacy_id).ok()?;
+    if version >= JavaMinecraftVersion::V_1_14 {
+        out.write_var_int(&window_id).ok()?;
+        let menu_id = remap_menu_id_for_version(menu_id, version);
+        out.write_var_int(&VarInt(i32::from(menu_id))).ok()?;
+        out.write_component(&title, &version).ok()?;
+        return Some(out);
     }
-    out.write_string(&to_legacy_string(&title, &version, Locale::EnUs))
-        .ok()?;
-    out.write_u8(legacy_menu_slots(legacy_id)).ok()?;
-    if version < JavaMinecraftVersion::V_1_8 {
+    let (name, number, slots) = legacy_menu(*MENUS.get(usize::from(menu_id))?)?;
+    out.write_u8(u8::try_from(window_id.0).ok()?).ok()?;
+    if version >= JavaMinecraftVersion::V_1_8 {
+        out.write_string(name).ok()?;
+        out.write_component(&title, &version).ok()?;
+        out.write_u8(slots).ok()?;
+    } else {
+        out.write_u8(number).ok()?;
+        out.write_string(&to_legacy_string(&title, &version, Locale::EnUs))
+            .ok()?;
+        out.write_u8(slots).ok()?;
         out.write_bool(true).ok()?;
     }
     Some(out)
 }
+
+/// `WindowType` by id.
+const MENUS: [WindowType; 26] = {
+    use WindowType as W;
+    [
+        W::Generic9x1,
+        W::Generic9x2,
+        W::Generic9x3,
+        W::Generic9x4,
+        W::Generic9x5,
+        W::Generic9x6,
+        W::Generic3x3,
+        W::Crafter3x3,
+        W::Jukebox,
+        W::Anvil,
+        W::Beacon,
+        W::BlastFurnace,
+        W::BrewingStand,
+        W::Crafting,
+        W::Enchantment,
+        W::Furnace,
+        W::Grindstone,
+        W::Hopper,
+        W::Lectern,
+        W::Loom,
+        W::Merchant,
+        W::ShulkerBox,
+        W::Smithing,
+        W::Smoker,
+        W::CartographyTable,
+        W::Stonecutter,
+    ]
+};
 
 /// 26.3 component id of a client one, `None` when 26.3 has no such component.
 fn component_id_to_current(
@@ -520,7 +686,7 @@ fn write_item_id_to_current(
     out: &mut Vec<u8>,
 ) -> Option<()> {
     let id = read.get_var_int().ok()?.0;
-    let id = remap_item_id_from_version(u16::try_from(id).ok()?, version);
+    let id = item_from_client(u16::try_from(id).ok()?, version);
     out.write_var_int(&VarInt(i32::from(id))).ok()
 }
 
@@ -1003,7 +1169,6 @@ mod tests {
     const V1_21_11: JavaMinecraftVersion = JavaMinecraftVersion::V_1_21_11;
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn slot_item_gets_the_client_id() {
         let stack = ItemStackSerializer::from(ItemStack::new(3, &Item::DIRT));
         let mut current = Vec::new();
@@ -1026,7 +1191,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn creative_slot_gets_the_current_id() {
         let mut client = Vec::new();
         client.write_i16_be(36).unwrap();
@@ -1041,7 +1205,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn creative_bundle_items_become_templates() {
         use crate::remap::data_component_type_id_remap::remap_data_component_type_id_for_version;
         let client_component = |id: DataComponent| {
@@ -1116,7 +1279,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "translator is disabled until legacy tables are regenerated for 26.4.1"]
     fn creative_slot_reads_unsized_components() {
         let version = JavaMinecraftVersion::V_1_21_4;
         let dirt = remap_item_id_for_version(Item::DIRT.id, version);
@@ -1139,7 +1301,7 @@ mod tests {
         // Stored enchantments hidden from the tooltip, hide tooltip
         assert_eq!(
             creative(&[2, 0, 33, 1, 0, 3, 0, 16]),
-            expected(&[2, 0, 45, 3, 1, 0, 3, 18, 3, 1, 1, 45])
+            expected(&[2, 0, 46, 3, 1, 0, 3, 18, 3, 1, 1, 46])
         );
         // Attribute modifiers are not converted yet
         assert_eq!(creative(&[1, 0, 13, 0, 1]), None);
@@ -1187,5 +1349,100 @@ mod tests {
         expected.write_var_int(&VarInt(-1)).unwrap();
         expected.extend_from_slice(&[0, 36, 0, 0, 0, 0]);
         assert_eq!(container_click_to_current(&client, version), Some(expected));
+    }
+
+    #[test]
+    fn pre_flattening_originals_round_trip() {
+        const V1_12: JavaMinecraftVersion = JavaMinecraftVersion::V_1_12_2;
+        let wrong: Vec<_> = PRE_FLATTENING_ORIGINALS
+            .iter()
+            .filter(|(id, metadata, item)| {
+                remap_item_id_for_version(item.id, V1_12) != id << 4 | metadata
+            })
+            .map(|(id, metadata, item)| (id, metadata, item.registry_key))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn legacy_creative_slot_reads_id_and_metadata() {
+        for (id, metadata, item) in [
+            (4_i16, 0_i16, &Item::COBBLESTONE),
+            (1, 1, &Item::GRANITE),
+            (35, 14, &Item::RED_WOOL),
+            // Tool wear is not a variant
+            (276, 5, &Item::DIAMOND_SWORD),
+        ] {
+            let mut payload = vec![0, 36];
+            payload.extend(id.to_be_bytes());
+            payload.push(1);
+            payload.extend(metadata.to_be_bytes());
+            payload.push(0);
+            let mut expected = vec![0, 36, 1];
+            expected.write_var_int(&VarInt(i32::from(item.id))).unwrap();
+            expected.extend([0, 0]);
+            assert_eq!(
+                creative_slot_to_current(&payload, JavaMinecraftVersion::V_1_12_2),
+                Some(expected),
+                "{id}:{metadata}"
+            );
+        }
+    }
+
+    #[test]
+    fn flattened_client_ids_read_back_as_the_original_item() {
+        for version in [
+            JavaMinecraftVersion::V_1_13_2,
+            JavaMinecraftVersion::V_1_16_4,
+            JavaMinecraftVersion::V_1_21_11,
+        ] {
+            for item in [&Item::COBBLESTONE, &Item::BRICKS, &Item::SANDSTONE] {
+                let client = remap_item_id_for_version(item.id, version);
+                assert_eq!(item_from_client(client, version), item.id, "{version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn merchant_offers_carry_client_item_ids() {
+        const V26_3: JavaMinecraftVersion = JavaMinecraftVersion::V_26_3;
+        let offers = |emerald: u16, book: u16| {
+            let mut out = vec![1, 1];
+            out.write_var_int(&VarInt(i32::from(emerald))).unwrap();
+            out.extend([12, 0]);
+            // Count, id, empty patch; no second input
+            out.push(1);
+            out.write_var_int(&VarInt(i32::from(book))).unwrap();
+            out.extend([0, 0, 0]);
+            out.push(0);
+            for value in [0_i32, 12, 1, 0] {
+                out.extend(value.to_be_bytes());
+            }
+            out.extend(0.05_f32.to_be_bytes());
+            out.extend(0_i32.to_be_bytes());
+            out.extend([1, 0, 1, 1]);
+            out
+        };
+        let client = |item: &Item| remap_item_id_for_version(item.id, V26_3);
+        assert_ne!(client(&Item::EMERALD), Item::EMERALD.id);
+        assert_eq!(
+            merchant_offers_from_current(&offers(Item::EMERALD.id, Item::BOOK.id), V26_3),
+            Some(offers(client(&Item::EMERALD), client(&Item::BOOK)))
+        );
+    }
+
+    #[test]
+    fn open_screen_before_1_14_names_the_menu() {
+        let mut payload = vec![3, 5];
+        payload
+            .write_component(
+                &pumpkin_util::text::TextComponent::text("Chest"),
+                &pumpkin_data::packet::CURRENT_MC_VERSION,
+            )
+            .unwrap();
+        let out = open_screen_from_current(&payload, JavaMinecraftVersion::V_1_12_2).unwrap();
+        // Window 3, a double chest with 54 slots.
+        assert!(out.starts_with(b"\x03\x0fminecraft:chest"), "{out:?}");
+        assert_eq!(out.last(), Some(&54));
     }
 }

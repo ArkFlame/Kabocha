@@ -63,6 +63,7 @@ pub mod player_spawn;
 pub mod plugin_message;
 pub mod recipe;
 pub mod registry;
+pub mod registry_ids;
 pub mod resource_pack;
 pub mod serverbound;
 pub mod sound;
@@ -119,6 +120,6 @@ mod tests {
         // Eras may start mid-release: 1.19.4 already uses the 1.20 datapack
         assert_eq!(DatapackVersion::of(V::V_1_19_3), DatapackVersion::V1_19);
         assert_eq!(DatapackVersion::of(V::V_1_19_4), DatapackVersion::V1_20);
-        assert_eq!(DatapackVersion::of(V::Unknown), DatapackVersion::V26_3);
+        assert_eq!(DatapackVersion::of(V::Unknown), DatapackVersion::V26_4);
     }
 }

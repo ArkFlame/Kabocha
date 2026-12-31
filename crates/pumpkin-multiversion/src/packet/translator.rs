@@ -1,6 +1,5 @@
 use super::JavaConnectionState;
-use pumpkin_data::packet::CURRENT_MC_VERSION;
-use pumpkin_protocol::java::client::login::CEncryptionRequest;
+use pumpkin_data::packet::LOWEST_SUPPORTED_MC_VERSION;
 use pumpkin_util::version::JavaMinecraftVersion;
 
 use crate::legacy::ids;
@@ -8,8 +7,8 @@ use crate::remap;
 use crate::translate::{
     advancement, animation, attribute, block, chat, chunk, commands, entity, entity_data,
     explosion, game_event, inventory, light, login, movement, particle, player_info, player_spawn,
-    plugin_message, recipe, reencode_current, registry, resource_pack, serverbound, sound, tags,
-    team, time,
+    plugin_message, recipe, registry, registry_ids, resource_pack, serverbound, sound, tags, team,
+    time,
 };
 
 type PayloadTranslator = fn(&[u8], JavaMinecraftVersion) -> Option<Vec<u8>>;
@@ -54,7 +53,7 @@ impl PacketTranslator {
         packet_id: i32,
         version: JavaMinecraftVersion,
     ) -> Option<i32> {
-        if version == CURRENT_MC_VERSION {
+        if version >= LOWEST_SUPPORTED_MC_VERSION {
             return Some(packet_id);
         }
         serverbound_id(JavaConnectionState::Play, packet_id, version)
@@ -66,7 +65,7 @@ impl PacketTranslator {
         current_id: i32,
         version: JavaMinecraftVersion,
     ) -> Option<i32> {
-        if version == CURRENT_MC_VERSION {
+        if version >= LOWEST_SUPPORTED_MC_VERSION {
             return Some(current_id);
         }
         clientbound_id(JavaConnectionState::Play, current_id, version)
@@ -93,7 +92,7 @@ impl PacketTranslator {
     /// Translates an incoming item ID from the client's version to 26.3.
     #[must_use]
     pub fn translate_item_id_to_server(item_id: u16, version: JavaMinecraftVersion) -> u16 {
-        remap::item_id_remap::remap_item_id_from_version(item_id, version)
+        crate::translate::inventory::item_from_client(item_id, version)
     }
 
     /// Translates an entity type ID from 26.3 to the client's version.
@@ -143,7 +142,7 @@ impl PacketTranslator {
         version: JavaMinecraftVersion,
         rotation: impl FnOnce() -> (f32, f32),
     ) -> Option<(i32, Vec<u8>)> {
-        if version == CURRENT_MC_VERSION {
+        if version >= LOWEST_SUPPORTED_MC_VERSION {
             return None;
         }
 
@@ -184,7 +183,7 @@ impl PacketTranslator {
         raw_payload: &[u8],
         version: JavaMinecraftVersion,
     ) -> Option<(i32, Vec<u8>)> {
-        if version == CURRENT_MC_VERSION {
+        if version >= LOWEST_SUPPORTED_MC_VERSION {
             return None;
         }
         let new_id = serverbound_id(state, packet_id, version)?;
@@ -224,7 +223,7 @@ impl PacketTranslator {
             JavaConnectionState::Login
                 if current_id == ids::clientbound::login::HELLO.current() =>
             {
-                reencode_current::<CEncryptionRequest>(raw_payload, version)
+                login::encryption_request_from_core(raw_payload, version)
             }
             JavaConnectionState::Login
                 if current_id == ids::clientbound::login::LOGIN_FINISHED.current() =>
@@ -263,7 +262,7 @@ impl PacketTranslator {
         current_id: i32,
         version: JavaMinecraftVersion,
     ) -> Option<i32> {
-        if version == CURRENT_MC_VERSION {
+        if version >= LOWEST_SUPPORTED_MC_VERSION {
             return Some(current_id);
         }
         clientbound_id(state, current_id, version)
@@ -279,7 +278,7 @@ impl PacketTranslator {
         version: JavaMinecraftVersion,
     ) -> Option<(i32, Vec<u8>)> {
         let client_id = Self::translate_connection_outgoing_id(state, current_id, version)?;
-        if version == CURRENT_MC_VERSION {
+        if version >= LOWEST_SUPPORTED_MC_VERSION {
             return Some((client_id, raw_payload.to_vec()));
         }
         if version < JavaMinecraftVersion::V_1_8
@@ -293,12 +292,20 @@ impl PacketTranslator {
             let payload = registry::registry_data_from_current(raw_payload, version)?;
             return Some((client_id, payload));
         }
+        if matches!(state, JavaConnectionState::Config)
+            && current_id == ids::clientbound::config::TRANSFER.current()
+        {
+            return Some((
+                client_id,
+                chat::transfer_from_current(raw_payload, version)?,
+            ));
+        }
         let payload = Self::connection_outgoing_payload(state, current_id, raw_payload, version)
             .unwrap_or_else(|| raw_payload.to_vec());
         Some((client_id, payload))
     }
 
-    /// Translates an outgoing packet (from 26.3 server to an older client): packet id,
+    /// Translates an outgoing packet (from the current server to an older client): packet id,
     /// plus the payload for packets whose encoding changed.
     #[must_use]
     pub fn translate_outgoing_packet(
@@ -306,7 +313,7 @@ impl PacketTranslator {
         raw_payload: &[u8],
         version: JavaMinecraftVersion,
     ) -> Option<(i32, Vec<u8>)> {
-        if version == CURRENT_MC_VERSION {
+        if version >= LOWEST_SUPPORTED_MC_VERSION {
             return None;
         }
         if let Some(translate) = Self::play_outgoing_packet(packet_id) {
@@ -376,6 +383,7 @@ impl PacketTranslator {
             {
                 chat::component_from_current
             }
+            id if id == play::TRANSFER.current() => chat::transfer_from_current,
             id if id == play::TAB_LIST.current() => chat::tab_list_from_current,
             id if id == play::SERVER_DATA.current() => chat::server_data_from_current,
             id if id == play::CHANGE_DIFFICULTY.current() => chat::change_difficulty_from_current,
@@ -439,6 +447,14 @@ impl PacketTranslator {
             }
             id if id == play::SOUND_ENTITY.current() => sound::sound_entity_from_current,
             id if id == play::STOP_SOUND.current() => sound::stop_sound_from_current,
+            id if id == play::AWARD_STATS.current() => registry_ids::award_stats_from_current,
+            id if id == play::COOLDOWN.current() => registry_ids::cooldown_from_current,
+            id if id == play::DAMAGE_EVENT.current() => registry_ids::damage_event_from_current,
+            id if id == play::MERCHANT_OFFERS.current() => inventory::merchant_offers_from_current,
+            id if id == play::OPEN_SCREEN.current() => inventory::open_screen_from_current,
+            id if id == play::COMMAND_SUGGESTIONS.current() => {
+                commands::command_suggestions_from_current
+            }
             _ => return None,
         })
     }
@@ -447,8 +463,58 @@ impl PacketTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pumpkin_data::packet::CURRENT_MC_VERSION;
 
     const V1_21_11: JavaMinecraftVersion = JavaMinecraftVersion::V_1_21_11;
+
+    /// Ids and bytes below are the 26.3 server's (`assets/` before the 26.4 update).
+    #[test]
+    fn packets_for_26_3_carry_26_3_ids_and_layouts() {
+        use ids::clientbound::play;
+
+        const V26_3: JavaMinecraftVersion = JavaMinecraftVersion::V_26_3;
+        let translate = |id: i32, payload: &[u8]| {
+            PacketTranslator::translate_outgoing_packet(id, payload, V26_3)
+        };
+
+        // `vault`'s first state: 37636 is 35519 in 26.3.
+        let block = [0, 0, 0, 0, 0, 0, 0, 0, 0x84, 0xA6, 0x02];
+        assert_eq!(
+            translate(play::BLOCK_UPDATE.current(), &block),
+            Some((8, vec![0, 0, 0, 0, 0, 0, 0, 0, 0xBF, 0x95, 0x02]))
+        );
+        // Host, port and the var int 26.4 appended.
+        assert_eq!(
+            translate(play::TRANSFER.current(), &[1, b'a', 5, 0]),
+            Some((132, vec![1, b'a', 5]))
+        );
+        // `diamond` and `zombie`.
+        assert_eq!(
+            crate::remap::item_id_remap::remap_item_id_for_version(1035, V26_3),
+            1012
+        );
+        assert_eq!(
+            crate::remap::item_id_remap::remap_item_id_from_version(1012, V26_3),
+            1035
+        );
+        assert_eq!(
+            crate::remap::entity_id_remap::remap_entity_id_for_version(156, V26_3),
+            154
+        );
+    }
+
+    #[test]
+    fn encryption_request_for_26_3_stays_in_the_rsa_layout() {
+        // Server id, public key, verify token, should authenticate.
+        let request = [0, 1, 0xAA, 1, 0xBB, 1];
+        assert_eq!(
+            crate::translate::login::encryption_request_from_core(
+                &request,
+                JavaMinecraftVersion::V_26_3
+            ),
+            Some(request.to_vec())
+        );
+    }
 
     #[test]
     fn renamed_packets_use_the_older_row() {
@@ -489,6 +555,7 @@ mod tests {
             play::LOW_DISK_SPACE_WARNING.current(),
             play::POST_EFFECTS.current(),
             play::SWING_ANIMATION.current(),
+            play::ADD_ENTITY_MOTION.current(),
         ];
         let current_ids = (0..256).filter(|&id| {
             ids::clientbound_id(

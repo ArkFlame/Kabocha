@@ -95,6 +95,11 @@ const MENU_ID_REMAP_V_26_3_TO_V_26_2: &[u8] = &[
 ];
 #[must_use]
 pub fn remap_menu_id_for_version(menu_id: u8, version: JavaMinecraftVersion) -> u8 {
+    let menu_id = super::to_26_3(
+        super::generated_26_3::SCREEN_TO_26_3,
+        u16::from(menu_id),
+        version,
+    ) as u8;
     match version {
         pumpkin_util::version::JavaMinecraftVersion::V_1_7_2
         | pumpkin_util::version::JavaMinecraftVersion::V_1_7_6 => MENU_ID_REMAP_V_26_3_TO_V_1_7_6

@@ -58,9 +58,9 @@ impl ResourceOrTag {
                 .into_iter()
                 .collect(),
             Self::Tag(id) => tag::get_tag_values(RegistryKey::WorldgenBiome, &id.to_string())
-                .into_iter()
-                .flatten()
-                .filter_map(|name| Biome::from_name(name))
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Biome::from_name)
                 .map(|b| b.id)
                 .collect(),
         }
@@ -284,11 +284,11 @@ mod tests {
     #[test]
     fn tags_need_hash_and_match_after_it() {
         let tagged = suggest("#is_oc");
-        assert!(tagged.contains(&"#minecraft:is_ocean".to_string()));
+        assert!(tagged.iter().any(|text| text == "#minecraft:is_ocean"));
         assert!(tagged.iter().all(|text| text.starts_with('#')));
 
         let plain = suggest("ocean");
-        assert!(plain.contains(&"minecraft:ocean".to_string()));
+        assert!(plain.iter().any(|text| text == "minecraft:ocean"));
         assert!(plain.iter().all(|text| !text.starts_with('#')));
     }
 }

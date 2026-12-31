@@ -74600,6 +74600,11 @@ pub fn remap_block_state_for_version(
     state_id: u16,
     version: pumpkin_util::version::JavaMinecraftVersion,
 ) -> u16 {
+    let state_id = super::to_26_3(
+        super::generated_26_3::BLOCK_STATE_TO_26_3,
+        state_id,
+        version,
+    );
     match version {
         pumpkin_util::version::JavaMinecraftVersion::V_1_7_2
         | pumpkin_util::version::JavaMinecraftVersion::V_1_7_6 => {
