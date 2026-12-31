@@ -8,15 +8,23 @@ use pumpkin_data::{
 };
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::{
-    VarInt,
+    ClientPacket, ServerPacket, VarInt,
     codec::{data_component::deserialize, item_stack_seralizer::ItemStackSerializer},
+    java::client::play::CSetContainerProperty,
     ser::{NetworkReadExt, NetworkReadSliceExt, NetworkWriteExt},
 };
 use pumpkin_util::{translation::Locale, version::JavaMinecraftVersion};
 
 use crate::legacy::{slot_to_version, text::to_legacy_string};
+use pumpkin_data::packet::CURRENT_MC_VERSION;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
+
 use crate::remap::{
     data_component_type_id_remap::remap_data_component_type_id_from_version,
+    enchantment_id_remap::remap_enchantment_id_for_version,
     item_id_remap::{remap_item_id_for_version, remap_item_id_from_version},
     menu_id_remap::remap_menu_id_for_version,
 };
@@ -602,6 +610,40 @@ const fn legacy_menu(menu: WindowType) -> Option<(&'static str, u8, u8)> {
     })
 }
 
+/// The enchanting table window each viewer has open, whose properties carry enchantment ids.
+static ENCHANTING_WINDOWS: LazyLock<Mutex<HashMap<u128, i32>>> = LazyLock::new(Mutex::default);
+
+fn enchanting_windows() -> std::sync::MutexGuard<'static, HashMap<u128, i32>> {
+    ENCHANTING_WINDOWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub fn forget_viewer(viewer: u128) {
+    enchanting_windows().remove(&viewer);
+}
+
+/// `CONTAINER_SET_DATA`: an enchanting table's properties 4 to 6 are enchantment ids.
+pub fn container_set_data_from_current(
+    payload: &[u8],
+    version: JavaMinecraftVersion,
+) -> Option<Vec<u8>> {
+    let mut read = payload;
+    let packet = CSetContainerProperty::read(&mut read, &CURRENT_MC_VERSION).ok()?;
+    let mut value = packet.value;
+    if (4..=6).contains(&packet.property)
+        && value >= 0
+        && enchanting_windows().get(&super::entity_data::viewer()) == Some(&packet.window_id.0)
+    {
+        value = remap_enchantment_id_for_version(value as u32, version) as i16;
+    }
+    let mut out = Vec::new();
+    CSetContainerProperty::new(packet.window_id, packet.property, value)
+        .write_packet_data(&mut out, &version)
+        .ok()?;
+    Some(out)
+}
+
 /// OPEN_SCREEN. Since 1.14 a menu registry id. Before: u8 window id, the type (a number on 1.7,
 /// a string since 1.8), title, u8 slot count, and on 1.7 a use-title flag.
 pub fn open_screen_from_current(
@@ -613,6 +655,11 @@ pub fn open_screen_from_current(
     let title = payload
         .get_component(&pumpkin_data::packet::CURRENT_MC_VERSION)
         .ok()?;
+    if MENUS.get(usize::from(menu_id)) == Some(&WindowType::Enchantment) {
+        enchanting_windows().insert(super::entity_data::viewer(), window_id.0);
+    } else {
+        enchanting_windows().remove(&super::entity_data::viewer());
+    }
     let mut out = Vec::new();
     if version >= JavaMinecraftVersion::V_1_14 {
         out.write_var_int(&window_id).ok()?;
@@ -1444,5 +1491,23 @@ mod tests {
         // Window 3, a double chest with 54 slots.
         assert!(out.starts_with(b"\x03\x0fminecraft:chest"), "{out:?}");
         assert_eq!(out.last(), Some(&54));
+    }
+}
+#[cfg(test)]
+mod container_data_tests {
+    use super::*;
+    use crate::translate::entity_data::for_viewer;
+
+    #[test]
+    fn enchantment_ids_are_remapped_only_in_an_enchanting_table() {
+        // Window 3, property 4 (first enchantment), id 11.
+        let payload = [3, 0, 4, 0, 11];
+        let translate =
+            || container_set_data_from_current(&payload, JavaMinecraftVersion::V_1_12_2);
+        assert_eq!(for_viewer(77, translate), Some(payload.to_vec()));
+        enchanting_windows().insert(77, 3);
+        let id = remap_enchantment_id_for_version(11, JavaMinecraftVersion::V_1_12_2) as u8;
+        assert_eq!(for_viewer(77, translate), Some(vec![3, 0, 4, 0, id]));
+        forget_viewer(77);
     }
 }

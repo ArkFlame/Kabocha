@@ -155,11 +155,8 @@ pub fn clear_titles_from_current(
     Some((id, out))
 }
 
-/// `BOSS_EVENT`: before 1.20.3 the title is a JSON string, not a 26.3 NBT component.
+/// `BOSS_EVENT`: the title is a JSON string before 1.20.3 and a downgraded component after.
 pub fn boss_bar_from_current(mut payload: &[u8], version: JavaMinecraftVersion) -> Option<Vec<u8>> {
-    if version >= JavaMinecraftVersion::V_1_20_3 {
-        return Some(payload.to_vec());
-    }
     let original = payload;
     let uuid = payload.get_uuid().ok()?;
     let action = payload.get_var_int().ok()?;
@@ -168,11 +165,10 @@ pub fn boss_bar_from_current(mut payload: &[u8], version: JavaMinecraftVersion) 
         return Some(original.to_vec());
     }
     let component = payload.get_component(&CURRENT_MC_VERSION).ok()?;
-    let json = crate::legacy::text::to_json(&component, &version);
     let mut out = Vec::new();
     out.write_uuid(&uuid).ok()?;
     out.write_var_int(&action).ok()?;
-    out.write_string(&json).ok()?;
+    out.write_component_legacy(&component, &version).ok()?;
     out.extend_from_slice(payload);
     Some(out)
 }

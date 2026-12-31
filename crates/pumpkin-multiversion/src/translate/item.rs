@@ -2,9 +2,12 @@ use pumpkin_data::{
     data_component::DataComponent,
     data_component_impl::{
         BundleContentsImpl, ContainerImpl, CustomModelDataImpl, DataComponentImpl,
+        PotionContentsImpl,
     },
     item_stack::ItemStack,
+    potion::Potion,
 };
+use pumpkin_nbt::{COMPOUND_ID, END_ID, STRING_ID};
 use pumpkin_protocol::{
     VarInt,
     codec::data_component::serialize,
@@ -16,6 +19,9 @@ use crate::remap::{
     data_component_type_id_remap::remap_data_component_type_id_for_version,
     item_id_remap::remap_item_id_for_version,
 };
+
+/// Spawn egg item id before the flattening.
+const SPAWN_EGG_ID: u16 = 383;
 
 /// Client component id, `None` when the component does not exist for the client.
 fn component_id_for_version(id: u8, version: JavaMinecraftVersion) -> Option<i32> {
@@ -72,16 +78,31 @@ pub fn write_item_for_version(
     match format {
         ItemFormat::V1_7 | ItemFormat::V1_13 => {
             if format == ItemFormat::V1_7 {
-                // Pre-flattening table values are `id << 4 | metadata`.
-                write.write_i16_be((item_id >> 4) as i16)?;
+                // Pre-flattening table values are `id << 4 | metadata`, but every spawn egg
+                // maps to the bare spawn egg id.
+                let (mut id, metadata) = if item_id == SPAWN_EGG_ID {
+                    (item_id, 0)
+                } else {
+                    (item_id >> 4, item_id & 15)
+                };
+                if version < JavaMinecraftVersion::V_1_9 {
+                    // Splash and lingering potions and tipped arrows are 1.9 ids.
+                    id = match id {
+                        438 | 441 => 373,
+                        440 => 262,
+                        other => other,
+                    };
+                }
+                write.write_i16_be(id as i16)?;
                 write.write_i8(stack.item_count as i8)?;
-                write.write_i16_be((item_id & 15) as i16)?;
+                write.write_i16_be(metadata as i16)?;
+                write_pre_flattening_nbt(stack, id, version, write)
             } else {
                 write.write_i16_be(item_id as i16)?;
                 write.write_i8(stack.item_count as i8)?;
+                // TAG_End: no NBT
+                write.write_u8(0)
             }
-            // TAG_End: no NBT
-            write.write_u8(0)
         }
         ItemFormat::V1_13_2 => {
             write.write_bool(true)?;
@@ -92,6 +113,65 @@ pub fn write_item_for_version(
         }
         ItemFormat::V1_20_5 => write_patched(stack, item_id, version, write),
     }
+}
+
+/// The variant of potions (1.9+) and spawn eggs (1.11+), which newer versions split into items or
+/// components. No other NBT is sent.
+// TODO: 1.8 and older select these by numeric damage values.
+fn write_pre_flattening_nbt(
+    stack: &ItemStack,
+    item_id: u16,
+    version: JavaMinecraftVersion,
+    write: &mut Vec<u8>,
+) -> Result<(), WritingError> {
+    if version < JavaMinecraftVersion::V_1_8 {
+        // Short length of the gzipped NBT, -1 for none
+        return write.write_i16_be(-1);
+    }
+    // TAG_Compound with an empty name, then one string entry inside `key`
+    let potion = matches!(item_id, 373 | 438 | 440 | 441)
+        .then(|| stack.get_data_component::<PotionContentsImpl>())
+        .flatten()
+        .and_then(|contents| Potion::from_id(u8::try_from(contents.potion_id?).ok()?));
+    if let Some(potion) = potion
+        && version >= JavaMinecraftVersion::V_1_9
+    {
+        write.write_u8(COMPOUND_ID)?;
+        write.write_u16_be(0)?;
+        write_nbt_string(write, "Potion", &format!("minecraft:{}", potion.name))?;
+        return write.write_u8(END_ID);
+    }
+    if item_id == SPAWN_EGG_ID
+        && version >= JavaMinecraftVersion::V_1_11
+        && let Some(entity) = stack.item.registry_key.strip_suffix("_spawn_egg")
+    {
+        let entity = match entity {
+            "zombified_piglin" => "zombie_pigman",
+            "evoker" => "evocation_illager",
+            "vindicator" => "vindication_illager",
+            other => other,
+        };
+        write.write_u8(COMPOUND_ID)?;
+        write.write_u16_be(0)?;
+        write.write_u8(COMPOUND_ID)?;
+        write_nbt_name(write, "EntityTag")?;
+        write_nbt_string(write, "id", &format!("minecraft:{entity}"))?;
+        write.write_u8(END_ID)?;
+        return write.write_u8(END_ID);
+    }
+    write.write_u8(END_ID)
+}
+
+fn write_nbt_name(write: &mut Vec<u8>, name: &str) -> Result<(), WritingError> {
+    write.write_u16_be(name.len() as u16)?;
+    write.extend_from_slice(name.as_bytes());
+    Ok(())
+}
+
+fn write_nbt_string(write: &mut Vec<u8>, name: &str, value: &str) -> Result<(), WritingError> {
+    write.write_u8(STRING_ID)?;
+    write_nbt_name(write, name)?;
+    write_nbt_name(write, value)
 }
 
 /// `ItemFormat::V1_20_5`: count, id, component patch.
@@ -231,6 +311,30 @@ mod tests {
     use pumpkin_data::item::Item;
 
     use super::*;
+
+    #[test]
+    fn pre_flattening_variants_go_into_nbt() {
+        let mut out = Vec::new();
+        write_item_for_version(
+            &ItemStack::new(1, &Item::PIG_SPAWN_EGG),
+            JavaMinecraftVersion::V_1_12_2,
+            &mut out,
+        )
+        .unwrap();
+        // 383, one, metadata 0, {EntityTag:{id:"minecraft:pig"}}
+        let mut expected = vec![1, 127, 1, 0, 0, 10, 0, 0, 10, 0, 9];
+        expected.extend(b"EntityTag\x08\x00\x02id\x00\x0dminecraft:pig\x00\x00");
+        assert_eq!(out, expected);
+
+        out.clear();
+        write_item_for_version(
+            &ItemStack::new(1, &Item::DIAMOND),
+            JavaMinecraftVersion::V_1_7_6,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [1, 8, 1, 0, 0, 0xff, 0xff]);
+    }
 
     #[test]
     fn pre_flattening_stacks_split_id_and_metadata() {

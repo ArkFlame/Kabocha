@@ -54,6 +54,7 @@ pub mod inventory;
 pub mod item;
 pub mod light;
 pub mod login;
+pub mod message;
 pub mod movement;
 pub mod nbt;
 pub mod palette;

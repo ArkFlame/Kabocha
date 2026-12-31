@@ -82,6 +82,11 @@ pub fn for_viewer<T>(viewer: u128, translate: impl FnOnce() -> T) -> T {
     result
 }
 
+/// The client whose packet is being translated.
+pub fn viewer() -> u128 {
+    VIEWER.get()
+}
+
 /// Starts tracking the entities of a client that joined.
 pub fn join_viewer(viewer: u128) {
     let mut types = ENTITY_TYPES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -92,6 +97,7 @@ pub fn join_viewer(viewer: u128) {
 pub fn forget_viewer(viewer: u128) {
     let mut types = ENTITY_TYPES.lock().unwrap_or_else(PoisonError::into_inner);
     types.remove(&viewer);
+    crate::translate::inventory::forget_viewer(viewer);
 }
 
 /// Remembers the type of an entity spawned for an older client.

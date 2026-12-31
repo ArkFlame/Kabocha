@@ -6,9 +6,9 @@ use crate::legacy::ids;
 use crate::remap;
 use crate::translate::{
     advancement, animation, attribute, block, chat, chunk, commands, entity, entity_data,
-    explosion, game_event, inventory, light, login, movement, particle, player_info, player_spawn,
-    plugin_message, recipe, registry, registry_ids, resource_pack, serverbound, sound, tags, team,
-    time,
+    explosion, game_event, inventory, light, login, message, movement, particle, player_info,
+    player_spawn, plugin_message, recipe, registry, registry_ids, resource_pack, serverbound,
+    sound, tags, team, time,
 };
 
 type PayloadTranslator = fn(&[u8], JavaMinecraftVersion) -> Option<Vec<u8>>;
@@ -339,6 +339,18 @@ impl PacketTranslator {
                 movement::position_sync_from_current
             }
             id if id == play::SWING_ANIMATION.current() => animation::swing_from_current,
+            id if id == play::PLAYER_CHAT.current() => message::player_chat_from_current,
+            id if id == play::DISGUISED_CHAT.current() => message::disguised_chat_from_current,
+            id if id == play::PLAYER_COMBAT_KILL.current() => message::combat_kill_from_current,
+            id if id == play::SET_TITLE_TEXT.current() => chat::set_title_text_from_current,
+            id if id == play::SET_SUBTITLE_TEXT.current() => chat::set_subtitle_text_from_current,
+            id if id == play::SET_ACTION_BAR_TEXT.current() => {
+                chat::set_action_bar_text_from_current
+            }
+            id if id == play::SET_TITLES_ANIMATION.current() => {
+                chat::set_titles_animation_from_current
+            }
+            id if id == play::CLEAR_TITLES.current() => chat::clear_titles_from_current,
             id if id == play::PLAYER_INFO_UPDATE.current() => {
                 player_info::player_info_packet_from_current
             }
@@ -376,13 +388,14 @@ impl PacketTranslator {
             id if id == play::SET_PLAYER_TEAM.current() => team::set_player_team_from_current,
             id if id == play::RESOURCE_PACK_PUSH.current() => resource_pack::push_from_current,
             id if id == play::CUSTOM_PAYLOAD.current() => plugin_message::play_from_current,
-            id if id == play::DISCONNECT.current()
-                || id == play::SET_ACTION_BAR_TEXT.current()
-                || id == play::SET_TITLE_TEXT.current()
-                || id == play::SET_SUBTITLE_TEXT.current() =>
-            {
-                chat::component_from_current
+            id if id == play::DISCONNECT.current() => chat::component_from_current,
+            id if id == play::BOSS_EVENT.current() => chat::boss_bar_from_current,
+            id if id == play::MAP_ITEM_DATA.current() => message::map_data_from_current,
+            id if id == play::CONTAINER_SET_DATA.current() => {
+                inventory::container_set_data_from_current
             }
+            id if id == play::PROJECTILE_POWER.current() => message::projectile_power_from_current,
+            id if id == play::CHUNKS_BIOMES.current() => message::chunks_biomes_from_current,
             id if id == play::TRANSFER.current() => chat::transfer_from_current,
             id if id == play::TAB_LIST.current() => chat::tab_list_from_current,
             id if id == play::SERVER_DATA.current() => chat::server_data_from_current,
